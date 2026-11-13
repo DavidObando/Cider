@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Solution>
+  <Configurations>
+    <Platform Name="Any CPU" />
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Folder Name="/Build/">
+    <File Path="global.json" />
+  </Folder>
+  <Folder Name="/Docs/">
+    <File Path="docs/DESIGN.md" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/Cider/Cider.gsproj" Type="C#" />
+    <Project Path="src/Cider.Native/Cider.Native.gsproj" Type="C#" />
+    <Project Path="src/Cider.Server/Cider.Server.gsproj" Type="C#" />
+  </Folder>
+  <Folder Name="/bench/">
+    <Project Path="bench/Cider.Bench/Cider.Bench.gsproj" Type="C#" />
+  </Folder>
+  <Folder Name="/test/">
+    <Project Path="test/Cider.Tests/Cider.Tests.gsproj" Type="C#" />
+  </Folder>
+</Solution>

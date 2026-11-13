@@ -1,0 +1,11 @@
+<Project Sdk="Gsharp.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Cider</RootNamespace>
+    <PackageId>Cider</PackageId>
+    <Description>Low-level System One decision model library for .NET written in G#.</Description>
+  </PropertyGroup>
+
+</Project>

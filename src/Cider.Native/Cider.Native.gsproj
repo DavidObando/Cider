@@ -1,0 +1,15 @@
+<Project Sdk="Gsharp.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Cider.Native</RootNamespace>
+    <PackageId>Cider.Native</PackageId>
+    <Description>In-process GGUF weight loader, selective LM-head projection engine, and libllama Metal/CPU P/Invoke backend for Cider.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Cider\Cider.gsproj" />
+  </ItemGroup>
+
+</Project>

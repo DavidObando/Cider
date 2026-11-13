@@ -1,0 +1,16 @@
+<Project Sdk="Gsharp.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Cider.Bench</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <Description>Quality, calibration (ECE/Brier), latency, and reliability benchmark harness for Cider.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Cider\Cider.gsproj" />
+    <ProjectReference Include="..\..\src\Cider.Native\Cider.Native.gsproj" />
+  </ItemGroup>
+
+</Project>
