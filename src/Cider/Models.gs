@@ -1,0 +1,235 @@
+package Cider
+
+import System
+import System.Collections.Generic
+
+// Prompt layout policy used to render State + Questions into token sequences.
+public enum PromptPolicy {
+    PromptStructureV1,
+    Tev1,
+    Decider
+}
+
+// Scoring mode for binary Noul questions.
+public enum NoulScoringMode {
+    BinaryLabels,
+    RatingTokens1To9
+}
+
+// Role + text message for chat-history state inputs.
+public data class ChatMessage(Role string, Content string)
+
+// Kind of state context supplied to a System One decision request.
+public enum StateKind {
+    Text,
+    JsonText,
+    Messages
+}
+
+// Represents the shared context (plain string, canonical JSON object/array text, or chat messages)
+// evaluated across all questions in a decision request.
+public class StateValue {
+    public var Kind StateKind = StateKind.Text
+    public var TextValue string = ""
+    public var Messages []ChatMessage = []ChatMessage{}
+
+    shared {
+        public func FromText(text string) StateValue {
+            let s = StateValue()
+            s.Kind = StateKind.Text
+            s.TextValue = text
+            return s
+        }
+
+        public func FromJson(json string) StateValue {
+            let s = StateValue()
+            s.Kind = StateKind.JsonText
+            s.TextValue = json
+            return s
+        }
+
+        public func FromMessages(messages []ChatMessage) StateValue {
+            let s = StateValue()
+            s.Kind = StateKind.Messages
+            s.Messages = messages
+            return s
+        }
+    }
+}
+
+// Candidate option entry in a Choice question, preserving declaration order.
+public data class ChoiceOption(Key string, Description string? = nil)
+
+// Question definition for Choice, Score, or Noul judgments.
+public class Question {
+    public var Kind QuestionKind = QuestionKind.Choice
+    public var Instructions string = ""
+
+    // For Choice: ordered candidate options (2..255).
+    public var Choices []ChoiceOption = []ChoiceOption{}
+
+    // For Score: ordered rubric level descriptions from lowest (0) to highest (N-1).
+    public var Rubric []string = []string{}
+
+    // For Noul: optional criteria describing what qualifies as true vs false.
+    public var TrueCriterion string? = nil
+    public var FalseCriterion string? = nil
+
+    shared {
+        public func Choice(instructions string, options ...ChoiceOption) Question {
+            let q = Question()
+            q.Kind = QuestionKind.Choice
+            q.Instructions = instructions
+            q.Choices = options
+            return q
+        }
+
+        public func ChoiceFromKeys(instructions string, keys ...string) Question {
+            let opts = [keys.Length]ChoiceOption
+            for i in 0 ... keys.Length {
+                opts[i] = ChoiceOption(keys[i], nil)
+            }
+            let q = Question()
+            q.Kind = QuestionKind.Choice
+            q.Instructions = instructions
+            q.Choices = opts
+            return q
+        }
+
+        public func Score(instructions string, levels ...string) Question {
+            let q = Question()
+            q.Kind = QuestionKind.Score
+            q.Instructions = instructions
+            q.Rubric = levels
+            return q
+        }
+
+        public func Noul(instructions string, trueCriterion string? = nil, falseCriterion string? = nil) Question {
+            let q = Question()
+            q.Kind = QuestionKind.Noul
+            q.Instructions = instructions
+            q.TrueCriterion = trueCriterion
+            q.FalseCriterion = falseCriterion
+            return q
+        }
+    }
+}
+
+// Named question entry preserving request declaration order.
+public data class NamedQuestion(Id string, Definition Question)
+
+// Per-request or per-client calibration and execution options.
+public class DecisionOptions {
+    public var ChoiceTemperature float64 = 1.0
+    public var ScoreTemperature float64 = 1.0
+    public var NoulTemperature float64 = 1.0
+    public var MinLabelMass float64 = 0.05
+    public var Permutations int32 = 1
+    public var Policy PromptPolicy = PromptPolicy.PromptStructureV1
+    public var NoulMode NoulScoringMode = NoulScoringMode.BinaryLabels
+    public var IncludeRawLogits bool = false
+    public var FenceNonce string? = nil
+}
+
+// A complete System One decision request.
+public class DecisionRequest {
+    public var Model string = "jev-latest"
+    public var State StateValue = StateValue.FromText("")
+    public var Questions []NamedQuestion = []NamedQuestion{}
+    public var Options DecisionOptions = DecisionOptions()
+
+    shared {
+        public func Create(model string, stateText string, questions ...NamedQuestion) DecisionRequest {
+            let req = DecisionRequest()
+            req.Model = model
+            req.State = StateValue.FromText(stateText)
+            req.Questions = questions
+            return req
+        }
+    }
+}
+
+// Strongly typed answer for Choice, Score, or Noul questions.
+public class Answer {
+    public var Kind QuestionKind = QuestionKind.Choice
+
+    // Choice result fields
+    public var SelectedChoice string = ""
+    public var ChoiceProbabilities map[string, float64] = map[string, float64]{}
+    public var ChoiceOrder []string = []string{}
+
+    // Score result fields
+    public var ScoreValue float64 = 0.0
+    public var ScoreProbabilities map[string, float64] = map[string, float64]{}
+    public var ScoreLegend map[string, string] = map[string, string]{}
+
+    // Noul result field (probability in [0, 1])
+    public var NoulValue float64 = 0.0
+
+    // Shared confidence & diagnostic metrics
+    public var Confidence float64 = 0.0
+    public var EntropyConfidence float64 = 0.0
+    public var TopProbability float64 = 0.0
+    public var LabelMass float64 = 1.0
+    public var RawLogits map[string, float64]? = nil
+}
+
+// Token and cache accounting for a decision request.
+public data class DecisionUsage(
+    InputTokens int32,
+    OutputTokens int32 = 0,
+    CachedTokens int32 = 0,
+    Branches int32 = 1,
+    MinObservedLabelMass float64 = 1.0
+)
+
+// Named answer entry preserving question declaration order.
+public data class NamedAnswer(Id string, Result Answer)
+
+// Complete System One decision response.
+public class DecisionResponse {
+    public var Model string = ""
+    public var Answers []NamedAnswer = []NamedAnswer{}
+    public var AnswerMap map[string, Answer] = map[string, Answer]{}
+    public var Usage DecisionUsage = DecisionUsage(0, 0, 0, 1, 1.0)
+
+    public func GetAnswer(id string) Answer? {
+        if AnswerMap.TryGetValue(id, out let ans) {
+            return ans
+        }
+        return nil
+    }
+}
+
+// Validation error detail item matching TypeSafe Jev 422/400 error responses.
+public data class ValidationErrorDetail(Path string, Message string)
+
+// Thrown when a DecisionRequest violates System One schema or semantic constraints (HTTP 400 / 422).
+public class DecisionValidationException : Exception {
+    public var StatusCode int32 = 422
+    public var Details []ValidationErrorDetail = []ValidationErrorDetail{}
+
+    public init(statusCode int32, path string, message string) : base(message) {
+        StatusCode = statusCode
+        Details = []ValidationErrorDetail{ValidationErrorDetail(path, message)}
+    }
+
+    public init(statusCode int32, details []ValidationErrorDetail, message string) : base(message) {
+        StatusCode = statusCode
+        Details = details
+    }
+}
+
+// Thrown when the probability mass on permitted answer labels falls below MinLabelMass (HTTP 502).
+public class LowLabelMassException : Exception {
+    public var QuestionId string = ""
+    public var ObservedMass float64 = 0.0
+    public var RequiredMass float64 = 0.0
+
+    public init(questionId string, observedMass float64, requiredMass float64)
+        : base("Question '$questionId' label mass $observedMass fell below minimum $requiredMass") {
+        QuestionId = questionId
+        ObservedMass = observedMass
+        RequiredMass = requiredMass
+    }
+}

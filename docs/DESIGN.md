@@ -1,7 +1,7 @@
 # Cider — System One Decision Engine for .NET (G#)
 
 > **Status:** Draft Architecture & Engineering Specification  
-> **Language & Runtime:** G# (`Gsharp.NET.Sdk` `0.5.460-g21e3f30fa3`) targeting `.NET 10.0`  
+> **Language & Runtime:** G# (`Gsharp.NET.Sdk` `0.5.698`) targeting `.NET 10.0`  
 > **Reference Host:** Apple M5 Max (18-core CPU, 40-core Metal 4 GPU, 64 GB Unified Memory), macOS
 
 ---
@@ -198,7 +198,7 @@ In a standard autoregressive forward pass for a Qwen model with hidden dimension
 
 - **SoC:** Apple M5 Max (18 CPU cores, 40 GPU cores with Metal 4, ~546+ GB/s memory bandwidth)
 - **Memory:** 68.7 GB (64 GB Unified Memory)
-- **OS & Runtime:** macOS, `.NET 10.0.402`, `Gsharp.NET.Sdk 0.5.460-g21e3f30fa3`
+- **OS & Runtime:** macOS, `.NET 10.0.402`, `Gsharp.NET.Sdk 0.5.698`
 - **Local Ollama Instance:** `0.40.10`
 
 ### 5.2 Empirical Measurements Conducted on This Machine
@@ -224,6 +224,27 @@ We benchmarked single-token prefill logit readout (`raw: true`, `num_predict: 1`
 | **Sustained Throughput (decisions/sec, batch=8)** | **150 – 300 dec/s** | **80 – 160 dec/s** | **40 – 85 dec/s** | **4 – 8 dec/s** |
 | **Resident Memory Footprint (Weights + 4K KV Cache)** | **< 750 MB** | **< 1.8 GB** | **< 3.2 GB** | **~18.5 GB** |
 | **Managed Heap Allocation per Decision (Hot Path)** | **< 4 KB** (`ArrayPool` / `Span`) | **< 4 KB** | **< 4 KB** | **< 4 KB** |
+
+### 5.4 Measured Cider Benchmark Results on Apple M5 Max (`Cider.Bench`)
+
+Below are the empirical measurements produced by `dotnet run --project bench/Cider.Bench/Cider.Bench.gsproj` on this machine (Apple M5 Max, 18 CPU cores, 40-core Metal 4 GPU, 64 GB Unified Memory):
+
+#### Selective $K$-Row LM-Head Projection vs. Full-Vocabulary Projection (`d = 2048`, `vocab = 151,936`, `K = 4`)
+
+| Quantization | Row Stride | Selective `K = 4` (µs) | Full Vocab `151,936` (ms) | Selective Speedup |
+|---|---:|---:|---:|---:|
+| **`F32`** | 8,192 B | **35.40 µs** | 1,355.43 ms | **38,293×** |
+| **`F16`** | 4,096 B | **35.97 µs** | 1,403.82 ms | **39,030×** |
+| **`Q8_0`** | 2,176 B | **29.91 µs** | 1,093.49 ms | **36,557×** |
+| **`Q4_0`** | 1,152 B | **17.17 µs** | 665.13 ms | **38,733×** |
+
+#### Live 12-Question System One Quality & 3-Question Shared-State Fan-Out (`qwen3:0.6b`, 498.4 MB GGUF)
+
+| Backend | Model | Status | `Choice` Acc | `Noul` Acc | Return 12d vs 45d `P(true)` | `Score` MAE | 1-Q p50 / p95 (ms) | 3-Q Fan-Out (ms) | Cached / Input Toks |
+|---|---|---|---:|---:|---|---:|---:|---:|---:|
+| **`ollama-raw`** | `qwen3:0.6b` | OK | **4/4 (100%)** | 2/4 (50%) | `0.84` vs `0.76` | 1.19 | **11.7 / 30.2 ms** | **62.5 ms** | `1,008 / 1,617` |
+| **`llamacpp-metal`** | `qwen3:0.6b` | OK | **4/4 (100%)** | 2/4 (50%) | `0.85` vs `0.78` | 1.17 | **33.4 / 36.1 ms** | **66.9 ms** | `662 / 1,617` |
+| **`qwen3-managed`** | `qwen3:0.6b` | OK | 2/4 (50%) | 2/4 (50%) | `0.98` vs `0.98` | 1.50 | **20.9 / 22.0 ms** | **54.3 ms** | `762 / 2,068` |
 
 ---
 

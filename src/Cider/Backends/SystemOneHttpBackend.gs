@@ -1,0 +1,496 @@
+package Cider
+
+import System
+import System.Collections.Generic
+import System.IO
+import System.Net.Http
+import System.Text
+import System.Text.Json
+import System.Threading
+
+// HTTP client and ILogitBackend adapter for Jev-compatible POST /v1/systemone endpoints
+// (TypeSafe API, Ollama /v1/systemone, OpenRouter Decisions, or remote Cider.Server instances).
+public class SystemOneHttpBackend : ILogitBackend {
+    private let httpClient HttpClient
+    public var EndpointUrl string = "https://api.typesafe.ai/v1/systemone"
+    public var ApiKey string? = nil
+    public var MaxRetries int32 = 2
+    public var RetryBaseDelayMs int32 = 50
+
+    public init(
+        endpointUrl string = "https://api.typesafe.ai/v1/systemone",
+        apiKey string? = nil,
+        timeoutSeconds int32 = 60,
+        maxRetries int32 = 2
+    ) {
+        let client = HttpClient()
+        let timeoutSec = if timeoutSeconds > 0 { timeoutSeconds } else { 60 }
+        client.Timeout = TimeSpan.FromSeconds(float64(timeoutSec))
+        httpClient = client
+        EndpointUrl = SystemOneHttpBackend.ResolveEndpointUrl(endpointUrl)
+        ApiKey = apiKey
+        MaxRetries = if maxRetries >= 0 { maxRetries } else { 0 }
+    }
+
+    public init(
+        client HttpClient,
+        endpointUrl string = "https://api.typesafe.ai/v1/systemone",
+        apiKey string? = nil,
+        maxRetries int32 = 2
+    ) {
+        httpClient = client
+        EndpointUrl = SystemOneHttpBackend.ResolveEndpointUrl(endpointUrl)
+        ApiKey = apiKey
+        MaxRetries = if maxRetries >= 0 { maxRetries } else { 0 }
+    }
+
+    public func (ILogitBackend) Name() string -> "systemone-http"
+
+    // Executes a direct passthrough call to POST /v1/systemone and parses the wire response.
+    public func DecidePassthrough(request DecisionRequest) DecisionResponse {
+        PromptPlanner.ValidateRequest(request)
+        let requestJson = SystemOneHttpBackend.SerializeSystemOneRequest(request)
+        let url = SystemOneHttpBackend.ResolveEndpointUrl(EndpointUrl)
+        let maxAttempts = Math.Max(1, MaxRetries + 1)
+
+        for attempt in 0 ... maxAttempts {
+            using let reqMsg = HttpRequestMessage(HttpMethod.Post, url)
+            if let key = ApiKey && key.Length > 0 {
+                reqMsg.Headers.TryAddWithoutValidation("Authorization", "Bearer $key")
+            }
+            reqMsg.Content = StringContent(requestJson, Encoding.UTF8, "application/json")
+
+            using let response = httpClient.Send(reqMsg)
+            let statusCode = int32(response.StatusCode)
+            using let respStream = response.Content.ReadAsStream()
+            using let reader = StreamReader(respStream, Encoding.UTF8)
+            let respText = reader.ReadToEnd()
+
+            if statusCode >= 200 && statusCode < 300 {
+                return SystemOneHttpBackend.ParseSystemOneResponse(respText, request)
+            }
+
+            if SystemOneHttpBackend.IsRetryableStatusCode(statusCode) && attempt + 1 < maxAttempts {
+                let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
+                Thread.Sleep(delayMs)
+            } else if statusCode == 400 || statusCode == 422 {
+                throw DecisionValidationException(statusCode, "request", "SystemOne upstream validation error ($statusCode): $respText")
+            } else {
+                throw HttpRequestException("SystemOne HTTP endpoint returned status $statusCode: $respText")
+            }
+        }
+
+        throw HttpRequestException("SystemOne HTTP request failed after $maxAttempts attempts")
+    }
+
+    // Implements ILogitBackend by calling POST /v1/systemone and converting returned question
+    // probabilities into log-probabilities matching each PlannedQuestionBranch's labels.
+    public func (ILogitBackend) ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
+        let response = DecidePassthrough(request)
+        return SystemOneHttpBackend.ConvertResponseToBatchScore(response, batch)
+    }
+
+    shared {
+        public func ResolveEndpointUrl(baseOrFullUrl string) string {
+            let trimmed = baseOrFullUrl.TrimEnd('/')
+            if trimmed.EndsWith("/v1/systemone") || trimmed.EndsWith("/v1/classifier") {
+                return trimmed
+            }
+            if trimmed.EndsWith("/v1") {
+                return trimmed + "/systemone"
+            }
+            return trimmed + "/v1/systemone"
+        }
+
+        public func IsRetryableStatusCode(statusCode int32) bool {
+            return statusCode == 429 || statusCode == 529 || statusCode == 502 || statusCode == 503 || statusCode == 504
+        }
+
+        // Serializes a DecisionRequest into the official TypeSafe Jev /v1/systemone JSON wire format.
+        public func SerializeSystemOneRequest(request DecisionRequest) string {
+            PromptPlanner.ValidateRequest(request)
+
+            let sb = StringBuilder(512)
+            sb.Append("{\"model\":")
+            sb.Append(CanonicalJson.EscapeString(request.Model))
+
+            if request.State.Kind == StateKind.Messages {
+                sb.Append(",\"messages\":[")
+                for i in 0 ... request.State.Messages.Length {
+                    if i > 0 {
+                        sb.Append(',')
+                    }
+                    let msg = request.State.Messages[i]
+                    sb.Append("{\"role\":")
+                    sb.Append(CanonicalJson.EscapeString(msg.Role))
+                    sb.Append(",\"content\":")
+                    sb.Append(CanonicalJson.EscapeString(msg.Content))
+                    sb.Append('}')
+                }
+                sb.Append(']')
+            } else if request.State.Kind == StateKind.JsonText {
+                sb.Append(",\"state\":")
+                sb.Append(CanonicalJson.CanonicalizeJsonText(request.State.TextValue))
+            } else {
+                sb.Append(",\"state\":")
+                sb.Append(CanonicalJson.EscapeString(request.State.TextValue))
+            }
+
+            sb.Append(",\"questions\":{")
+            for i in 0 ... request.Questions.Length {
+                if i > 0 {
+                    sb.Append(',')
+                }
+                let nq = request.Questions[i]
+                let q = nq.Definition
+                sb.Append(CanonicalJson.EscapeString(nq.Id))
+                sb.Append(":{")
+
+                if q.Kind == QuestionKind.Choice {
+                    sb.Append("\"type\":\"choice\",\"instructions\":")
+                    sb.Append(CanonicalJson.EscapeString(q.Instructions))
+                    sb.Append(",\"criteria\":{")
+                    for j in 0 ... q.Choices.Length {
+                        if j > 0 {
+                            sb.Append(',')
+                        }
+                        let opt = q.Choices[j]
+                        sb.Append(CanonicalJson.EscapeString(opt.Key))
+                        sb.Append(':')
+                        if let desc = opt.Description {
+                            sb.Append(CanonicalJson.EscapeString(desc))
+                        } else {
+                            sb.Append("null")
+                        }
+                    }
+                    sb.Append('}')
+                } else if q.Kind == QuestionKind.Score {
+                    sb.Append("\"type\":\"score\",\"instructions\":")
+                    sb.Append(CanonicalJson.EscapeString(q.Instructions))
+                    sb.Append(",\"criteria\":")
+                    sb.Append(CanonicalJson.FormatStringArray(q.Rubric))
+                } else {
+                    sb.Append("\"type\":\"noul\",\"instructions\":")
+                    sb.Append(CanonicalJson.EscapeString(q.Instructions))
+                    sb.Append(",\"criteria\":")
+                    let hasTrue = if let tc = q.TrueCriterion { tc.Length > 0 } else { false }
+                    let hasFalse = if let fc = q.FalseCriterion { fc.Length > 0 } else { false }
+                    if hasTrue || hasFalse {
+                        sb.Append('{')
+                        var wroteField = false
+                        if let tc = q.TrueCriterion && tc.Length > 0 {
+                            sb.Append("\"true\":")
+                            sb.Append(CanonicalJson.EscapeString(tc))
+                            wroteField = true
+                        }
+                        if let fc = q.FalseCriterion && fc.Length > 0 {
+                            if wroteField {
+                                sb.Append(',')
+                            }
+                            sb.Append("\"false\":")
+                            sb.Append(CanonicalJson.EscapeString(fc))
+                        }
+                        sb.Append('}')
+                    } else {
+                        sb.Append("null")
+                    }
+                }
+
+                sb.Append('}')
+            }
+            sb.Append("}}")
+            return sb.ToString()
+        }
+
+        // Deserializes a TypeSafe Jev /v1/systemone JSON wire response into a DecisionResponse.
+        public func ParseSystemOneResponse(jsonText string, request DecisionRequest) DecisionResponse {
+            using let doc = JsonDocument.Parse(jsonText)
+            let root = doc.RootElement
+
+            var modelName = request.Model
+            if root.TryGetProperty("model", out let modelElem) && modelElem.ValueKind == JsonValueKind.String {
+                let m = modelElem.GetString() ?? ""
+                if m.Length > 0 {
+                    modelName = m
+                }
+            }
+
+            var inputTokens = 0
+            var outputTokens = 0
+            var cachedTokens = 0
+            if root.TryGetProperty("usage", out let usageElem) && usageElem.ValueKind == JsonValueKind.Object {
+                if usageElem.TryGetProperty("input_tokens", out let inElem) && inElem.TryGetInt32(out let inTok) {
+                    inputTokens = inTok
+                }
+                if usageElem.TryGetProperty("output_tokens", out let outElem) && outElem.TryGetInt32(out let outTok) {
+                    outputTokens = outTok
+                }
+                if usageElem.TryGetProperty("cached_tokens", out let cacheElem) && cacheElem.TryGetInt32(out let cacheTok) {
+                    cachedTokens = cacheTok
+                }
+            }
+
+            if !root.TryGetProperty("answers", out let answersElem) || answersElem.ValueKind != JsonValueKind.Object {
+                throw DecisionValidationException(502, "answers", "SystemOne response missing 'answers' object")
+            }
+
+            let qCount = request.Questions.Length
+            let answerList = List[NamedAnswer]()
+            let answerMap = map[string, Answer]{}
+            var minObservedMass = 1.0
+
+            if qCount > 0 {
+                for i in 0 ... qCount {
+                    let nq = request.Questions[i]
+                    let q = nq.Definition
+                    if !answersElem.TryGetProperty(nq.Id, out let ansElem) || ansElem.ValueKind != JsonValueKind.Object {
+                        throw DecisionValidationException(502, "answers.${nq.Id}", "SystemOne response missing answer for question '${nq.Id}'")
+                    }
+
+                    let parsedAnswer = ParseSingleAnswer(ansElem, q)
+                    if parsedAnswer.LabelMass < minObservedMass {
+                        minObservedMass = parsedAnswer.LabelMass
+                    }
+                    answerList.Add(NamedAnswer(nq.Id, parsedAnswer))
+                    answerMap[nq.Id] = parsedAnswer
+                }
+            } else {
+                let fallbackQuestion = Question()
+                for prop in answersElem.EnumerateObject() {
+                    if prop.Value.ValueKind == JsonValueKind.Object {
+                        let parsedAnswer = ParseSingleAnswer(prop.Value, fallbackQuestion)
+                        if parsedAnswer.LabelMass < minObservedMass {
+                            minObservedMass = parsedAnswer.LabelMass
+                        }
+                        answerList.Add(NamedAnswer(prop.Name, parsedAnswer))
+                        answerMap[prop.Name] = parsedAnswer
+                    }
+                }
+            }
+
+            let namedAnswers = [answerList.Count]NamedAnswer
+            for i in 0 ... answerList.Count {
+                namedAnswers[i] = answerList[i]
+            }
+
+            let resp = DecisionResponse()
+            resp.Model = modelName
+            resp.Answers = namedAnswers
+            resp.AnswerMap = answerMap
+            resp.Usage = DecisionUsage(
+                inputTokens,
+                outputTokens,
+                cachedTokens,
+                Math.Max(1, namedAnswers.Length),
+                minObservedMass
+            )
+            return resp
+        }
+
+        // Converts a parsed DecisionResponse into a BatchScoreResult with log-probabilities matching branch.Labels.
+        public func ConvertResponseToBatchScore(response DecisionResponse, batch PlannedPromptBatch) BatchScoreResult {
+            let branchCount = batch.Branches.Length
+            let branchResults = [branchCount]BranchLogitResult
+
+            for bIdx in 0 ... branchCount {
+                let branch = batch.Branches[bIdx]
+                let labelCount = branch.Labels.Length
+                let logits = [labelCount]float64
+                var observedMass = 1.0
+
+                if let ans = response.GetAnswer(branch.QuestionId) {
+                    observedMass = ans.LabelMass
+                    for i in 0 ... labelCount {
+                        let semKey = branch.Labels[i].SemanticKey
+                        var prob = 1e-12
+
+                        if branch.Kind == QuestionKind.Choice {
+                            if ans.ChoiceProbabilities.TryGetValue(semKey, out let cp) {
+                                prob = cp
+                            }
+                        } else if branch.Kind == QuestionKind.Score {
+                            if ans.ScoreProbabilities.TryGetValue(semKey, out let sp) {
+                                prob = sp
+                            }
+                        } else {
+                            if semKey == "true" {
+                                prob = ans.NoulValue
+                            } else if semKey == "false" {
+                                prob = 1.0 - ans.NoulValue
+                            } else if semKey == "9" {
+                                prob = ans.NoulValue
+                            } else if semKey == "1" {
+                                prob = 1.0 - ans.NoulValue
+                            }
+                        }
+
+                        logits[i] = Math.Log(Math.Max(prob, 1e-12))
+                    }
+                }
+
+                let brRes = BranchLogitResult()
+                brRes.QuestionId = branch.QuestionId
+                brRes.PermutationIndex = branch.PermutationIndex
+                brRes.LabelLogits = logits
+                brRes.ObservedLabelMass = observedMass
+                brRes.InputTokens = if bIdx == 0 { response.Usage.InputTokens } else { 0 }
+                brRes.CachedTokens = if bIdx == 0 { response.Usage.CachedTokens } else { 0 }
+                branchResults[bIdx] = brRes
+            }
+
+            let scoreRes = BatchScoreResult()
+            scoreRes.ModelVersion = response.Model
+            scoreRes.BranchResults = branchResults
+            scoreRes.TotalInputTokens = response.Usage.InputTokens
+            scoreRes.TotalCachedTokens = response.Usage.CachedTokens
+            return scoreRes
+        }
+
+        private func ParseSingleAnswer(ansElem JsonElement, q Question) Answer {
+            var typeStr = ""
+            if ansElem.TryGetProperty("type", out let typeElem) && typeElem.ValueKind == JsonValueKind.String {
+                typeStr = typeElem.GetString() ?? ""
+            }
+
+            var labelMass = 1.0
+            if ansElem.TryGetProperty("label_mass", out let massElem) && massElem.TryGetDouble(out let mVal) {
+                labelMass = Math.Clamp(mVal, 0.0, 1.0)
+            }
+
+            let isChoice = typeStr == "choice" || (typeStr.Length == 0 && q.Kind == QuestionKind.Choice)
+            let isScore = typeStr == "score" || (typeStr.Length == 0 && q.Kind == QuestionKind.Score)
+
+            if isChoice {
+                var selectedChoice = ""
+                if ansElem.TryGetProperty("choice", out let chElem) && chElem.ValueKind == JsonValueKind.String {
+                    selectedChoice = chElem.GetString() ?? ""
+                }
+
+                let probMap = map[string, float64]{}
+                let orderList = List[string]()
+                if ansElem.TryGetProperty("probabilities", out let probsElem) && probsElem.ValueKind == JsonValueKind.Object {
+                    for prop in probsElem.EnumerateObject() {
+                        if prop.Value.TryGetDouble(out let pVal) {
+                            probMap[prop.Name] = pVal
+                            orderList.Add(prop.Name)
+                        }
+                    }
+                }
+
+                let optionCount = if q.Choices.Length > 0 { q.Choices.Length } else { orderList.Count }
+                let orderKeys = [optionCount]string
+                let probsArr = [optionCount]float64
+                if q.Choices.Length > 0 {
+                    for i in 0 ... q.Choices.Length {
+                        let k = q.Choices[i].Key
+                        orderKeys[i] = k
+                        if probMap.TryGetValue(k, out let p) {
+                            probsArr[i] = p
+                        }
+                    }
+                } else {
+                    for i in 0 ... orderList.Count {
+                        let k = orderList[i]
+                        orderKeys[i] = k
+                        probsArr[i] = probMap[k]
+                    }
+                }
+
+                let (winIdx, topProb) = DecisionMath.TopProbability(probsArr)
+                if selectedChoice.Length == 0 && orderKeys.Length > 0 {
+                    selectedChoice = orderKeys[winIdx]
+                }
+
+                var conf = DecisionMath.ChoiceConfidence(topProb, optionCount)
+                if ansElem.TryGetProperty("confidence", out let confElem) && confElem.TryGetDouble(out let cVal) {
+                    conf = Math.Clamp(cVal, 0.0, 1.0)
+                }
+
+                let ans = Answer()
+                ans.Kind = QuestionKind.Choice
+                ans.SelectedChoice = selectedChoice
+                ans.ChoiceProbabilities = probMap
+                ans.ChoiceOrder = orderKeys
+                ans.TopProbability = topProb
+                ans.Confidence = conf
+                ans.EntropyConfidence = DecisionMath.EntropyConfidence(probsArr)
+                ans.LabelMass = labelMass
+                return ans
+            }
+
+            if isScore {
+                let probMap = map[string, float64]{}
+                if ansElem.TryGetProperty("probabilities", out let probsElem) && probsElem.ValueKind == JsonValueKind.Object {
+                    for prop in probsElem.EnumerateObject() {
+                        if prop.Value.TryGetDouble(out let pVal) {
+                            probMap[prop.Name] = pVal
+                        }
+                    }
+                }
+
+                let legendMap = map[string, string]{}
+                if ansElem.TryGetProperty("legend", out let legElem) && legElem.ValueKind == JsonValueKind.Object {
+                    for prop in legElem.EnumerateObject() {
+                        legendMap[prop.Name] = prop.Value.GetString() ?? ""
+                    }
+                } else {
+                    for i in 0 ... q.Rubric.Length {
+                        legendMap[i.ToString()] = q.Rubric[i]
+                    }
+                }
+
+                let levelCount = if q.Rubric.Length > 0 { q.Rubric.Length } else { Math.Max(probMap.Count, legendMap.Count) }
+                let probsArr = [levelCount]float64
+                for i in 0 ... levelCount {
+                    let key = i.ToString()
+                    if probMap.TryGetValue(key, out let pVal) {
+                        probsArr[i] = pVal
+                    }
+                }
+
+                var scoreVal = DecisionMath.ExpectedScore(probsArr)
+                if ansElem.TryGetProperty("score", out let scElem) && scElem.TryGetDouble(out let sVal) {
+                    scoreVal = sVal
+                }
+
+                let (_, topProb) = DecisionMath.TopProbability(probsArr)
+                var conf = DecisionMath.ScoreConfidence(probsArr)
+                if ansElem.TryGetProperty("confidence", out let confElem) && confElem.TryGetDouble(out let cVal) {
+                    conf = Math.Clamp(cVal, 0.0, 1.0)
+                }
+
+                let ans = Answer()
+                ans.Kind = QuestionKind.Score
+                ans.ScoreValue = scoreVal
+                ans.ScoreProbabilities = probMap
+                ans.ScoreLegend = legendMap
+                ans.TopProbability = topProb
+                ans.Confidence = conf
+                ans.EntropyConfidence = DecisionMath.EntropyConfidence(probsArr)
+                ans.LabelMass = labelMass
+                return ans
+            }
+
+            // Noul
+            var noulVal = 0.5
+            if ansElem.TryGetProperty("noul", out let noulElem) && noulElem.TryGetDouble(out let nVal) {
+                noulVal = Math.Clamp(nVal, 0.0, 1.0)
+            }
+
+            let topNoulProb = Math.Max(noulVal, 1.0 - noulVal)
+            var conf = DecisionMath.ChoiceConfidence(topNoulProb, 2)
+            if ansElem.TryGetProperty("confidence", out let confElem) && confElem.TryGetDouble(out let cVal) {
+                conf = Math.Clamp(cVal, 0.0, 1.0)
+            }
+
+            let ans = Answer()
+            ans.Kind = QuestionKind.Noul
+            ans.NoulValue = noulVal
+            ans.TopProbability = topNoulProb
+            ans.Confidence = conf
+            ans.EntropyConfidence = DecisionMath.EntropyConfidence([]float64{noulVal, 1.0 - noulVal})
+            ans.LabelMass = labelMass
+            return ans
+        }
+    }
+}

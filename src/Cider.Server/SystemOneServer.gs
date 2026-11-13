@@ -1,0 +1,912 @@
+package Cider.Server
+
+import System
+import System.Collections.Generic
+import System.Globalization
+import System.IO
+import System.Net
+import System.Net.Sockets
+import System.Text
+import System.Text.Json
+import System.Threading
+import System.Threading.Tasks
+import Cider
+
+// Lightweight, Jev-compatible HTTP server exposing POST /v1/systemone, POST /v1/classifier,
+// GET /v1/models, and GET /health over loopback HTTP/1.1 or direct in-memory invocation.
+public class SystemOneServer : IDisposable {
+    public var Client DecisionClient
+    public var ServedModelId string = "jev-1.13.0"
+    public var EnforceModelId bool = false
+    public var ApiKey string? = nil
+    public var MaxInflight int32 = 8
+
+    private var currentInflight int32 = 0
+    private var listener HttpListener? = nil
+    private var cts CancellationTokenSource? = nil
+    private var acceptLoopTask Task? = nil
+    private var boundPort int32 = 0
+    private var disposed bool = false
+
+    public init(client DecisionClient, servedModelId string = "jev-1.13.0") {
+        Client = client
+        ServedModelId = servedModelId
+    }
+
+    public init() {
+        let backend = DeterministicLogitBackend()
+        Client = DecisionClient(backend, "jev-1.13.0")
+        ServedModelId = "jev-1.13.0"
+    }
+
+    public prop Port int32 -> boundPort
+
+    public prop BaseUrl string -> if boundPort > 0 { "http://127.0.0.1:$boundPort" } else { "" }
+
+    public prop IsRunning bool -> if let l = listener { l.IsListening } else { false }
+
+    public prop CurrentInflight int32 -> Volatile.Read(in currentInflight)
+
+    // Starts a background HttpListener on http://127.0.0.1:<port>/ (pass port = 0 for an ephemeral port).
+    public func Start(port int32 = 0) int32 {
+        Stop()
+
+        var targetPort = port
+        if targetPort <= 0 {
+            targetPort = AllocateLoopbackPort()
+        }
+
+        let httpListener = HttpListener()
+        httpListener.Prefixes.Add("http://127.0.0.1:$targetPort/")
+        httpListener.Start()
+
+        let tokenSource = CancellationTokenSource()
+        listener = httpListener
+        cts = tokenSource
+        boundPort = targetPort
+        acceptLoopTask = Task.Run(() -> RunAcceptLoop(httpListener, tokenSource.Token))
+        return targetPort
+    }
+
+    // Stops the background HttpListener if running.
+    public func Stop() {
+        if let tokenSource = cts {
+            try {
+                tokenSource.Cancel()
+            } catch (Exception) {
+            }
+            try {
+                tokenSource.Dispose()
+            } catch (Exception) {
+            }
+            cts = nil
+        }
+
+        if let httpListener = listener {
+            try {
+                if httpListener.IsListening {
+                    httpListener.Stop()
+                }
+            } catch (Exception) {
+            }
+            try {
+                httpListener.Close()
+            } catch (Exception) {
+            }
+            listener = nil
+        }
+
+        boundPort = 0
+        acceptLoopTask = nil
+    }
+
+    public func Dispose() {
+        if !disposed {
+            disposed = true
+            Stop()
+        }
+    }
+
+    // Processes an HTTP request directly in memory (used by both the live HttpListener loop and unit tests).
+    public func HandleRawRequest(
+        method string,
+        path string,
+        authHeader string? = nil,
+        requestBody string = ""
+    ) (statusCode int32, headers map[string, string], responseBody string) {
+        let headers = map[string, string]{
+            "Content-Type": "application/json"
+        }
+
+        // 1. Optional Bearer API key authentication check
+        if let requiredKey = ApiKey && requiredKey.Length > 0 {
+            let expectedHeader = "Bearer " + requiredKey
+            let actualHeader = if let ah = authHeader { ah.Trim() } else { "" }
+            if actualHeader != expectedHeader {
+                return 401, headers, "{\"error\": \"Unauthorized\"}"
+            }
+        }
+
+        // 2. Bounded concurrency admission control (HTTP 529)
+        let inflight = Interlocked.Increment(ref currentInflight)
+        try {
+            if inflight > MaxInflight {
+                headers["Retry-After"] = "1"
+                return 529, headers, "{\"error\": \"Server overloaded\"}"
+            }
+
+            let normMethod = NormalizeMethod(method)
+            let normPath = NormalizePath(path)
+
+            if normPath == "/health" {
+                if normMethod != "GET" {
+                    return 405, headers, "{\"error\":\"Method not allowed\"}"
+                }
+                return 200, headers, SystemOneServer.FormatHealthJson(ServedModelId)
+            }
+
+            if normPath == "/v1/models" {
+                if normMethod != "GET" {
+                    return 405, headers, "{\"error\":\"Method not allowed\"}"
+                }
+                return 200, headers, SystemOneServer.FormatModelsJson(ServedModelId)
+            }
+
+            if normPath == "/v1/systemone" || normPath == "/v1/classifier" {
+                if normMethod != "POST" {
+                    return 405, headers, "{\"error\":\"Method not allowed\"}"
+                }
+                return HandleDecisionPost(requestBody, headers)
+            }
+
+            return 404, headers, "{\"error\":\"Not found\"}"
+        } finally {
+            Interlocked.Decrement(ref currentInflight)
+        }
+    }
+
+    private func HandleDecisionPost(
+        requestBody string,
+        headers map[string, string]
+    ) (statusCode int32, respHeaders map[string, string], responseBody string) {
+        let (parseStatus, parseErrorJson, decisionReq) = SystemOneServer.TryParseDecisionRequest(
+            requestBody,
+            ServedModelId,
+            EnforceModelId,
+            Client.DefaultOptions
+        )
+        if parseStatus != 200 || decisionReq == nil {
+            return parseStatus, headers, parseErrorJson
+        }
+
+        let req = decisionReq
+        try {
+            let decisionResp = Client.Decide(req)
+            headers["x-systemone-label-mass"] = decisionResp.Usage.MinObservedLabelMass.ToString("F4", CultureInfo.InvariantCulture)
+            headers["x-systemone-branches"] = decisionResp.Usage.Branches.ToString(CultureInfo.InvariantCulture)
+            headers["x-systemone-cached-tokens"] = decisionResp.Usage.CachedTokens.ToString(CultureInfo.InvariantCulture)
+
+            let effectiveModel = if ServedModelId.Length > 0 { ServedModelId } else { decisionResp.Model }
+            let json = SystemOneServer.FormatDecisionResponseJson(decisionResp, effectiveModel)
+            return 200, headers, json
+        } catch (ex DecisionValidationException) {
+            let status = if ex.StatusCode >= 400 && ex.StatusCode < 600 { ex.StatusCode } else { 422 }
+            return status, headers, SystemOneServer.FormatValidationExceptionJson(ex)
+        } catch (ex LowLabelMassException) {
+            return 502, headers, SystemOneServer.FormatLowLabelMassJson(ex)
+        } catch (ex Exception) {
+            return 500, headers, "{\"error\":" + CanonicalJson.EscapeString(ex.Message) + "}"
+        }
+    }
+
+    private func RunAcceptLoop(httpListener HttpListener, cancellationToken CancellationToken) {
+        while !cancellationToken.IsCancellationRequested && httpListener.IsListening {
+            try {
+                let ctx = httpListener.GetContext()
+                Task.Run(() -> HandleHttpListenerContext(ctx))
+            } catch (HttpListenerException) {
+                break
+            } catch (ObjectDisposedException) {
+                break
+            } catch (Exception) {
+                if !httpListener.IsListening || cancellationToken.IsCancellationRequested {
+                    break
+                }
+            }
+        }
+    }
+
+    private func HandleHttpListenerContext(ctx HttpListenerContext) {
+        try {
+            let req = ctx.Request
+            let method = req.HttpMethod ?? "GET"
+            let rawPath = if let u = req.Url { u.AbsolutePath } else { "/" }
+            let authHeader = req.Headers["Authorization"]
+
+            var bodyText = ""
+            if req.HasEntityBody {
+                using let reader = StreamReader(req.InputStream, Encoding.UTF8, true, 4096, true)
+                bodyText = reader.ReadToEnd()
+            }
+
+            let (statusCode, respHeaders, respBody) = HandleRawRequest(method, rawPath, authHeader, bodyText)
+            let resp = ctx.Response
+            resp.StatusCode = statusCode
+            if statusCode == 529 {
+                resp.StatusDescription = "Server Overloaded"
+            }
+
+            for kv in respHeaders {
+                if kv.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase) {
+                    resp.ContentType = kv.Value
+                } else {
+                    resp.Headers[kv.Key] = kv.Value
+                }
+            }
+
+            let payloadBytes = Encoding.UTF8.GetBytes(respBody)
+            resp.ContentLength64 = int64(payloadBytes.Length)
+            resp.OutputStream.Write(payloadBytes, 0, payloadBytes.Length)
+            resp.OutputStream.Close()
+            resp.Close()
+        } catch (Exception) {
+            try {
+                ctx.Response.Abort()
+            } catch (Exception) {
+            }
+        }
+    }
+
+    private func NormalizeMethod(method string) string {
+        if string.IsNullOrWhiteSpace(method) {
+            return "GET"
+        }
+        return method.Trim().ToUpperInvariant()
+    }
+
+    private func NormalizePath(path string) string {
+        if string.IsNullOrWhiteSpace(path) {
+            return "/"
+        }
+        var p = path.Trim()
+        let qIdx = p.IndexOf('?')
+        if qIdx >= 0 {
+            p = p[..qIdx]
+        }
+        if p.Length > 1 && p.EndsWith('/') {
+            p = p[..^1]
+        }
+        if p.Length == 0 {
+            return "/"
+        }
+        return p
+    }
+
+    private func AllocateLoopbackPort() int32 {
+        let tcp = TcpListener(IPAddress.Loopback, 0)
+        tcp.Start()
+        let ep = tcp.LocalEndpoint as IPEndPoint
+        let port = if let ipEp = ep { ipEp.Port } else { 18080 }
+        tcp.Stop()
+        return port
+    }
+
+    shared {
+        public func IsAllowedModelId(modelName string, servedModelId string = "jev-1.13.0") bool {
+            if modelName == "jev-9" {
+                return false
+            }
+            return modelName == servedModelId ||
+                modelName == "jev-latest" ||
+                modelName == "jev-preview" ||
+                modelName == "jev-1.13.0"
+        }
+
+        public func FormatHealthJson(servedModelId string) string {
+            return "{\"status\":\"ok\",\"model\":" + CanonicalJson.EscapeString(servedModelId) + "}"
+        }
+
+        public func FormatModelsJson(servedModelId string) string {
+            return "{\"object\":\"list\",\"data\":[{\"id\":" + CanonicalJson.EscapeString(servedModelId) + ",\"object\":\"model\"}]}"
+        }
+
+        public func FormatDetailErrorJson(loc []string, message string) string {
+            let sb = StringBuilder()
+            sb.Append("{\"detail\":[{\"loc\":[")
+            for i in 0 ... loc.Length {
+                if i > 0 {
+                    sb.Append(',')
+                }
+                sb.Append(CanonicalJson.EscapeString(loc[i]))
+            }
+            sb.Append("],\"msg\":")
+            sb.Append(CanonicalJson.EscapeString(message))
+            sb.Append("}]}")
+            return sb.ToString()
+        }
+
+        public func FormatValidationExceptionJson(ex DecisionValidationException) string {
+            if ex.Details.Length == 0 {
+                return FormatDetailErrorJson([]string{"body"}, ex.Message)
+            }
+
+            let sb = StringBuilder()
+            sb.Append("{\"detail\":[")
+            for i in 0 ... ex.Details.Length {
+                if i > 0 {
+                    sb.Append(',')
+                }
+                let d = ex.Details[i]
+                sb.Append("{\"loc\":[\"body\"")
+                if d.Path.Length > 0 {
+                    let parts = d.Path.Split('.')
+                    for pIdx in 0 ... parts.Length {
+                        let seg = parts[pIdx]
+                        if seg.Length > 0 {
+                            sb.Append(',')
+                            sb.Append(CanonicalJson.EscapeString(seg))
+                        }
+                    }
+                }
+                sb.Append("],\"msg\":")
+                sb.Append(CanonicalJson.EscapeString(d.Message))
+                sb.Append('}')
+            }
+            sb.Append("]}")
+            return sb.ToString()
+        }
+
+        public func FormatLowLabelMassJson(ex LowLabelMassException) string {
+            let sb = StringBuilder()
+            sb.Append("{\"error\":\"Low label mass\",\"question\":")
+            sb.Append(CanonicalJson.EscapeString(ex.QuestionId))
+            sb.Append(",\"label_mass\":")
+            sb.Append(FormatJsonNumber(ex.ObservedMass))
+            sb.Append('}')
+            return sb.ToString()
+        }
+
+        // Parses a /v1/systemone JSON request payload into a DecisionRequest or returns an HTTP status + error JSON.
+        public func TryParseDecisionRequest(
+            requestBody string,
+            servedModelId string = "jev-1.13.0",
+            enforceModelId bool = false,
+            defaultOptions DecisionOptions? = nil
+        ) (statusCode int32, errorJson string, request DecisionRequest?) {
+            if string.IsNullOrWhiteSpace(requestBody) {
+                return 400, "{\"error\":\"Request body is required\"}", nil
+            }
+
+            try {
+                using let doc = JsonDocument.Parse(requestBody)
+                let root = doc.RootElement
+                if root.ValueKind != JsonValueKind.Object {
+                    return 400, "{\"error\":\"Request body must be a JSON object\"}", nil
+                }
+
+                // 1. Validate "model"
+                if !root.TryGetProperty("model", out let modelElem) || modelElem.ValueKind != JsonValueKind.String {
+                    return 400, "{\"error\":\"model is required\"}", nil
+                }
+                let modelName = modelElem.GetString() ?? ""
+                if string.IsNullOrWhiteSpace(modelName) {
+                    return 400, "{\"error\":\"model is required\"}", nil
+                }
+
+                if modelName == "jev-9" || (enforceModelId && !IsAllowedModelId(modelName, servedModelId)) {
+                    return 400, "{\"error\":\"Unsupported model: " + modelName + "\"}", nil
+                }
+
+                // 2. Validate "state" vs "messages"
+                let hasState = root.TryGetProperty("state", out let stateElem) &&
+                    stateElem.ValueKind != JsonValueKind.Null &&
+                    stateElem.ValueKind != JsonValueKind.Undefined
+                let hasMessages = root.TryGetProperty("messages", out let messagesElem) &&
+                    messagesElem.ValueKind != JsonValueKind.Null &&
+                    messagesElem.ValueKind != JsonValueKind.Undefined
+
+                if (hasState && hasMessages) || (!hasState && !hasMessages) {
+                    let err = FormatDetailErrorJson(
+                        []string{"body", "state"},
+                        "Exactly one of state or messages must be provided"
+                    )
+                    return 422, err, nil
+                }
+
+                var parsedState = StateValue.FromText("")
+                if hasState {
+                    let sk = stateElem.ValueKind
+                    if sk == JsonValueKind.String {
+                        parsedState = StateValue.FromText(stateElem.GetString() ?? "")
+                    } else if sk == JsonValueKind.Object || sk == JsonValueKind.Array {
+                        let rawJson = stateElem.GetRawText()
+                        let canonical = CanonicalJson.CanonicalizeJsonText(rawJson)
+                        parsedState = StateValue.FromJson(canonical)
+                    } else {
+                        let err = FormatDetailErrorJson(
+                            []string{"body", "state"},
+                            "state must be a string, object, or array"
+                        )
+                        return 422, err, nil
+                    }
+                } else {
+                    if messagesElem.ValueKind != JsonValueKind.Array {
+                        let err = FormatDetailErrorJson(
+                            []string{"body", "messages"},
+                            "messages must be an array"
+                        )
+                        return 422, err, nil
+                    }
+
+                    let msgList = List[ChatMessage]()
+                    for msgItem in messagesElem.EnumerateArray() {
+                        if msgItem.ValueKind != JsonValueKind.Object {
+                            let err = FormatDetailErrorJson(
+                                []string{"body", "messages"},
+                                "Each message must be an object with role and content"
+                            )
+                            return 422, err, nil
+                        }
+                        if !msgItem.TryGetProperty("role", out let roleElem) || roleElem.ValueKind != JsonValueKind.String {
+                            let err = FormatDetailErrorJson(
+                                []string{"body", "messages"},
+                                "Message role is required"
+                            )
+                            return 422, err, nil
+                        }
+                        if !msgItem.TryGetProperty("content", out let contentElem) || contentElem.ValueKind != JsonValueKind.String {
+                            let err = FormatDetailErrorJson(
+                                []string{"body", "messages"},
+                                "Message content is required"
+                            )
+                            return 422, err, nil
+                        }
+                        let roleStr = roleElem.GetString() ?? ""
+                        let contentStr = contentElem.GetString() ?? ""
+                        msgList.Add(ChatMessage(roleStr, contentStr))
+                    }
+
+                    if msgList.Count == 0 {
+                        let err = FormatDetailErrorJson(
+                            []string{"body", "messages"},
+                            "messages must not be empty"
+                        )
+                        return 422, err, nil
+                    }
+
+                    let msgArr = [msgList.Count]ChatMessage
+                    for i in 0 ... msgList.Count {
+                        msgArr[i] = msgList[i]
+                    }
+                    parsedState = StateValue.FromMessages(msgArr)
+                }
+
+                // 3. Validate "questions"
+                if !root.TryGetProperty("questions", out let questionsElem) || questionsElem.ValueKind != JsonValueKind.Object {
+                    let err = FormatDetailErrorJson(
+                        []string{"body", "questions"},
+                        "questions is required"
+                    )
+                    return 422, err, nil
+                }
+
+                let namedQuestionsList = List[NamedQuestion]()
+                for qProp in questionsElem.EnumerateObject() {
+                    let qId = qProp.Name
+                    let qObj = qProp.Value
+                    if string.IsNullOrWhiteSpace(qId) {
+                        let err = FormatDetailErrorJson(
+                            []string{"body", "questions"},
+                            "Question key must not be empty"
+                        )
+                        return 422, err, nil
+                    }
+
+                    if qObj.ValueKind != JsonValueKind.Object {
+                        let err = FormatDetailErrorJson(
+                            []string{"body", "questions", qId},
+                            "Question definition must be an object"
+                        )
+                        return 422, err, nil
+                    }
+
+                    // Reject unknown fields inside question objects
+                    for fieldProp in qObj.EnumerateObject() {
+                        let fName = fieldProp.Name
+                        if fName != "type" && fName != "instructions" && fName != "criteria" {
+                            let err = FormatDetailErrorJson(
+                                []string{"body", "questions", qId, fName},
+                                "Unknown field"
+                            )
+                            return 422, err, nil
+                        }
+                    }
+
+                    if !qObj.TryGetProperty("type", out let typeElem) || typeElem.ValueKind != JsonValueKind.String {
+                        let err = FormatDetailErrorJson(
+                            []string{"body", "questions", qId, "type"},
+                            "Question type is required"
+                        )
+                        return 422, err, nil
+                    }
+
+                    let qType = typeElem.GetString() ?? ""
+                    var instructions = ""
+                    var hasInstructions = false
+                    if qObj.TryGetProperty("instructions", out let instElem) {
+                        if instElem.ValueKind == JsonValueKind.String {
+                            instructions = instElem.GetString() ?? ""
+                            hasInstructions = !string.IsNullOrWhiteSpace(instructions)
+                        } else if instElem.ValueKind != JsonValueKind.Null {
+                            let err = FormatDetailErrorJson(
+                                []string{"body", "questions", qId, "instructions"},
+                                "instructions must be a string"
+                            )
+                            return 422, err, nil
+                        }
+                    }
+
+                    if qType == "choice" {
+                        if !hasInstructions {
+                            let err = FormatDetailErrorJson(
+                                []string{"body", "questions", qId, "instructions"},
+                                "instructions is required for choice questions"
+                            )
+                            return 422, err, nil
+                        }
+                        if !qObj.TryGetProperty("criteria", out let critElem) || critElem.ValueKind != JsonValueKind.Object {
+                            let err = FormatDetailErrorJson(
+                                []string{"body", "questions", qId, "criteria"},
+                                "criteria object is required for choice questions"
+                            )
+                            return 422, err, nil
+                        }
+
+                        let choicesList = List[ChoiceOption]()
+                        for cProp in critElem.EnumerateObject() {
+                            let optKey = cProp.Name
+                            if string.IsNullOrWhiteSpace(optKey) {
+                                let err = FormatDetailErrorJson(
+                                    []string{"body", "questions", qId, "criteria"},
+                                    "choice option key must not be empty"
+                                )
+                                return 422, err, nil
+                            }
+
+                            let cVal = cProp.Value
+                            var desc string? = nil
+                            if cVal.ValueKind == JsonValueKind.String {
+                                desc = cVal.GetString()
+                            } else if cVal.ValueKind == JsonValueKind.Null {
+                                desc = nil
+                            } else if cVal.ValueKind == JsonValueKind.Object {
+                                desc = CanonicalJson.CanonicalizeJsonText(cVal.GetRawText())
+                            } else {
+                                let err = FormatDetailErrorJson(
+                                    []string{"body", "questions", qId, "criteria", optKey},
+                                    "Choice criterion description must be string, object, or null"
+                                )
+                                return 422, err, nil
+                            }
+                            choicesList.Add(ChoiceOption(optKey, desc))
+                        }
+
+                        if choicesList.Count < 2 || choicesList.Count > 255 {
+                            let err = FormatDetailErrorJson(
+                                []string{"body", "questions", qId, "criteria"},
+                                "choice criteria must contain between 2 and 255 options"
+                            )
+                            return 422, err, nil
+                        }
+
+                        let choicesArr = [choicesList.Count]ChoiceOption
+                        for i in 0 ... choicesList.Count {
+                            choicesArr[i] = choicesList[i]
+                        }
+                        namedQuestionsList.Add(NamedQuestion(qId, Question.Choice(instructions, choicesArr)))
+                    } else if qType == "score" {
+                        if !hasInstructions {
+                            let err = FormatDetailErrorJson(
+                                []string{"body", "questions", qId, "instructions"},
+                                "instructions is required for score questions"
+                            )
+                            return 422, err, nil
+                        }
+                        if !qObj.TryGetProperty("criteria", out let critElem) || critElem.ValueKind != JsonValueKind.Array {
+                            let err = FormatDetailErrorJson(
+                                []string{"body", "questions", qId, "criteria"},
+                                "criteria array is required for score questions"
+                            )
+                            return 422, err, nil
+                        }
+
+                        let rubricList = List[string]()
+                        for rItem in critElem.EnumerateArray() {
+                            if rItem.ValueKind != JsonValueKind.String {
+                                let err = FormatDetailErrorJson(
+                                    []string{"body", "questions", qId, "criteria"},
+                                    "score criteria elements must be strings"
+                                )
+                                return 422, err, nil
+                            }
+                            let levelStr = rItem.GetString() ?? ""
+                            if string.IsNullOrWhiteSpace(levelStr) {
+                                let err = FormatDetailErrorJson(
+                                    []string{"body", "questions", qId, "criteria"},
+                                    "score criteria elements must be non-empty strings"
+                                )
+                                return 422, err, nil
+                            }
+                            rubricList.Add(levelStr)
+                        }
+
+                        if rubricList.Count < 2 || rubricList.Count > 50 {
+                            let err = FormatDetailErrorJson(
+                                []string{"body", "questions", qId, "criteria"},
+                                "score criteria must contain between 2 and 50 levels"
+                            )
+                            return 422, err, nil
+                        }
+
+                        let rubricArr = [rubricList.Count]string
+                        for i in 0 ... rubricList.Count {
+                            rubricArr[i] = rubricList[i]
+                        }
+                        namedQuestionsList.Add(NamedQuestion(qId, Question.Score(instructions, rubricArr)))
+                    } else if qType == "noul" {
+                        var trueCriterion string? = nil
+                        var falseCriterion string? = nil
+
+                        if qObj.TryGetProperty("criteria", out let critElem) && critElem.ValueKind != JsonValueKind.Null {
+                            if critElem.ValueKind != JsonValueKind.Object {
+                                let err = FormatDetailErrorJson(
+                                    []string{"body", "questions", qId, "criteria"},
+                                    "criteria must be an object for noul questions"
+                                )
+                                return 422, err, nil
+                            }
+
+                            for cProp in critElem.EnumerateObject() {
+                                if cProp.Name == "true" {
+                                    if cProp.Value.ValueKind == JsonValueKind.String {
+                                        trueCriterion = cProp.Value.GetString()
+                                    } else if cProp.Value.ValueKind != JsonValueKind.Null {
+                                        let err = FormatDetailErrorJson(
+                                            []string{"body", "questions", qId, "criteria", "true"},
+                                            "true criterion must be a string"
+                                        )
+                                        return 422, err, nil
+                                    }
+                                } else if cProp.Name == "false" {
+                                    if cProp.Value.ValueKind == JsonValueKind.String {
+                                        falseCriterion = cProp.Value.GetString()
+                                    } else if cProp.Value.ValueKind != JsonValueKind.Null {
+                                        let err = FormatDetailErrorJson(
+                                            []string{"body", "questions", qId, "criteria", "false"},
+                                            "false criterion must be a string"
+                                        )
+                                        return 422, err, nil
+                                    }
+                                } else {
+                                    let err = FormatDetailErrorJson(
+                                        []string{"body", "questions", qId, "criteria", cProp.Name},
+                                        "Unknown field"
+                                    )
+                                    return 422, err, nil
+                                }
+                            }
+                        }
+
+                        let hasTrue = if let tc = trueCriterion { !string.IsNullOrWhiteSpace(tc) } else { false }
+                        let hasFalse = if let fc = falseCriterion { !string.IsNullOrWhiteSpace(fc) } else { false }
+                        if !hasInstructions && !hasTrue && !hasFalse {
+                            let err = FormatDetailErrorJson(
+                                []string{"body", "questions", qId},
+                                "noul question requires instructions or criteria"
+                            )
+                            return 422, err, nil
+                        }
+
+                        namedQuestionsList.Add(NamedQuestion(qId, Question.Noul(instructions, trueCriterion, falseCriterion)))
+                    } else {
+                        let err = FormatDetailErrorJson(
+                            []string{"body", "questions", qId, "type"},
+                            "type must be choice, score, or noul"
+                        )
+                        return 422, err, nil
+                    }
+                }
+
+                if namedQuestionsList.Count == 0 {
+                    let err = FormatDetailErrorJson(
+                        []string{"body", "questions"},
+                        "questions is required"
+                    )
+                    return 422, err, nil
+                }
+
+                if namedQuestionsList.Count > 256 {
+                    let err = FormatDetailErrorJson(
+                        []string{"body", "questions"},
+                        "questions must contain between 1 and 256 entries"
+                    )
+                    return 422, err, nil
+                }
+
+                let questionsArr = [namedQuestionsList.Count]NamedQuestion
+                for i in 0 ... namedQuestionsList.Count {
+                    questionsArr[i] = namedQuestionsList[i]
+                }
+
+                let opts = CloneOptions(defaultOptions)
+                if root.TryGetProperty("permutations", out let permElem) && permElem.ValueKind == JsonValueKind.Number {
+                    if permElem.TryGetInt32(out let permVal) && permVal >= 1 {
+                        opts.Permutations = permVal
+                    }
+                }
+                if root.TryGetProperty("min_label_mass", out let massElem) && massElem.ValueKind == JsonValueKind.Number {
+                    if massElem.TryGetDouble(out let massVal) {
+                        opts.MinLabelMass = massVal
+                    }
+                }
+
+                let req = DecisionRequest()
+                req.Model = modelName
+                req.State = parsedState
+                req.Questions = questionsArr
+                req.Options = opts
+                return 200, "", req
+            } catch (ex DecisionValidationException) {
+                let status = if ex.StatusCode >= 400 && ex.StatusCode < 600 { ex.StatusCode } else { 422 }
+                return status, FormatValidationExceptionJson(ex), nil
+            } catch (JsonException) {
+                return 400, "{\"error\":\"Malformed JSON request body\"}", nil
+            } catch (Exception) {
+                return 400, "{\"error\":\"Invalid request body\"}", nil
+            }
+        }
+
+        // Serializes a DecisionResponse to the TypeSafe Jev /v1/systemone wire format.
+        public func FormatDecisionResponseJson(response DecisionResponse, servedModelId string = "") string {
+            let modelStr = if servedModelId.Length > 0 {
+                servedModelId
+            } else if response.Model.Length > 0 {
+                response.Model
+            } else {
+                "jev-1.13.0"
+            }
+
+            let sb = StringBuilder()
+            sb.Append("{\"model\":")
+            sb.Append(CanonicalJson.EscapeString(modelStr))
+            sb.Append(",\"answers\":{")
+
+            for i in 0 ... response.Answers.Length {
+                if i > 0 {
+                    sb.Append(',')
+                }
+                let na = response.Answers[i]
+                let ans = na.Result
+                sb.Append(CanonicalJson.EscapeString(na.Id))
+                sb.Append(':')
+                WriteAnswerJson(ans, sb)
+            }
+
+            sb.Append("},\"usage\":{\"input_tokens\":")
+            sb.Append(response.Usage.InputTokens.ToString(CultureInfo.InvariantCulture))
+            sb.Append(",\"output_tokens\":")
+            sb.Append(response.Usage.OutputTokens.ToString(CultureInfo.InvariantCulture))
+            sb.Append("}}")
+            return sb.ToString()
+        }
+
+        private func WriteAnswerJson(ans Answer, sb StringBuilder) {
+            if ans.Kind == QuestionKind.Choice {
+                sb.Append("{\"type\":\"choice\",\"choice\":")
+                sb.Append(CanonicalJson.EscapeString(ans.SelectedChoice))
+                sb.Append(",\"confidence\":")
+                sb.Append(FormatJsonNumber(ans.Confidence))
+                sb.Append(",\"probabilities\":{")
+
+                if ans.ChoiceOrder.Length > 0 {
+                    for i in 0 ... ans.ChoiceOrder.Length {
+                        if i > 0 {
+                            sb.Append(',')
+                        }
+                        let key = ans.ChoiceOrder[i]
+                        var prob = 0.0
+                        if ans.ChoiceProbabilities.TryGetValue(key, out let p) {
+                            prob = p
+                        }
+                        sb.Append(CanonicalJson.EscapeString(key))
+                        sb.Append(':')
+                        sb.Append(FormatJsonNumber(prob))
+                    }
+                } else {
+                    var first = true
+                    for kv in ans.ChoiceProbabilities {
+                        if !first {
+                            sb.Append(',')
+                        }
+                        first = false
+                        sb.Append(CanonicalJson.EscapeString(kv.Key))
+                        sb.Append(':')
+                        sb.Append(FormatJsonNumber(kv.Value))
+                    }
+                }
+                sb.Append("}}")
+                return
+            }
+
+            if ans.Kind == QuestionKind.Score {
+                sb.Append("{\"type\":\"score\",\"score\":")
+                sb.Append(FormatJsonNumber(ans.ScoreValue))
+                sb.Append(",\"confidence\":")
+                sb.Append(FormatJsonNumber(ans.Confidence))
+                sb.Append(",\"probabilities\":{")
+
+                let levelCount = ans.ScoreProbabilities.Count
+                for i in 0 ... levelCount {
+                    if i > 0 {
+                        sb.Append(',')
+                    }
+                    let key = i.ToString(CultureInfo.InvariantCulture)
+                    var prob = 0.0
+                    if ans.ScoreProbabilities.TryGetValue(key, out let p) {
+                        prob = p
+                    }
+                    sb.Append(CanonicalJson.EscapeString(key))
+                    sb.Append(':')
+                    sb.Append(FormatJsonNumber(prob))
+                }
+
+                sb.Append("},\"legend\":{")
+                let legendCount = ans.ScoreLegend.Count
+                for i in 0 ... legendCount {
+                    if i > 0 {
+                        sb.Append(',')
+                    }
+                    let key = i.ToString(CultureInfo.InvariantCulture)
+                    var label = ""
+                    if ans.ScoreLegend.TryGetValue(key, out let l) {
+                        label = l
+                    }
+                    sb.Append(CanonicalJson.EscapeString(key))
+                    sb.Append(':')
+                    sb.Append(CanonicalJson.EscapeString(label))
+                }
+                sb.Append("}}")
+                return
+            }
+
+            // Noul
+            sb.Append("{\"type\":\"noul\",\"noul\":")
+            sb.Append(FormatJsonNumber(ans.NoulValue))
+            sb.Append('}')
+        }
+
+        private func FormatJsonNumber(value float64) string {
+            if Double.IsNaN(value) || Double.IsInfinity(value) {
+                return "0"
+            }
+            let rounded = Math.Round(value, 6)
+            return rounded.ToString("G", CultureInfo.InvariantCulture)
+        }
+
+        private func CloneOptions(src DecisionOptions?) DecisionOptions {
+            let dst = DecisionOptions()
+            if let s = src {
+                dst.ChoiceTemperature = s.ChoiceTemperature
+                dst.ScoreTemperature = s.ScoreTemperature
+                dst.NoulTemperature = s.NoulTemperature
+                dst.MinLabelMass = s.MinLabelMass
+                dst.Permutations = s.Permutations
+                dst.Policy = s.Policy
+                dst.NoulMode = s.NoulMode
+                dst.IncludeRawLogits = s.IncludeRawLogits
+                dst.FenceNonce = s.FenceNonce
+            }
+            return dst
+        }
+    }
+}

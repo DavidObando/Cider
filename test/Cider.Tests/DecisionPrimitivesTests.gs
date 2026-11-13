@@ -7,14 +7,25 @@ import Xunit
 public class DecisionPrimitivesTests {
     @Fact
     public func ChoiceConfidence_UniformDistribution_ReturnsZero() {
-        let conf = DecisionMath.ChoiceConfidence(0.25, 4)
-        Assert.Equal(0.0, conf, 6)
+        Assert.Equal(0.0, DecisionMath.ChoiceConfidence(0.5, 2), 6)
+        Assert.Equal(0.0, DecisionMath.ChoiceConfidence(0.25, 4), 6)
+        Assert.Equal(0.0, DecisionMath.ChoiceConfidence(0.1, 10), 6)
+        Assert.Equal(0.0, DecisionMath.ChoiceConfidence(0.05, 4), 6)
     }
 
     @Fact
     public func ChoiceConfidence_CertainDistribution_ReturnsOne() {
-        let conf = DecisionMath.ChoiceConfidence(1.0, 4)
-        Assert.Equal(1.0, conf, 6)
+        Assert.Equal(1.0, DecisionMath.ChoiceConfidence(1.0, 1), 6)
+        Assert.Equal(1.0, DecisionMath.ChoiceConfidence(1.0, 2), 6)
+        Assert.Equal(1.0, DecisionMath.ChoiceConfidence(1.0, 4), 6)
+    }
+
+    @Fact
+    public func ChoiceConfidence_JevReferencePairs_MatchFormula() {
+        Assert.Equal(0.50, DecisionMath.ChoiceConfidence(0.75, 2), 6)
+        Assert.Equal(0.55, DecisionMath.ChoiceConfidence(0.70, 3), 6)
+        Assert.Equal(0.40, DecisionMath.ChoiceConfidence(0.55, 4), 6)
+        Assert.Equal(0.75, DecisionMath.ChoiceConfidence(0.80, 5), 6)
     }
 
     @Fact
@@ -25,6 +36,39 @@ public class DecisionPrimitivesTests {
         Assert.Equal(1.0, probs[0] + probs[1], 6)
         Assert.True(probs[0] > 0.88)
         Assert.True(probs[1] < 0.12)
+
+        let cooler = DecisionMath.Softmax(logits, 0.5)
+        let warmer = DecisionMath.Softmax(logits, 2.0)
+        Assert.True(cooler[0] > probs[0])
+        Assert.True(warmer[0] < probs[0])
+    }
+
+    @Fact
+    public func Softmax_ExtremeAndEdgeCaseLogits_RemainsNumericallyStable() {
+        let extreme = DecisionMath.Softmax([]float64{1000.0, -1000.0, -1000.0}, 1.0)
+        Assert.Equal(3, extreme.Length)
+        Assert.False(Double.IsNaN(extreme[0]))
+        Assert.False(Double.IsNaN(extreme[1]))
+        Assert.Equal(1.0, extreme[0], 6)
+        Assert.Equal(0.0, extreme[1], 6)
+        Assert.Equal(0.0, extreme[2], 6)
+
+        let equalHigh = DecisionMath.Softmax([]float64{1000.0, 1000.0, 1000.0, 1000.0}, 1.0)
+        for i in 0 ... equalHigh.Length {
+            Assert.Equal(0.25, equalHigh[i], 6)
+        }
+
+        let equalLow = DecisionMath.Softmax([]float64{-1000.0, -1000.0, -1000.0, -1000.0}, 1.0)
+        for i in 0 ... equalLow.Length {
+            Assert.Equal(0.25, equalLow[i], 6)
+        }
+
+        let single = DecisionMath.Softmax([]float64{42.5}, 1.0)
+        Assert.Equal(1, single.Length)
+        Assert.Equal(1.0, single[0], 6)
+
+        let empty = DecisionMath.Softmax([]float64{}, 1.0)
+        Assert.Equal(0, empty.Length)
     }
 
     @Fact
@@ -36,5 +80,120 @@ public class DecisionPrimitivesTests {
 
         Assert.Equal(1.75, score, 6)
         Assert.Equal(0.625, conf, 6)
+
+        let bimodal2 = []float64{0.5, 0.5}
+        Assert.Equal(0.5, DecisionMath.ExpectedScore(bimodal2), 6)
+        Assert.Equal(0.0, DecisionMath.ScoreConfidence(bimodal2), 6)
+
+        let bimodal4 = []float64{0.5, 0.0, 0.0, 0.5}
+        Assert.Equal(1.5, DecisionMath.ExpectedScore(bimodal4), 6)
+        Assert.Equal(0.0, DecisionMath.ScoreConfidence(bimodal4), 6)
+
+        let concentrated = []float64{0.0, 0.0, 1.0, 0.0}
+        Assert.Equal(2.0, DecisionMath.ExpectedScore(concentrated), 6)
+        Assert.Equal(1.0, DecisionMath.ScoreConfidence(concentrated), 6)
+    }
+
+    @Fact
+    public func EntropyConfidence_TopProbability_LogSumExp_And_ComputeLabelMass_WorkCorrectly() {
+        let uniform = []float64{0.25, 0.25, 0.25, 0.25}
+        let oneHot = []float64{0.0, 1.0, 0.0, 0.0}
+        Assert.Equal(0.0, DecisionMath.EntropyConfidence(uniform), 6)
+        Assert.Equal(1.0, DecisionMath.EntropyConfidence(oneHot), 6)
+        Assert.Equal(1.0, DecisionMath.EntropyConfidence([]float64{1.0}), 6)
+
+        let (bestIdx, bestProb) = DecisionMath.TopProbability([]float64{0.15, 0.65, 0.20})
+        Assert.Equal(1, bestIdx)
+        Assert.Equal(0.65, bestProb, 6)
+
+        let (tieIdx, tieProb) = DecisionMath.TopProbability([]float64{0.5, 0.5})
+        Assert.Equal(0, tieIdx)
+        Assert.Equal(0.5, tieProb, 6)
+
+        let lse = DecisionMath.LogSumExp([]float64{1000.0, 1000.0})
+        Assert.Equal(1000.0 + Math.Log(2.0), lse, 6)
+        Assert.True(Double.IsNegativeInfinity(DecisionMath.LogSumExp([]float64{})))
+
+        let labelLogits = []float64{2.0, 1.0}
+        let labelLse = DecisionMath.LogSumExp(labelLogits)
+        Assert.Equal(1.0, DecisionMath.ComputeLabelMass(labelLogits, labelLse), 6)
+        Assert.Equal(0.5, DecisionMath.ComputeLabelMass(labelLogits, labelLse + Math.Log(2.0)), 6)
+        Assert.Equal(0.0, DecisionMath.ComputeLabelMass([]float64{}, labelLse), 6)
+    }
+
+    @Fact
+    public func NoulPrimitives_Binary_Permuted_And_RatingDigits_WorkCorrectly() {
+        let pEqual = DecisionMath.NoulFromBinaryLogits(1.0, 1.0, 1.0)
+        Assert.Equal(0.5, pEqual, 6)
+
+        let pTrueHigh = DecisionMath.NoulFromBinaryLogits(2.0, 0.0, 1.0)
+        Assert.Equal(1.0 / (1.0 + Math.Exp(-2.0)), pTrueHigh, 6)
+
+        let biasedForward = DecisionMath.NoulFromBinaryLogits(2.5, 1.0, 1.0)
+        Assert.True(biasedForward > 0.80)
+        let permutedUnbiased = DecisionMath.NoulFromPermutedLogits(2.5, 1.0, 1.0, 2.5, 1.0)
+        Assert.Equal(0.5, permutedUnbiased, 6)
+
+        let minDigits = []float64{100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}
+        let midDigits = []float64{0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 0.0}
+        let maxDigits = []float64{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0}
+
+        Assert.Equal(0.01, DecisionMath.NoulFromRatingDigits(minDigits, 1.0), 6)
+        Assert.Equal(0.50, DecisionMath.NoulFromRatingDigits(midDigits, 1.0), 6)
+        Assert.Equal(0.99, DecisionMath.NoulFromRatingDigits(maxDigits, 1.0), 6)
+    }
+
+    @Fact
+    public func CalibrationMetrics_And_FitTemperature_ImproveNllAndEceOnOverconfidentLogits() {
+        Assert.Equal(0.0, DecisionMath.BrierScore([]float64{1.0, 0.0}, []bool{true, false}), 6)
+        Assert.Equal(0.25, DecisionMath.BrierScore([]float64{0.5, 0.5}, []bool{true, false}), 6)
+
+        Assert.Equal(0.0, DecisionMath.NegativeLogLikelihood([]float64{1.0, 1.0}), 6)
+        Assert.Equal(Math.Log(2.0), DecisionMath.NegativeLogLikelihood([]float64{0.5, 0.5}), 6)
+
+        let overConf = []float64{1.0, 1.0}
+        let outcomes = []bool{true, false}
+        Assert.Equal(0.5, DecisionMath.ExpectedCalibrationError(overConf, outcomes, 10), 6)
+
+        let logitRows = [][]float64{
+            []float64{3.0, 0.0},
+            []float64{3.0, 0.0},
+            []float64{3.0, 0.0},
+            []float64{3.0, 0.0},
+            []float64{0.0, 3.0},
+            []float64{0.0, 3.0},
+            []float64{0.0, 3.0},
+            []float64{0.0, 3.0}
+        }
+        let goldIndices = []int32{0, 0, 0, 1, 1, 1, 1, 0}
+        let correctFlags = []bool{true, true, true, false, true, true, true, false}
+
+        let rawGoldProbs = [8]float64
+        let rawConfs = [8]float64
+        for i in 0 ... 8 {
+            let p = DecisionMath.Softmax(logitRows[i], 1.0)
+            rawGoldProbs[i] = p[goldIndices[i]]
+            let (_, topP) = DecisionMath.TopProbability(p)
+            rawConfs[i] = topP
+        }
+        let nllBefore = DecisionMath.NegativeLogLikelihood(rawGoldProbs)
+        let eceBefore = DecisionMath.ExpectedCalibrationError(rawConfs, correctFlags, 10)
+
+        let fittedTemp = DecisionMath.FitTemperature(logitRows, goldIndices, 0.1, 5.0, 100)
+        Assert.True(fittedTemp > 1.5)
+
+        let calGoldProbs = [8]float64
+        let calConfs = [8]float64
+        for i in 0 ... 8 {
+            let p = DecisionMath.Softmax(logitRows[i], fittedTemp)
+            calGoldProbs[i] = p[goldIndices[i]]
+            let (_, topP) = DecisionMath.TopProbability(p)
+            calConfs[i] = topP
+        }
+        let nllAfter = DecisionMath.NegativeLogLikelihood(calGoldProbs)
+        let eceAfter = DecisionMath.ExpectedCalibrationError(calConfs, correctFlags, 10)
+
+        Assert.True(nllAfter < nllBefore)
+        Assert.True(eceAfter < eceBefore)
     }
 }

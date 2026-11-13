@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <!-- Repository uses SHA-256 Git object format; disable SDK SourceLink SHA-1 validation -->
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+  </PropertyGroup>
+</Project>

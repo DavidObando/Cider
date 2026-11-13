@@ -18,7 +18,7 @@ See **[`docs/DESIGN.md`](docs/DESIGN.md)** for the full architecture and enginee
 
 ## Building & Testing
 
-Requires the .NET 10 SDK and `Gsharp.NET.Sdk` `0.5.460-g21e3f30fa3` (pinned in [`global.json`](global.json)):
+Requires the .NET 10 SDK and `Gsharp.NET.Sdk` `0.5.698` (pinned in [`global.json`](global.json)):
 
 ```sh
 dotnet build Cider.slnx

@@ -1,0 +1,99 @@
+package Cider
+
+import System
+import System.Collections.Generic
+import System.IO
+import System.Text.Json
+
+// Resolves local Ollama model names (e.g. "qwen3.8:27b", "qwen3:0.6b") directly to their
+// on-disk GGUF blob files under ~/.ollama/models/blobs/ without requiring the Ollama daemon.
+public shared class OllamaBlobResolver {
+    public func GetDefaultModelsRoot() string {
+        let envModels = Environment.GetEnvironmentVariable("OLLAMA_MODELS")
+        if let customRoot = envModels && customRoot.Length > 0 {
+            return customRoot
+        }
+        let home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+        return Path.Combine(home, ".ollama", "models")
+    }
+
+    // Resolves either a direct .gguf file path or an Ollama model tag to an existing GGUF file path,
+    // or returns nil if not found locally.
+    public func TryResolveGgufPath(modelOrPath string, modelsRoot string? = nil) string? {
+        if modelOrPath.Length == 0 {
+            return nil
+        }
+
+        if File.Exists(modelOrPath) {
+            return Path.GetFullPath(modelOrPath)
+        }
+
+        let root = modelsRoot ?? GetDefaultModelsRoot()
+        if !Directory.Exists(root) {
+            return nil
+        }
+
+        var repoPart = modelOrPath
+        var tagPart = "latest"
+        let colonIdx = modelOrPath.IndexOf(':')
+        if colonIdx >= 0 {
+            repoPart = modelOrPath[..colonIdx]
+            tagPart = modelOrPath[(colonIdx + 1)..]
+            if tagPart.Length == 0 {
+                tagPart = "latest"
+            }
+        }
+
+        var namespaceAndModel = repoPart
+        if !repoPart.Contains('/') {
+            namespaceAndModel = Path.Combine("library", repoPart)
+        } else {
+            namespaceAndModel = repoPart.Replace('/', Path.DirectorySeparatorChar)
+        }
+
+        let candidateManifests = []string{
+            Path.Combine(root, "manifests-v2", "ollama.com", namespaceAndModel, tagPart),
+            Path.Combine(root, "manifests", "registry.ollama.ai", namespaceAndModel, tagPart)
+        }
+
+        for manifestPath in candidateManifests {
+            if File.Exists(manifestPath) {
+                if let blobPath = TryExtractModelBlobFromManifest(manifestPath, root) {
+                    return blobPath
+                }
+            }
+        }
+
+        return nil
+    }
+
+    public func TryExtractModelBlobFromManifest(manifestPath string, modelsRoot string) string? {
+        try {
+            let jsonText = File.ReadAllText(manifestPath)
+            using let doc = JsonDocument.Parse(jsonText)
+            let rootElem = doc.RootElement
+            if rootElem.TryGetProperty("layers", out let layersElem) && layersElem.ValueKind == JsonValueKind.Array {
+                for layer in layersElem.EnumerateArray() {
+                    if layer.TryGetProperty("mediaType", out let mediaElem) {
+                        let mediaType = mediaElem.GetString() ?? ""
+                        if mediaType == "application/vnd.ollama.image.model" {
+                            if layer.TryGetProperty("digest", out let digestElem) {
+                                let digest = digestElem.GetString() ?? ""
+                                if digest.StartsWith("sha256:") {
+                                    let blobFileName = digest.Replace(':', '-')
+                                    let blobPath = Path.Combine(modelsRoot, "blobs", blobFileName)
+                                    if File.Exists(blobPath) {
+                                        return blobPath
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception) {
+            return nil
+        }
+        return nil
+    }
+}

@@ -12,12 +12,12 @@ G# (`DavidObando/gsharp`) is a modern, null-safe, expression-oriented .NET langu
 ## 1. Project & Build Setup (`Gsharp.NET.Sdk`, `.gsproj`, `dotnet`, `gsfmt`)
 
 ### `global.json` & `.gsproj` Structure
-A `.gsproj` is an SDK-style MSBuild project layered on `Microsoft.NET.Sdk`. Pin `Gsharp.NET.Sdk` either via `global.json` or inline in `<Project Sdk="Gsharp.NET.Sdk/0.5.212">`:
+A `.gsproj` is an SDK-style MSBuild project layered on `Microsoft.NET.Sdk`. Pin `Gsharp.NET.Sdk` either via `global.json` or inline in `<Project Sdk="Gsharp.NET.Sdk/0.5.698">`:
 
 ```json title="global.json"
 {
   "msbuild-sdks": {
-    "Gsharp.NET.Sdk": "0.5.212"
+    "Gsharp.NET.Sdk": "0.5.698"
   }
 }
 ```
@@ -363,7 +363,7 @@ public open class Buffer(capacity int32) {
     private let items []int32 = [capacity]int32
     public var Count int32 = 0
 
-    public shared {
+    shared {
         public var TotalCreated int32 = 0
         init {
             TotalCreated = 0

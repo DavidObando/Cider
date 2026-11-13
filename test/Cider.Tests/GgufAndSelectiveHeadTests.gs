@@ -1,0 +1,249 @@
+package Cider.Tests
+
+import Cider
+import Cider.Native
+import System
+import System.Collections.Generic
+import Xunit
+
+public class GgufAndSelectiveHeadTests {
+    @Fact
+    public func GgufWriter_And_GgufFile_ParseSyntheticMetadataVocabularyAndTensors() {
+        let ggufBytes = BuildTestSyntheticGguf()
+        using let gguf = GgufFile.FromBytes(ggufBytes)
+
+        Assert.Equal(3U, gguf.Version)
+        Assert.Equal("qwen3", gguf.GetArchitecture())
+        Assert.Equal(32, gguf.GetEmbeddingLength())
+        Assert.Equal(10, gguf.GetVocabSize())
+        Assert.Equal("cider-synthetic-qwen3", gguf.GetString("general.name"))
+
+        let tokens = gguf.GetStringArray("tokenizer.ggml.tokens")
+        Assert.Equal(10, tokens.Length)
+        Assert.Equal("<|im_start|>", tokens[0])
+        Assert.Equal("<|im_end|>", tokens[1])
+        Assert.Equal("<think>", tokens[2])
+        Assert.Equal("</think>", tokens[3])
+        Assert.Equal("A", tokens[4])
+        Assert.Equal("2", tokens[9])
+
+        Assert.True(gguf.HasTensor("token_embd.weight"))
+        Assert.True(gguf.HasTensor("output_norm.weight"))
+        Assert.True(gguf.HasTensor("output.weight"))
+
+        if let outInfo = gguf.TryGetTensor("output.weight") {
+            Assert.Equal(GgmlType.F32, outInfo.Type)
+            Assert.Equal(2, outInfo.Dimensions.Length)
+            Assert.Equal(32UL, outInfo.Dimensions[0])
+            Assert.Equal(10UL, outInfo.Dimensions[1])
+            Assert.Equal(1280L, outInfo.ByteLength)
+        } else {
+            Assert.True(false)
+        }
+    }
+
+    @Fact
+    public func GgufTokenizer_EncodesSpecialTokens_And_EnforcesSingleTokenLabels() {
+        let ggufBytes = BuildTestSyntheticGguf()
+        using let gguf = GgufFile.FromBytes(ggufBytes)
+        let tokenizer = GgufTokenizer.FromGguf(gguf)
+
+        Assert.Equal(4, tokenizer.ResolveSingleTokenLabel("A"))
+        Assert.Equal(5, tokenizer.ResolveSingleTokenLabel("B"))
+        Assert.Equal(6, tokenizer.ResolveSingleTokenLabel("C"))
+        Assert.Equal(7, tokenizer.ResolveSingleTokenLabel("0"))
+        Assert.Equal(8, tokenizer.ResolveSingleTokenLabel("1"))
+        Assert.Equal(9, tokenizer.ResolveSingleTokenLabel("2"))
+
+        let encoded = tokenizer.Encode("<|im_start|>A<|im_end|><think></think>B", true)
+        Assert.Equal(6, encoded.Length)
+        Assert.Equal(0, encoded[0])
+        Assert.Equal(4, encoded[1])
+        Assert.Equal(1, encoded[2])
+        Assert.Equal(2, encoded[3])
+        Assert.Equal(3, encoded[4])
+        Assert.Equal(5, encoded[5])
+
+        let decoded = tokenizer.Decode(encoded)
+        Assert.Equal("<|im_start|>A<|im_end|><think></think>B", decoded)
+
+        var threwMulti = false
+        try {
+            tokenizer.ResolveSingleTokenLabel("AB")
+        } catch (ex DecisionValidationException) {
+            threwMulti = true
+            Assert.Equal(422, ex.StatusCode)
+        }
+        Assert.True(threwMulti)
+
+        var threwEmpty = false
+        try {
+            tokenizer.ResolveSingleTokenLabel("")
+        } catch (ex DecisionValidationException) {
+            threwEmpty = true
+            Assert.Equal(422, ex.StatusCode)
+        }
+        Assert.True(threwEmpty)
+    }
+
+    @Fact
+    public func SelectiveLmHead_DotRow_And_ComputeCandidateLogits_MatchAcrossAllQuantizationFormats() {
+        let embdDim = 32
+        let rowCount = 3
+        let weights = [rowCount * embdDim]float32
+        let hidden = [embdDim]float32
+
+        for d in 0 ... embdDim {
+            hidden[d] = float32((d % 7) - 3) * 0.25F
+            weights[d] = float32((d % 5) - 2) * 0.20F
+            weights[embdDim + d] = float32(d - 16) * 0.05F
+            weights[2 * embdDim + d] = if d % 2 == 0 { 0.35F } else { -0.15F }
+        }
+
+        let expected = [rowCount]float64
+        for r in 0 ... rowCount {
+            var sum = 0.0
+            for d in 0 ... embdDim {
+                sum = sum + float64(weights[r * embdDim + d] * hidden[d])
+            }
+            expected[r] = sum
+        }
+
+        let candidateIds = []int32{0, 1, 2}
+
+        let f32Bytes = GgufWriter.EncodeF32(weights)
+        let f32Logits = SelectiveLmHead.ComputeCandidateLogits(f32Bytes, embdDim, GgmlType.F32, hidden, candidateIds)
+
+        let f16Bytes = GgufWriter.EncodeF16(weights)
+        let f16Logits = SelectiveLmHead.ComputeCandidateLogits(f16Bytes, embdDim, GgmlType.F16, hidden, candidateIds)
+
+        let bf16Bytes = GgufWriter.EncodeBF16(weights)
+        let bf16Logits = SelectiveLmHead.ComputeCandidateLogits(bf16Bytes, embdDim, GgmlType.BF16, hidden, candidateIds)
+
+        let q8Bytes = GgufWriter.EncodeQ8_0(weights)
+        let q8Logits = SelectiveLmHead.ComputeCandidateLogits(q8Bytes, embdDim, GgmlType.Q8_0, hidden, candidateIds)
+
+        let q4Bytes = GgufWriter.EncodeQ4_0(weights)
+        let q4Logits = SelectiveLmHead.ComputeCandidateLogits(q4Bytes, embdDim, GgmlType.Q4_0, hidden, candidateIds)
+
+        for r in 0 ... rowCount {
+            Assert.True(Math.Abs(f32Logits[r] - expected[r]) < 1e-5)
+            Assert.True(Math.Abs(f16Logits[r] - expected[r]) < 1e-2)
+            Assert.True(Math.Abs(bf16Logits[r] - expected[r]) < 2e-2)
+            Assert.True(Math.Abs(q8Logits[r] - expected[r]) < 5e-2)
+            Assert.True(Math.Abs(q4Logits[r] - expected[r]) < 0.35)
+        }
+    }
+
+    @Fact
+    public func Qwen3ManagedBackend_EvaluatesMultiQuestionRequest_EndToEnd() {
+        let ggufBytes = BuildTestSyntheticGguf()
+        using let backend = Qwen3ManagedBackend.FromBytes(ggufBytes)
+        let client = DecisionClient(backend, "cider-synthetic-qwen3")
+
+        let req = DecisionRequest.Create(
+            "cider-synthetic-qwen3",
+            "Order #1024 was delivered on time and the customer is delighted.",
+            NamedQuestion(
+                "sentiment",
+                Question.ChoiceFromKeys("Classify sentiment.", "positive", "neutral", "negative")
+            ),
+            NamedQuestion(
+                "satisfaction",
+                Question.Score("Rate customer satisfaction.", "Unhappy", "Okay", "Delighted")
+            ),
+            NamedQuestion(
+                "resolved",
+                Question.Noul("Was the order delivered?", "Delivered on time", "Not delivered")
+            )
+        )
+
+        let resp = client.Decide(req)
+        Assert.Equal("cider-synthetic-qwen3", resp.Model)
+        Assert.Equal(3, resp.Answers.Length)
+        Assert.Equal(3, resp.Usage.Branches)
+        Assert.True(resp.Usage.InputTokens > 0)
+        Assert.True(resp.Usage.CachedTokens > 0)
+        Assert.True(resp.Usage.MinObservedLabelMass > 0.20)
+
+        let choiceAns = resp.GetAnswer("sentiment")
+        Assert.NotNull(choiceAns)
+        if let ca = choiceAns {
+            Assert.Equal(QuestionKind.Choice, ca.Kind)
+            Assert.Equal("positive", ca.SelectedChoice)
+            Assert.True(ca.ChoiceProbabilities["positive"] > ca.ChoiceProbabilities["neutral"])
+            Assert.True(ca.ChoiceProbabilities["neutral"] > ca.ChoiceProbabilities["negative"])
+            Assert.True(ca.Confidence > 0.5)
+        }
+
+        let scoreAns = resp.GetAnswer("satisfaction")
+        Assert.NotNull(scoreAns)
+        if let sa = scoreAns {
+            Assert.Equal(QuestionKind.Score, sa.Kind)
+            Assert.True(sa.ScoreValue > 1.5)
+            Assert.True(sa.ScoreProbabilities["2"] > sa.ScoreProbabilities["1"])
+            Assert.True(sa.ScoreProbabilities["1"] > sa.ScoreProbabilities["0"])
+        }
+
+        let noulAns = resp.GetAnswer("resolved")
+        Assert.NotNull(noulAns)
+        if let na = noulAns {
+            Assert.Equal(QuestionKind.Noul, na.Kind)
+            Assert.True(na.NoulValue > 0.75)
+        }
+    }
+
+    private func BuildTestSyntheticGguf() []uint8 {
+        let tokens = []string{
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+            "A",
+            "B",
+            "C",
+            "0",
+            "1",
+            "2"
+        }
+        let embdDim = 32
+        let vocabSize = tokens.Length
+
+        let embdValues = [vocabSize * embdDim]float32
+        for i in 0 ... embdValues.Length {
+            embdValues[i] = 0.25F
+        }
+
+        let normValues = [embdDim]float32
+        for d in 0 ... embdDim {
+            normValues[d] = 1.0F
+        }
+
+        // Row values per token:
+        // Special tokens (0..3) get -0.5F so label tokens (4..9) hold almost all probability mass.
+        // "A" (4) > "B" (5) > "C" (6), and "2" (9) > "1" (8) > "0" (7).
+        let rowScales = []float32{-0.5F, -0.5F, -0.5F, -0.5F, 0.10F, 0.05F, 0.01F, 0.01F, 0.05F, 0.10F}
+        let outValues = [vocabSize * embdDim]float32
+        for r in 0 ... vocabSize {
+            let scale = rowScales[r]
+            for d in 0 ... embdDim {
+                outValues[r * embdDim + d] = scale
+            }
+        }
+
+        let dims2d = []uint64{uint64(embdDim), uint64(vocabSize)}
+        let dims1d = []uint64{uint64(embdDim)}
+
+        let tensors = []GgufSyntheticTensor{
+            GgufWriter.CreateF32Tensor("token_embd.weight", dims2d, embdValues),
+            GgufWriter.CreateF32Tensor("output_norm.weight", dims1d, normValues),
+            GgufWriter.CreateF32Tensor("output.weight", dims2d, outValues)
+        }
+
+        let extras = map[string, string]{
+            "general.name": "cider-synthetic-qwen3"
+        }
+
+        return GgufWriter.BuildSyntheticGguf(tokens, []string{}, tensors, "qwen3", embdDim, 32, extras)
+    }
+}
