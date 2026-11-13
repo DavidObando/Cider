@@ -42,14 +42,15 @@ jobs:
       - name: Restore
         run: dotnet restore Cider.slnx
 
+      - name: Restore .NET local tools
+        run: dotnet tool restore
+
       - name: Show Nerdbank.GitVersioning version
         run: |
-          dotnet tool install --global nbgv || dotnet tool update --global nbgv
-          export PATH="$PATH:$HOME/.dotnet/tools"
           mirror_dir="$(python3 build/nbgv-sha1-mirror.py)"
-          nbgv get-version -p "$mirror_dir"
+          dotnet nbgv get-version -p "$mirror_dir"
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            simple_version=$(nbgv get-version -p "$mirror_dir" -v SimpleVersion)
+            simple_version=$(dotnet nbgv get-version -p "$mirror_dir" -v SimpleVersion)
             kind=$(python3 build/release-publish.py tag-kind "$GITHUB_REF_NAME")
             if [ "$kind" = none ] || [[ "$GITHUB_REF_NAME" != "v${simple_version}" && "$GITHUB_REF_NAME" != "v${simple_version}-"* ]]; then
               echo "error: tag '$GITHUB_REF_NAME' does not match Nerdbank.GitVersioning SimpleVersion 'v${simple_version}'" >&2
@@ -60,7 +61,7 @@ jobs:
             echo "### Nerdbank.GitVersioning"
             echo ''
             echo '```'
-            nbgv get-version -p "$mirror_dir"
+            dotnet nbgv get-version -p "$mirror_dir"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
