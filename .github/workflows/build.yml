@@ -24,6 +24,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Configure Git for SHA-256 repository checkout
+        run: sudo git config --system init.defaultObjectFormat sha256
+
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
@@ -90,6 +93,9 @@ jobs:
       prerelease: ${{ steps.verify.outputs.prerelease }}
 
     steps:
+      - name: Configure Git for SHA-256 repository checkout
+        run: sudo git config --system init.defaultObjectFormat sha256
+
       - uses: actions/checkout@v5
 
       - name: Download NuGet packages
@@ -138,6 +144,9 @@ jobs:
       id-token: write
 
     steps:
+      - name: Configure Git for SHA-256 repository checkout
+        run: sudo git config --system init.defaultObjectFormat sha256
+
       - uses: actions/checkout@v5
 
       - name: Download NuGet packages
@@ -170,6 +179,9 @@ jobs:
       contents: write
 
     steps:
+      - name: Configure Git for SHA-256 repository checkout
+        run: sudo git config --system init.defaultObjectFormat sha256
+
       - uses: actions/checkout@v5
 
       - name: Check every destination and publish the release
