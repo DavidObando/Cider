@@ -195,13 +195,13 @@ func Main(args []string) {
     }
     Console.WriteLine()
 
-    Console.WriteLine("### 1.3 Temperature Calibration (`DecisionMath.FitTemperature`, 20-Item Benchmark)")
+    Console.WriteLine("### 1.3 Temperature Calibration (`DecisionMath.FitTemperature`, 10-Train / 10-Test Split)")
     Console.WriteLine()
     let nllDeltaPct = PctChange(calResult.PreNll, calResult.PostNll)
     let eceDeltaPct = PctChange(calResult.PreEce, calResult.PostEce)
     let brierDeltaPct = PctChange(calResult.PreBrier, calResult.PostBrier)
-    Console.WriteLine("- **Calibration Dataset**: ${calResult.ItemCount} 4-option items (Top-1 Accuracy = ${FmtF1(calResult.Accuracy * 100.0)}%)")
-    Console.WriteLine("- **Fitted Temperature (`T*`)**: `${FmtF4(calResult.FittedTemperature)}` (grid + golden-section search over `[0.05, 5.0]`)")
+    Console.WriteLine("- **Calibration Dataset**: 20 4-option items (10 train / ${calResult.ItemCount} held-out test, Held-Out Top-1 Accuracy = ${FmtF1(calResult.Accuracy * 100.0)}%)")
+    Console.WriteLine("- **Fitted Temperature (`T*`)**: `${FmtF4(calResult.FittedTemperature)}` (grid + golden-section search over `[0.05, 5.0]` on 10-item train split)")
     Console.WriteLine()
     Console.WriteLine("| Metric | Pre-Calibration (`T = 1.0000`) | Post-Calibration (`T* = ${FmtF4(calResult.FittedTemperature)}`) | Relative Change |")
     Console.WriteLine("| --- | ---: | ---: | ---: |")
@@ -588,9 +588,10 @@ func RunSelectiveLmHeadBenchmarks() []LmHeadBenchRow {
 }
 
 func RunTemperatureCalibrationBenchmark() CalibrationBenchResult {
-    // 20-item 4-option calibration benchmark representing uncalibrated overconfident raw logits
-    // where top-1 accuracy is 75% (15/20 correct, 5 boundary cases where gold is rank-2).
+    // 20-item 4-option calibration benchmark split into a 10-item train set (for FitTemperature)
+    // and a 10-item held-out test set (for reporting pre/post NLL, ECE, and BrierScore).
     let logitRows = [][]float64{
+        // Train split (10 items: 7 correct + 3 overconfident rank-2 boundary cases)
         []float64{4.50, 1.40, -0.30, -1.10},
         []float64{0.80, 4.10, 1.20, -0.70},
         []float64{3.90, 2.20, 0.40, -0.90},
@@ -598,6 +599,10 @@ func RunTemperatureCalibrationBenchmark() CalibrationBenchResult {
         []float64{1.10, -0.60, 1.70, 4.00},
         []float64{4.20, 1.80, 0.10, -0.80},
         []float64{1.90, 3.80, 0.60, -0.50},
+        []float64{3.80, 2.30, 0.40, -0.80},
+        []float64{2.10, 3.70, 0.60, -0.50},
+        []float64{0.40, 2.20, 3.90, 0.30},
+        // Held-out test split (10 items: 8 correct + 2 overconfident rank-2 boundary cases)
         []float64{-0.20, 1.30, 4.40, 0.90},
         []float64{0.50, -0.40, 1.50, 4.10},
         []float64{3.70, 2.10, 0.30, -0.60},
@@ -606,35 +611,49 @@ func RunTemperatureCalibrationBenchmark() CalibrationBenchResult {
         []float64{-0.50, 0.90, 1.80, 4.20},
         []float64{4.10, 1.70, -0.10, -0.90},
         []float64{1.60, 3.90, 0.50, -0.70},
-        // 5 ambiguous boundary items where the model is overconfident in option 0/1/2/3 but gold is second-best:
-        []float64{3.80, 2.30, 0.40, -0.80},
-        []float64{2.10, 3.70, 0.60, -0.50},
-        []float64{0.40, 2.20, 3.90, 0.30},
         []float64{-0.30, 0.70, 2.40, 3.80},
         []float64{3.60, 2.20, 0.50, -0.40}
     }
 
     let goldIndices = []int32{
+        // Train gold indices (items 0..9)
         0, 1, 0, 2, 3,
-        0, 1, 2, 3, 0,
-        1, 2, 3, 0, 1,
-        1, 0, 1, 2, 1
+        0, 1, 1, 0, 1,
+        // Held-out test gold indices (items 10..19)
+        2, 3, 0, 1, 2,
+        3, 0, 1, 2, 1
     }
 
-    let n = logitRows.Length
-    let fittedTemp = DecisionMath.FitTemperature(logitRows, goldIndices, 0.05, 5.0, 200)
+    let trainCount = 10
+    let testCount = logitRows.Length - trainCount
 
-    let preGoldProbs = [n]float64
-    let preConfs = [n]float64
-    let postGoldProbs = [n]float64
-    let postConfs = [n]float64
-    let correct = [n]bool
+    let trainLogits = [trainCount][]float64
+    let trainGold = [trainCount]int32
+    for i in 0 ... trainCount {
+        trainLogits[i] = logitRows[i]
+        trainGold[i] = goldIndices[i]
+    }
+
+    let testLogits = [testCount][]float64
+    let testGold = [testCount]int32
+    for i in 0 ... testCount {
+        testLogits[i] = logitRows[trainCount + i]
+        testGold[i] = goldIndices[trainCount + i]
+    }
+
+    let fittedTemp = DecisionMath.FitTemperature(trainLogits, trainGold, 0.05, 5.0, 200)
+
+    let preGoldProbs = [testCount]float64
+    let preConfs = [testCount]float64
+    let postGoldProbs = [testCount]float64
+    let postConfs = [testCount]float64
+    let correct = [testCount]bool
     var numCorrect = 0
 
-    for i in 0 ... n {
-        let preProbs = DecisionMath.Softmax(logitRows[i], 1.0)
-        let postProbs = DecisionMath.Softmax(logitRows[i], fittedTemp)
-        let gold = goldIndices[i]
+    for i in 0 ... testCount {
+        let preProbs = DecisionMath.Softmax(testLogits[i], 1.0)
+        let postProbs = DecisionMath.Softmax(testLogits[i], fittedTemp)
+        let gold = testGold[i]
 
         preGoldProbs[i] = preProbs[gold]
         postGoldProbs[i] = postProbs[gold]
@@ -657,10 +676,10 @@ func RunTemperatureCalibrationBenchmark() CalibrationBenchResult {
     let postEce = DecisionMath.ExpectedCalibrationError(postConfs, correct, 5)
     let preBrier = DecisionMath.BrierScore(preConfs, correct)
     let postBrier = DecisionMath.BrierScore(postConfs, correct)
-    let accuracy = float64(numCorrect) / float64(n)
+    let accuracy = float64(numCorrect) / float64(testCount)
 
     return CalibrationBenchResult(
-        n,
+        testCount,
         accuracy,
         fittedTemp,
         preNll,
@@ -865,7 +884,7 @@ func RunLiveBatteryWithOllama(modelName string) LiveBenchmarkSummary {
 
 func RunLiveBatteryWithManagedGguf(modelName string, ggufPath string) LiveBenchmarkSummary {
     try {
-        using let backend = Qwen3ManagedBackend.FromFile(ggufPath, 64)
+        using let backend = Qwen3ManagedBackend.FromFile(ggufPath, 64, true)
         return EvaluateBackendOnLiveBattery(backend, modelName, PromptPolicy.PromptStructureV1)
     } catch (e Exception) {
         return LiveBenchmarkSummary(

@@ -43,6 +43,8 @@ project.fragment.lock.json
 *.tmp
 *.actual
 *.binlog
+__pycache__/
+*.py[cod]
 
 # Local model weights / caches
 models/

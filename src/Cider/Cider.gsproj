@@ -3,9 +3,15 @@
   <PropertyGroup>
     <OutputType>Library</OutputType>
     <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>Cider</AssemblyName>
     <RootNamespace>Cider</RootNamespace>
-    <PackageId>Cider</PackageId>
-    <Description>Low-level System One decision model library for .NET written in G#.</Description>
+    <PackageId>Cider.NET</PackageId>
+    <Title>Cider.NET — System One Decision Model Library for .NET</Title>
+    <Description>Low-level Jev-compatible System One decision model library (Choice, Score, Noul) for .NET written in G#, supporting small Qwen models via in-process GGUF or Ollama/SystemOne HTTP backends.</Description>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 
 </Project>

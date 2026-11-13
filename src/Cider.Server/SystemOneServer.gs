@@ -20,6 +20,7 @@ public class SystemOneServer : IDisposable {
     public var EnforceModelId bool = false
     public var ApiKey string? = nil
     public var MaxInflight int32 = 8
+    public var MaxRequestBodyBytes int64 = 1048576L
 
     private var currentInflight int32 = 0
     private var listener HttpListener? = nil
@@ -135,34 +136,48 @@ public class SystemOneServer : IDisposable {
                 return 529, headers, "{\"error\": \"Server overloaded\"}"
             }
 
-            let normMethod = NormalizeMethod(method)
-            let normPath = NormalizePath(path)
-
-            if normPath == "/health" {
-                if normMethod != "GET" {
-                    return 405, headers, "{\"error\":\"Method not allowed\"}"
-                }
-                return 200, headers, SystemOneServer.FormatHealthJson(ServedModelId)
+            let maxBytes = if MaxRequestBodyBytes > 0L { MaxRequestBodyBytes } else { 1048576L }
+            if int64(Encoding.UTF8.GetByteCount(requestBody)) > maxBytes {
+                return 413, headers, "{\"error\":\"Request payload too large\"}"
             }
 
-            if normPath == "/v1/models" {
-                if normMethod != "GET" {
-                    return 405, headers, "{\"error\":\"Method not allowed\"}"
-                }
-                return 200, headers, SystemOneServer.FormatModelsJson(ServedModelId)
-            }
-
-            if normPath == "/v1/systemone" || normPath == "/v1/classifier" {
-                if normMethod != "POST" {
-                    return 405, headers, "{\"error\":\"Method not allowed\"}"
-                }
-                return HandleDecisionPost(requestBody, headers)
-            }
-
-            return 404, headers, "{\"error\":\"Not found\"}"
+            return DispatchAdmittedRequest(method, path, requestBody, headers)
         } finally {
             Interlocked.Decrement(ref currentInflight)
         }
+    }
+
+    private func DispatchAdmittedRequest(
+        method string,
+        path string,
+        requestBody string,
+        headers map[string, string]
+    ) (statusCode int32, respHeaders map[string, string], responseBody string) {
+        let normMethod = NormalizeMethod(method)
+        let normPath = NormalizePath(path)
+
+        if normPath == "/health" {
+            if normMethod != "GET" {
+                return 405, headers, "{\"error\":\"Method not allowed\"}"
+            }
+            return 200, headers, SystemOneServer.FormatHealthJson(ServedModelId)
+        }
+
+        if normPath == "/v1/models" {
+            if normMethod != "GET" {
+                return 405, headers, "{\"error\":\"Method not allowed\"}"
+            }
+            return 200, headers, SystemOneServer.FormatModelsJson(ServedModelId)
+        }
+
+        if normPath == "/v1/systemone" || normPath == "/v1/classifier" {
+            if normMethod != "POST" {
+                return 405, headers, "{\"error\":\"Method not allowed\"}"
+            }
+            return HandleDecisionPost(requestBody, headers)
+        }
+
+        return 404, headers, "{\"error\":\"Not found\"}"
     }
 
     private func HandleDecisionPost(
@@ -203,7 +218,7 @@ public class SystemOneServer : IDisposable {
         while !cancellationToken.IsCancellationRequested && httpListener.IsListening {
             try {
                 let ctx = httpListener.GetContext()
-                Task.Run(() -> HandleHttpListenerContext(ctx))
+                Task.Run(() -> ProcessHttpContext(ctx))
             } catch (HttpListenerException) {
                 break
             } catch (ObjectDisposedException) {
@@ -216,45 +231,106 @@ public class SystemOneServer : IDisposable {
         }
     }
 
-    private func HandleHttpListenerContext(ctx HttpListenerContext) {
+    private func ProcessHttpContext(ctx HttpListenerContext) {
+        let inflight = Interlocked.Increment(ref currentInflight)
         try {
+            let headers = map[string, string]{
+                "Content-Type": "application/json"
+            }
+
+            if inflight > MaxInflight {
+                headers["Retry-After"] = "1"
+                WriteHttpResponse(ctx.Response, 529, headers, "{\"error\": \"Server overloaded\"}")
+                return
+            }
+
             let req = ctx.Request
             let method = req.HttpMethod ?? "GET"
             let rawPath = if let u = req.Url { u.AbsolutePath } else { "/" }
             let authHeader = req.Headers["Authorization"]
 
-            var bodyText = ""
-            if req.HasEntityBody {
-                using let reader = StreamReader(req.InputStream, Encoding.UTF8, true, 4096, true)
-                bodyText = reader.ReadToEnd()
-            }
-
-            let (statusCode, respHeaders, respBody) = HandleRawRequest(method, rawPath, authHeader, bodyText)
-            let resp = ctx.Response
-            resp.StatusCode = statusCode
-            if statusCode == 529 {
-                resp.StatusDescription = "Server Overloaded"
-            }
-
-            for kv in respHeaders {
-                if kv.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase) {
-                    resp.ContentType = kv.Value
-                } else {
-                    resp.Headers[kv.Key] = kv.Value
+            if let requiredKey = ApiKey && requiredKey.Length > 0 {
+                let expectedHeader = "Bearer " + requiredKey
+                let actualHeader = if let ah = authHeader { ah.Trim() } else { "" }
+                if actualHeader != expectedHeader {
+                    WriteHttpResponse(ctx.Response, 401, headers, "{\"error\": \"Unauthorized\"}")
+                    return
                 }
             }
 
-            let payloadBytes = Encoding.UTF8.GetBytes(respBody)
-            resp.ContentLength64 = int64(payloadBytes.Length)
-            resp.OutputStream.Write(payloadBytes, 0, payloadBytes.Length)
-            resp.OutputStream.Close()
-            resp.Close()
+            let maxBytes = if MaxRequestBodyBytes > 0L { MaxRequestBodyBytes } else { 1048576L }
+            if req.ContentLength64 > maxBytes {
+                WriteHttpResponse(ctx.Response, 413, headers, "{\"error\":\"Request payload too large\"}")
+                return
+            }
+
+            var bodyText = ""
+            if req.HasEntityBody {
+                let (tooLarge, readBody) = ReadBoundedRequestBody(req.InputStream, maxBytes)
+                if tooLarge {
+                    WriteHttpResponse(ctx.Response, 413, headers, "{\"error\":\"Request payload too large\"}")
+                    return
+                }
+                bodyText = readBody
+            }
+
+            let (statusCode, respHeaders, respBody) = DispatchAdmittedRequest(method, rawPath, bodyText, headers)
+            WriteHttpResponse(ctx.Response, statusCode, respHeaders, respBody)
         } catch (Exception) {
             try {
                 ctx.Response.Abort()
             } catch (Exception) {
             }
+        } finally {
+            Interlocked.Decrement(ref currentInflight)
         }
+    }
+
+    private func ReadBoundedRequestBody(stream Stream, maxBytes int64) (tooLarge bool, body string) {
+        let limit = if maxBytes > 0L && maxBytes <= 67108864L { int32(maxBytes) } else { 1048576 }
+        using let ms = MemoryStream()
+        let buf = [8192]uint8
+        var totalRead = 0
+        while true {
+            let n = stream.Read(buf, 0, buf.Length)
+            if n <= 0 {
+                break
+            }
+            totalRead = totalRead + n
+            if totalRead > limit {
+                return true, ""
+            }
+            ms.Write(buf, 0, n)
+        }
+        ms.Position = 0L
+        using let reader = StreamReader(ms, Encoding.UTF8, true, 4096, true)
+        return false, reader.ReadToEnd()
+    }
+
+    private func WriteHttpResponse(
+        resp HttpListenerResponse,
+        statusCode int32,
+        respHeaders map[string, string],
+        respBody string
+    ) {
+        resp.StatusCode = statusCode
+        if statusCode == 529 {
+            resp.StatusDescription = "Server Overloaded"
+        }
+
+        for kv in respHeaders {
+            if kv.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase) {
+                resp.ContentType = kv.Value
+            } else {
+                resp.Headers[kv.Key] = kv.Value
+            }
+        }
+
+        let payloadBytes = Encoding.UTF8.GetBytes(respBody)
+        resp.ContentLength64 = int64(payloadBytes.Length)
+        resp.OutputStream.Write(payloadBytes, 0, payloadBytes.Length)
+        resp.OutputStream.Close()
+        resp.Close()
     }
 
     private func NormalizeMethod(method string) string {
@@ -394,7 +470,7 @@ public class SystemOneServer : IDisposable {
                 }
 
                 if modelName == "jev-9" || (enforceModelId && !IsAllowedModelId(modelName, servedModelId)) {
-                    return 400, "{\"error\":\"Unsupported model: " + modelName + "\"}", nil
+                    return 400, "{\"error\":" + CanonicalJson.EscapeString("Unsupported model: " + modelName) + "}", nil
                 }
 
                 // 2. Validate "state" vs "messages"

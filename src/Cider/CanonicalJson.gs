@@ -8,7 +8,8 @@ import System.Text.Json
 
 // Deterministic canonical JSON serializer and cryptographic state-fencing utilities.
 public shared class CanonicalJson {
-    // Returns a JSON-quoted string with standard JSON escaping, leaving non-ASCII Unicode unescaped.
+    // Returns a JSON-quoted string with standard JSON escaping, leaving non-ASCII Unicode unescaped
+    // and escaping ChatML control tokens (<|) and think tags (<think>, </think>) as \u003c.
     public func EscapeString(value string) string {
         let sb = StringBuilder(value.Length + 2)
         sb.Append('"')
@@ -29,6 +30,8 @@ public shared class CanonicalJson {
                 sb.Append("\\r")
             } else if c == '\t' {
                 sb.Append("\\t")
+            } else if c == '<' && IsControlTokenPrefix(value, i) {
+                sb.Append("\\u003c")
             } else if code < 0x20 {
                 sb.Append("\\u")
                 sb.Append(code.ToString("x4"))
@@ -38,6 +41,70 @@ public shared class CanonicalJson {
         }
         sb.Append('"')
         return sb.ToString()
+    }
+
+    // Replaces ChatML control token prefixes (<|) and think tags (<think>, </think>) with \u003c escapes.
+    public func SanitizeControlTokens(text string) string {
+        if text.Length == 0 {
+            return text
+        }
+
+        var needsSanitize = false
+        for i in 0 ... text.Length {
+            if text[i] == '<' && IsControlTokenPrefix(text, i) {
+                needsSanitize = true
+                break
+            }
+        }
+        if !needsSanitize {
+            return text
+        }
+
+        let sb = StringBuilder(text.Length + 16)
+        for i in 0 ... text.Length {
+            let c = text[i]
+            if c == '<' && IsControlTokenPrefix(text, i) {
+                sb.Append("\\u003c")
+            } else {
+                sb.Append(c)
+            }
+        }
+        return sb.ToString()
+    }
+
+    // Sanitizes unquoted untrusted text (such as instructions or descriptions) so embedded control tokens
+    // (<|im_start|>, <|im_end|>, <|endoftext|>, <think>, </think>) cannot break ChatML prompt boundaries.
+    public func SanitizeUntrustedText(text string) string {
+        return SanitizeControlTokens(text)
+    }
+
+    private func IsControlTokenPrefix(text string, index int32) bool {
+        if index < 0 || index >= text.Length || text[index] != '<' {
+            return false
+        }
+        if index + 1 < text.Length && text[index + 1] == '|' {
+            return true
+        }
+        if index + 6 < text.Length &&
+            text[index + 1] == 't' &&
+            text[index + 2] == 'h' &&
+            text[index + 3] == 'i' &&
+            text[index + 4] == 'n' &&
+            text[index + 5] == 'k' &&
+            text[index + 6] == '>' {
+            return true
+        }
+        if index + 7 < text.Length &&
+            text[index + 1] == '/' &&
+            text[index + 2] == 't' &&
+            text[index + 3] == 'h' &&
+            text[index + 4] == 'i' &&
+            text[index + 5] == 'n' &&
+            text[index + 6] == 'k' &&
+            text[index + 7] == '>' {
+            return true
+        }
+        return false
     }
 
     // Parses a JSON string and renders it to compact canonical JSON with ordinal-sorted object keys.

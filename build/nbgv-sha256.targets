@@ -1,0 +1,37 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Target Name="PrepareSha1GitMirrorForNbgv" BeforeTargets="GetBuildVersionCore">
+    <PropertyGroup>
+      <_CiderRepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..'))</_CiderRepoRoot>
+      <_CiderSha1Mirror>$(_CiderRepoRoot)/out/.nbgv-sha1-repo</_CiderSha1Mirror>
+    </PropertyGroup>
+    <Exec Command="python3 &quot;$(_CiderRepoRoot)/build/nbgv-sha1-mirror.py&quot;" ConsoleToMSBuild="true" StandardOutputImportance="low" />
+    <PropertyGroup>
+      <GitRepoRoot>$(_CiderSha1Mirror)</GitRepoRoot>
+      <GitVersionBaseDirectory>$(_CiderSha1Mirror)</GitVersionBaseDirectory>
+      <ProjectPathRelativeToGitRepoRoot>.</ProjectPathRelativeToGitRepoRoot>
+    </PropertyGroup>
+  </Target>
+
+  <Target Name="RestoreRealSha256CommitIdAfterNbgv" AfterTargets="GetBuildVersion">
+    <PropertyGroup>
+      <_CiderRepoRoot Condition="'$(_CiderRepoRoot)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..'))</_CiderRepoRoot>
+    </PropertyGroup>
+    <Exec Command="git -C &quot;$(_CiderRepoRoot)&quot; rev-parse HEAD"
+          ConsoleToMSBuild="true"
+          StandardOutputImportance="low"
+          IgnoreExitCode="true">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_CiderRealGitCommitId" />
+      <Output TaskParameter="ExitCode" PropertyName="_CiderRealGitExitCode" />
+    </Exec>
+    <PropertyGroup Condition="'$(_CiderRealGitExitCode)' == '0' and '$(_CiderRealGitCommitId)' != ''">
+      <_CiderRealGitCommitId>$(_CiderRealGitCommitId.Trim())</_CiderRealGitCommitId>
+      <_CiderRealGitCommitIdShort Condition="$(_CiderRealGitCommitId.Length) &gt;= 10">$(_CiderRealGitCommitId.Substring(0, 10))</_CiderRealGitCommitIdShort>
+      <_CiderRealGitCommitIdShort Condition="'$(_CiderRealGitCommitIdShort)' == ''">$(_CiderRealGitCommitId)</_CiderRealGitCommitIdShort>
+      <GitCommitId>$(_CiderRealGitCommitId)</GitCommitId>
+      <GitCommitIdShort>$(_CiderRealGitCommitIdShort)</GitCommitIdShort>
+      <SourceRevisionId>$(_CiderRealGitCommitId)</SourceRevisionId>
+      <RepositoryCommit>$(_CiderRealGitCommitId)</RepositoryCommit>
+      <AssemblyInformationalVersion Condition="'$(AssemblyInformationalVersion)' != ''">$([System.Text.RegularExpressions.Regex]::Replace('$(AssemblyInformationalVersion)', '\+[0-9a-fA-F]+$', '+$(_CiderRealGitCommitIdShort)'))</AssemblyInformationalVersion>
+    </PropertyGroup>
+  </Target>
+</Project>

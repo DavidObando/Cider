@@ -253,8 +253,8 @@ public class OllamaRawBackend : ILogitBackend {
                 }
             }
 
-            let observedMass = if totalTopMass > 0.0 {
-                Math.Clamp(matchedLabelMass / totalTopMass, 0.0, 1.0)
+            let observedMass = if hasAnyLogprob {
+                Math.Clamp(matchedLabelMass, 0.0, 1.0)
             } else {
                 0.0
             }

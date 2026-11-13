@@ -123,7 +123,7 @@ public class DecisionOptions {
     public var ChoiceTemperature float64 = 1.0
     public var ScoreTemperature float64 = 1.0
     public var NoulTemperature float64 = 1.0
-    public var MinLabelMass float64 = 0.05
+    public var MinLabelMass float64 = 0.10
     public var Permutations int32 = 1
     public var Policy PromptPolicy = PromptPolicy.PromptStructureV1
     public var NoulMode NoulScoringMode = NoulScoringMode.BinaryLabels

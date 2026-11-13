@@ -140,7 +140,7 @@ public shared class PromptPlanner {
         for i in 0 ... request.Questions.Length {
             let nq = request.Questions[i]
             let q = nq.Definition
-            let canPermute = q.Kind == QuestionKind.Choice || q.Kind == QuestionKind.Score || (q.Kind == QuestionKind.Noul && noulMode == NoulScoringMode.BinaryLabels)
+            let canPermute = q.Kind == QuestionKind.Choice || (q.Kind == QuestionKind.Noul && noulMode == NoulScoringMode.BinaryLabels)
             let permCount = if request.Options.Permutations >= 2 && canPermute { 2 } else { 1 }
 
             for permIdx in 0 ... permCount {
@@ -233,7 +233,7 @@ public shared class PromptPlanner {
 
     private func BuildSharedPrefix(request DecisionRequest, stateText string, policy PromptPolicy) string {
         if policy == PromptPolicy.Tev1 {
-            return "<|im_start|>system\n" + Tev1SystemText + "<|im_end|>\n<|im_start|>user\n{\"state\":" + stateText + ","
+            return "<|im_start|>system\n" + Tev1SystemText + "<|im_end|>\n<|im_start|>user\n{\n\"state\": " + stateText + ",\n"
         }
         if policy == PromptPolicy.Decider {
             return "Context: " + stateText + "\n"
@@ -267,9 +267,15 @@ public shared class PromptPlanner {
             return "{\"answer\": \""
         }
         if noulMode == NoulScoringMode.RatingTokens1To9 {
-            return "{\"answer\": "
+            return "{\"answer\": 0."
         }
         return "{\"answer\": \""
+    }
+
+    private func BuildTev1Suffix(q Question, labels []LabelBinding, assistantPrefill string) string {
+        let qJson = CanonicalJson.EscapeString(q.Instructions)
+        let optsJson = FormatTev1OptionsJson(labels)
+        return "\"question\":" + qJson + ",\"options\":" + optsJson + "}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n" + assistantPrefill
     }
 
     private func BuildQuestionSuffix(
@@ -280,25 +286,23 @@ public shared class PromptPlanner {
         policy PromptPolicy
     ) string {
         if policy == PromptPolicy.Tev1 {
-            let qJson = CanonicalJson.EscapeString(q.Instructions)
-            let optsJson = FormatTev1OptionsJson(labels)
-            return "\"question\":" + qJson + ",\"options\":" + optsJson + "}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n" + assistantPrefill
+            return BuildTev1Suffix(q, labels, assistantPrefill)
         }
 
         if policy == PromptPolicy.Decider {
             let sb = StringBuilder()
             sb.Append("Question: ")
-            sb.Append(q.Instructions)
+            sb.Append(CanonicalJson.SanitizeUntrustedText(q.Instructions))
             sb.Append("\nOptions:\n")
             for i in 0 ... labels.Length {
                 let b = labels[i]
                 sb.Append('(')
                 sb.Append(b.LabelToken)
                 sb.Append(") ")
-                sb.Append(b.SemanticKey)
+                sb.Append(CanonicalJson.SanitizeUntrustedText(b.SemanticKey))
                 if let desc = b.Description && desc.Length > 0 {
                     sb.Append(": ")
-                    sb.Append(desc)
+                    sb.Append(CanonicalJson.SanitizeUntrustedText(desc))
                 }
                 sb.Append('\n')
             }
@@ -313,16 +317,17 @@ public shared class PromptPlanner {
     }
 
     private func BuildV1DetailBlock(q Question, labels []LabelBinding, noulMode NoulScoringMode) string {
+        let safeInstructions = CanonicalJson.SanitizeUntrustedText(q.Instructions)
         if q.Kind == QuestionKind.Choice {
-            return q.Instructions + "\nSelect the best option. Return the selected label.\nOptions:\n" + FormatV1OptionsJson(labels)
+            return safeInstructions + "\nSelect the best option. Return the selected label.\nOptions:\n" + FormatV1OptionsJson(labels)
         }
         if q.Kind == QuestionKind.Score {
-            return q.Instructions + "\nSelect the best matching level from the ordered rubric, lowest to highest. Return the selected label.\nOptions:\n" + FormatV1OptionsJson(labels)
+            return safeInstructions + "\nSelect the best matching level from the ordered rubric, lowest to highest. Return the selected label.\nOptions:\n" + FormatV1OptionsJson(labels)
         }
         if noulMode == NoulScoringMode.RatingTokens1To9 {
-            return q.Instructions + "\nTruth rubric:\n" + FormatV1NoulCriteriaJson(q) + "\nRate the probability that the answer is yes, from 0.1 to 0.9. Encode probability with 0.1 being the lowers, and 0.9 as the highest"
+            return safeInstructions + "\nTruth rubric:\n" + FormatV1NoulCriteriaJson(q) + "\nRate the probability that the answer is yes, from 0.1 to 0.9. Encode probability with 0.1 being the lowers, and 0.9 as the highest"
         }
-        return q.Instructions + "\nSelect the best option. Return the selected label.\nOptions:\n" + FormatV1OptionsJson(labels)
+        return safeInstructions + "\nSelect the best option. Return the selected label.\nOptions:\n" + FormatV1OptionsJson(labels)
     }
 
     private func FormatV1OptionsJson(labels []LabelBinding) string {
