@@ -19,6 +19,9 @@ concurrency:
 env:
   NBGV_SetCloudBuildVersionVars: false
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest

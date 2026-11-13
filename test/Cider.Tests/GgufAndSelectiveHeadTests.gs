@@ -40,6 +40,15 @@ public class GgufAndSelectiveHeadTests {
         } else {
             Assert.True(false)
         }
+
+        Assert.Equal(GgmlType.Unknown, GgufFile.IntToGgmlType(999U))
+        var threwUnknownType = false
+        try {
+            let _ = GgufFile.ComputeTensorByteLength([]uint64{32UL}, GgmlType.Unknown)
+        } catch (NotSupportedException) {
+            threwUnknownType = true
+        }
+        Assert.True(threwUnknownType)
     }
 
     @Fact
@@ -84,6 +93,12 @@ public class GgufAndSelectiveHeadTests {
             Assert.Equal(422, ex.StatusCode)
         }
         Assert.True(threwEmpty)
+
+        // Long whitespace-free run (>256 chars) is chunked in linear time and round-trips cleanly
+        let longRun = String('A', 600)
+        let longIds = tokenizer.Encode(longRun, false)
+        Assert.Equal(600, longIds.Length)
+        Assert.Equal(longRun, tokenizer.Decode(longIds))
     }
 
     @Fact

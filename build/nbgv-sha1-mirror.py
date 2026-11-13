@@ -9,13 +9,30 @@ publicReleaseRefSpec rules, and version.json settings.
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import IO
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
+
+
+def acquire_lock(handle: IO[str]) -> None:
+    if fcntl is not None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    elif msvcrt is not None:
+        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
 
 
 def run_git(cwd: Path, *args: str, input_bytes: bytes | None = None) -> subprocess.CompletedProcess:
@@ -59,7 +76,7 @@ def ensure_sha1_mirror(repo_root: Path) -> Path:
     stamp_file = mirror_dir / ".source-stamp"
 
     with open(lock_path, "w", encoding="utf-8") as lock_handle:
-        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        acquire_lock(lock_handle)
         wanted_stamp = compute_source_stamp(repo_root)
         if (mirror_dir / ".git").is_dir() and stamp_file.is_file():
             if stamp_file.read_text(encoding="utf-8").strip() == wanted_stamp:
@@ -73,7 +90,17 @@ def ensure_sha1_mirror(repo_root: Path) -> Path:
         run_git(mirror_dir, "config", "user.name", "Cider Build")
         run_git(mirror_dir, "config", "user.email", "build@cider.local")
 
-        export_proc = run_git(repo_root, "fast-export", "--all")
+        export_proc = run_git(
+            repo_root,
+            "fast-export",
+            "--signed-tags=strip",
+            "--refspec",
+            "refs/*:refs/*",
+            "--refspec",
+            "HEAD:refs/heads/__cider_head",
+            "--all",
+            "HEAD",
+        )
         if export_proc.stdout:
             run_git(mirror_dir, "fast-import", "--quiet", input_bytes=export_proc.stdout)
 
@@ -103,6 +130,38 @@ def ensure_sha1_mirror(repo_root: Path) -> Path:
                     ["git", "-C", str(mirror_dir), "checkout", "-q", "-f", f"refs/tags/{first_tag}"],
                     check=False,
                 )
+            else:
+                expected_count = subprocess.run(
+                    ["git", "-C", str(repo_root), "rev-list", "--count", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                ).stdout.strip()
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(mirror_dir),
+                        "checkout",
+                        "-q",
+                        "-f",
+                        "-B",
+                        "__cider_detached_head",
+                        "refs/heads/__cider_head",
+                    ],
+                    check=False,
+                )
+                if expected_count:
+                    mirror_count = subprocess.run(
+                        ["git", "-C", str(mirror_dir), "rev-list", "--count", "HEAD"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    ).stdout.strip()
+                    if mirror_count != expected_count:
+                        raise RuntimeError(
+                            f"SHA-1 mirror commit count mismatch for detached HEAD: expected {expected_count}, got {mirror_count}"
+                        )
 
         version_json = repo_root / "version.json"
         if version_json.is_file():
@@ -120,7 +179,7 @@ def ensure_sha1_mirror(repo_root: Path) -> Path:
                     ).returncode
                     == 0
                 )
-                if has_head and existed_in_commit:
+                if has_head or existed_in_commit:
                     run_git(mirror_dir, "commit", "--amend", "--no-edit", "-q")
                 else:
                     run_git(mirror_dir, "commit", "-m", "Add version.json", "-q")

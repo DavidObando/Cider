@@ -9,6 +9,7 @@ import System.Text
 
 // GGML tensor element and quantization types defined by the GGUF v2/v3 specification.
 public enum GgmlType {
+    Unknown = -1,
     F32 = 0,
     F16 = 1,
     Q4_0 = 2,
@@ -130,7 +131,7 @@ public class GgufFile : IDisposable {
         }
 
         // Converts a raw uint32 GGML type code into a GgmlType enum value.
-        public func ParseGgmlType(code uint32) GgmlType -> switch code {
+        public func IntToGgmlType(code uint32) GgmlType -> switch code {
             case 0U: GgmlType.F32
             case 1U: GgmlType.F16
             case 2U: GgmlType.Q4_0
@@ -146,8 +147,11 @@ public class GgufFile : IDisposable {
             case 14U: GgmlType.Q6_K
             case 15U: GgmlType.Q8_K
             case 30U: GgmlType.BF16
-            default: GgmlType.F32
+            default: GgmlType.Unknown
         }
+
+        // Alias for IntToGgmlType.
+        public func ParseGgmlType(code uint32) GgmlType -> IntToGgmlType(code)
 
         // Converts a GgmlType enum value to its raw uint32 GGML type code.
         public func ToTypeCode(type GgmlType) uint32 -> switch type {
@@ -166,7 +170,7 @@ public class GgufFile : IDisposable {
             case GgmlType.Q6_K: 14U
             case GgmlType.Q8_K: 15U
             case GgmlType.BF16: 30U
-            default: 0U
+            default: uint32.MaxValue
         }
 
         // Returns the quantization block size (number of elements per block) for a GgmlType.
@@ -186,7 +190,7 @@ public class GgufFile : IDisposable {
             case GgmlType.Q5_K: 256
             case GgmlType.Q6_K: 256
             case GgmlType.Q8_K: 256
-            default: 1
+            default: throw NotSupportedException("Unsupported or unknown GgmlType: $type")
         }
 
         // Returns the byte size of a single block for a GgmlType.
@@ -206,11 +210,29 @@ public class GgufFile : IDisposable {
             case GgmlType.Q5_K: 176
             case GgmlType.Q6_K: 210
             case GgmlType.Q8_K: 292
-            default: 4
+            default: throw NotSupportedException("Unsupported or unknown GgmlType: $type")
         }
 
         // Computes the total byte length of a tensor with the given dimensions and GgmlType.
         public func ComputeTensorByteLength(dimensions[]uint64, type GgmlType) int64 {
+            let (blockSize, typeSize) = switch type {
+                case GgmlType.F32: (1L, 4L)
+                case GgmlType.F16: (1L, 2L)
+                case GgmlType.BF16: (1L, 2L)
+                case GgmlType.Q4_0: (32L, 18L)
+                case GgmlType.Q4_1: (32L, 20L)
+                case GgmlType.Q5_0: (32L, 22L)
+                case GgmlType.Q5_1: (32L, 24L)
+                case GgmlType.Q8_0: (32L, 34L)
+                case GgmlType.Q8_1: (32L, 36L)
+                case GgmlType.Q2_K: (256L, 84L)
+                case GgmlType.Q3_K: (256L, 110L)
+                case GgmlType.Q4_K: (256L, 144L)
+                case GgmlType.Q5_K: (256L, 176L)
+                case GgmlType.Q6_K: (256L, 210L)
+                case GgmlType.Q8_K: (256L, 292L)
+                default: throw NotSupportedException("Unsupported or unknown GgmlType: $type")
+            }
             if dimensions.Length == 0 {
                 return 0L
             }
@@ -218,8 +240,6 @@ public class GgufFile : IDisposable {
             for i in 0 ... dimensions.Length {
                 totalElements = totalElements * int64(dimensions[i])
             }
-            let blockSize = int64(GetBlockSize(type))
-            let typeSize = int64(GetTypeSize(type))
             let blocks = (totalElements + blockSize - 1L) / blockSize
             return blocks * typeSize
         }

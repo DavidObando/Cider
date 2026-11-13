@@ -15,6 +15,8 @@ public class GgufTokenizer {
     private var specialTokens[]string = []string{}
 
     shared {
+        public const MaxPreTokenChunkChars int32 = 256
+
         public let DefaultSpecialTokens[]string = []string{
             "<|im_start|>",
             "<|im_end|>",
@@ -315,7 +317,8 @@ public class GgufTokenizer {
     }
 
     // Splits plain text into GPT-2 / Qwen style pre-token chunks (attaching a leading space to word runs,
-    // separating digits and punctuation).
+    // separating digits and punctuation) while capping contiguous runs at MaxPreTokenChunkChars (256)
+    // so ApplyBpeToPiece runs in strictly bounded O(N) linear time even on megabyte whitespace-free inputs.
     private func PreTokenize(text string) List[string] {
         let chunks = List[string]()
         let n = text.Length
@@ -327,7 +330,7 @@ public class GgufTokenizer {
 
             if c0 == ' ' && i + 1 < n && IsLetterChar(text[i + 1]) {
                 i = i + 1
-                while i < n && IsLetterChar(text[i]) {
+                while i < n && (i - start) < MaxPreTokenChunkChars && IsLetterChar(text[i]) {
                     i = i + 1
                 }
                 chunks.Add(text[start .. i])
@@ -335,7 +338,7 @@ public class GgufTokenizer {
             }
 
             if IsLetterChar(c0) {
-                while i < n && IsLetterChar(text[i]) {
+                while i < n && (i - start) < MaxPreTokenChunkChars && IsLetterChar(text[i]) {
                     i = i + 1
                 }
                 chunks.Add(text[start .. i])
@@ -350,7 +353,7 @@ public class GgufTokenizer {
             }
 
             if c0 == ' ' {
-                while i < n && text[i] == ' ' {
+                while i < n && (i - start) < MaxPreTokenChunkChars && text[i] == ' ' {
                     i = i + 1
                 }
                 chunks.Add(text[start .. i])
@@ -358,14 +361,14 @@ public class GgufTokenizer {
             }
 
             if c0 == '\r' || c0 == '\n' {
-                while i < n && (text[i] == '\r' || text[i] == '\n') {
+                while i < n && (i - start) < MaxPreTokenChunkChars && (text[i] == '\r' || text[i] == '\n') {
                     i = i + 1
                 }
                 chunks.Add(text[start .. i])
                 continue
             }
 
-            // Punctuation or other single symbol
+            // Punctuation or other contiguous symbol run capped at MaxPreTokenChunkChars
             i = i + 1
             chunks.Add(text[start .. i])
         }
@@ -378,7 +381,7 @@ public class GgufTokenizer {
     }
 
     private func IsDigitChar(c char) bool {
-        return c >= '0' && c >= '0' && c <= '9'
+        return c >= '0' && c <= '9'
     }
 
     private func ToByteLevelString(piece string) string {
@@ -409,6 +412,18 @@ public class GgufTokenizer {
             return
         }
 
+        let parts = ApplyBpeToPiece(bpeStr)
+        for i in 0 ... parts.Length {
+            let sym = parts[i]
+            if tokenToId.TryGetValue(sym, out let symId) {
+                output.Add(symId)
+            } else {
+                EncodeGreedyLongestMatch(sym, output)
+            }
+        }
+    }
+
+    private func ApplyBpeToPiece(bpeStr string)[]string {
         var parts = [bpeStr.Length]string
         for i in 0 ... bpeStr.Length {
             parts[i] = bpeStr[i].ToString()
@@ -455,14 +470,7 @@ public class GgufTokenizer {
             parts = nextArr
         }
 
-        for i in 0 ... parts.Length {
-            let sym = parts[i]
-            if tokenToId.TryGetValue(sym, out let symId) {
-                output.Add(symId)
-            } else {
-                EncodeGreedyLongestMatch(sym, output)
-            }
-        }
+        return parts
     }
 
     private func EncodeGreedyLongestMatch(bpeStr string, output List[int32]) {

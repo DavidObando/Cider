@@ -11,4 +11,27 @@
       <ProjectPathRelativeToGitRepoRoot>.</ProjectPathRelativeToGitRepoRoot>
     </PropertyGroup>
   </Target>
+
+  <Target Name="RestoreRealSha256CommitIdAfterNbgv" AfterTargets="GetBuildVersion">
+    <PropertyGroup>
+      <_CiderRepoRoot Condition="'$(_CiderRepoRoot)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..'))</_CiderRepoRoot>
+    </PropertyGroup>
+    <Exec Command="git -C &quot;$(_CiderRepoRoot)&quot; rev-parse HEAD"
+          ConsoleToMSBuild="true"
+          StandardOutputImportance="low"
+          IgnoreExitCode="true">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_CiderRealGitCommitId" />
+      <Output TaskParameter="ExitCode" PropertyName="_CiderRealGitExitCode" />
+    </Exec>
+    <PropertyGroup Condition="'$(_CiderRealGitExitCode)' == '0' and '$(_CiderRealGitCommitId)' != ''">
+      <_CiderRealGitCommitId>$(_CiderRealGitCommitId.Trim())</_CiderRealGitCommitId>
+      <_CiderRealGitCommitIdShort Condition="$(_CiderRealGitCommitId.Length) &gt;= 10">$(_CiderRealGitCommitId.Substring(0, 10))</_CiderRealGitCommitIdShort>
+      <_CiderRealGitCommitIdShort Condition="'$(_CiderRealGitCommitIdShort)' == ''">$(_CiderRealGitCommitId)</_CiderRealGitCommitIdShort>
+      <GitCommitId>$(_CiderRealGitCommitId)</GitCommitId>
+      <GitCommitIdShort>$(_CiderRealGitCommitIdShort)</GitCommitIdShort>
+      <SourceRevisionId>$(_CiderRealGitCommitId)</SourceRevisionId>
+      <RepositoryCommit>$(_CiderRealGitCommitId)</RepositoryCommit>
+      <AssemblyInformationalVersion Condition="'$(AssemblyInformationalVersion)' != ''">$([System.Text.RegularExpressions.Regex]::Replace('$(AssemblyInformationalVersion)', '\+[0-9a-fA-F]+$', '+$(_CiderRealGitCommitIdShort)'))</AssemblyInformationalVersion>
+    </PropertyGroup>
+  </Target>
 </Project>

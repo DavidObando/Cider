@@ -41,51 +41,84 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
     private var outputWeightBytes[]uint8 = []uint8{}
     private var outputWeightType GgmlType = GgmlType.F32
     private var layers[]ManagedTransformerLayer = []ManagedTransformerLayer{}
+    private var totalLayerCount int32 = 0
 
     public var ModelVersion string = "qwen3-managed"
     public var VocabSampleStride int32 = 64
     public var UseLastTokenOnly bool = false
+    public var AllowEmbeddingFastPath bool = false
     private var isDisposed bool = false
 
     shared {
-        public func FromBytes(ggufBytes[]uint8, vocabSampleStride int32 = 64) Qwen3ManagedBackend {
+        public func FromBytes(
+            ggufBytes[]uint8,
+            vocabSampleStride int32 = 64,
+            allowEmbeddingFastPath bool = false
+        ) Qwen3ManagedBackend {
             let gguf = GgufFile.FromBytes(ggufBytes)
-            return Qwen3ManagedBackend(gguf, true, vocabSampleStride)
+            return Qwen3ManagedBackend(gguf, true, vocabSampleStride, allowEmbeddingFastPath)
         }
 
-        public func FromFile(modelOrPath string, vocabSampleStride int32 = 64) Qwen3ManagedBackend {
+        public func FromFile(
+            modelOrPath string,
+            vocabSampleStride int32 = 64,
+            allowEmbeddingFastPath bool = false
+        ) Qwen3ManagedBackend {
             let resolved = OllamaBlobResolver.TryResolveGgufPath(modelOrPath) ?? modelOrPath
             let gguf = GgufFile.FromFile(resolved, false)
-            return Qwen3ManagedBackend(gguf, true, vocabSampleStride)
+            return Qwen3ManagedBackend(gguf, true, vocabSampleStride, allowEmbeddingFastPath)
         }
 
-        public func FromGguf(gguf GgufFile, ownsGguf bool = false, vocabSampleStride int32 = 64) Qwen3ManagedBackend {
-            return Qwen3ManagedBackend(gguf, ownsGguf, vocabSampleStride)
+        public func FromModelOrPath(
+            modelOrPath string,
+            allowEmbeddingFastPath bool = false,
+            vocabSampleStride int32 = 64
+        ) Qwen3ManagedBackend {
+            return FromFile(modelOrPath, vocabSampleStride, allowEmbeddingFastPath)
+        }
+
+        public func FromGguf(
+            gguf GgufFile,
+            ownsGguf bool = false,
+            vocabSampleStride int32 = 64,
+            allowEmbeddingFastPath bool = false
+        ) Qwen3ManagedBackend {
+            return Qwen3ManagedBackend(gguf, ownsGguf, vocabSampleStride, allowEmbeddingFastPath)
         }
     }
 
-    public init(ggufBytes[]uint8) {
+    public init(ggufBytes[]uint8, allowEmbeddingFastPath bool = false) {
         let parsed = GgufFile.FromBytes(ggufBytes)
         ggufFile = parsed
         tokenizer = GgufTokenizer(parsed)
-        InitializeFromGguf(parsed, true, 64)
+        InitializeFromGguf(parsed, true, 64, allowEmbeddingFastPath)
     }
 
-    public init(modelOrPath string) {
+    public init(modelOrPath string, allowEmbeddingFastPath bool = false) {
         let resolved = OllamaBlobResolver.TryResolveGgufPath(modelOrPath) ?? modelOrPath
         let parsed = GgufFile.FromFile(resolved, false)
         ggufFile = parsed
         tokenizer = GgufTokenizer(parsed)
-        InitializeFromGguf(parsed, true, 64)
+        InitializeFromGguf(parsed, true, 64, allowEmbeddingFastPath)
     }
 
-    public init(gguf GgufFile, ownsGguf bool = false, vocabSampleStride int32 = 64) {
+    public init(
+        gguf GgufFile,
+        ownsGguf bool = false,
+        vocabSampleStride int32 = 64,
+        allowEmbeddingFastPath bool = false
+    ) {
         ggufFile = gguf
         tokenizer = GgufTokenizer(gguf)
-        InitializeFromGguf(gguf, ownsGguf, vocabSampleStride)
+        InitializeFromGguf(gguf, ownsGguf, vocabSampleStride, allowEmbeddingFastPath)
     }
 
-    private func InitializeFromGguf(gguf GgufFile, ownsGguf bool, vocabSampleStride int32) {
+    private func InitializeFromGguf(
+        gguf GgufFile,
+        ownsGguf bool,
+        vocabSampleStride int32,
+        allowEmbeddingFastPath bool
+    ) {
         ggufFile = gguf
         ownsGgufFile = ownsGguf
         VocabSampleStride = vocabSampleStride
@@ -155,7 +188,16 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
             tokenEmbdType = outputWeightType
         }
 
-        layers = LoadCompactLayers(gguf, embdDim)
+        totalLayerCount = DetectTotalLayerCount(gguf)
+        layers = LoadCompactLayers(gguf, embdDim, totalLayerCount)
+        if totalLayerCount > 8 || embdDim > 512 {
+            AllowEmbeddingFastPath = allowEmbeddingFastPath
+        } else if totalLayerCount == 0 {
+            AllowEmbeddingFastPath = true
+        } else {
+            AllowEmbeddingFastPath = allowEmbeddingFastPath
+        }
+
         let modelName = gguf.GetString("general.name", "")
         if modelName.Length > 0 {
             ModelVersion = modelName
@@ -175,6 +217,12 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
 
     // Scores all branches in a PlannedPromptBatch using shared-prefix tokenization and SelectiveLmHead.
     public func ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
+        if layers.Length == 0 && !AllowEmbeddingFastPath {
+            throw InvalidOperationException(
+                "Qwen3ManagedBackend embedding fast path is disabled for multi-layer or large-dimension GGUF models (layerCount=$totalLayerCount, embdDim=$embdDim). Pass allowEmbeddingFastPath: true or use LlamaCppBackend."
+            )
+        }
+
         let branchCount = batch.Branches.Length
         let results = [branchCount]BranchLogitResult
         if branchCount == 0 {
@@ -192,7 +240,7 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
         let sharedCount = sharedPrefixTokens.Length
 
         var cachedPrefixEmbeddingSum[]?float32 = nil
-        if layers.Length == 0 && !UseLastTokenOnly && sharedCount > 0 {
+        if layers.Length == 0 && AllowEmbeddingFastPath && !UseLastTokenOnly && sharedCount > 0 {
             cachedPrefixEmbeddingSum = SumTokenEmbeddings(sharedPrefixTokens)
         }
 
@@ -236,8 +284,17 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
 
             let labelCount = branch.Labels.Length
             let candidateIds = [labelCount]int32
+            let seenTokenIds = HashSet[int32]()
             for i in 0 ... labelCount {
-                candidateIds[i] = tokenizer.ResolveSingleTokenLabel(branch.Labels[i].LabelToken)
+                let resolvedId = tokenizer.ResolveSingleTokenLabel(branch.Labels[i].LabelToken)
+                if !seenTokenIds.Add(resolvedId) {
+                    throw DecisionValidationException(
+                        422,
+                        "labels",
+                        "Duplicate token ID resolved for branch labels"
+                    )
+                }
+                candidateIds[i] = resolvedId
             }
 
             let labelLogits = SelectiveLmHead.ComputeCandidateLogits(
@@ -297,6 +354,12 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
 
     // Computes the final RMSNorm hidden state vector of length embdDim for a token ID sequence.
     public func ComputeNormalizedHiddenState(tokenIds[]int32)[]float32 {
+        if layers.Length == 0 && !AllowEmbeddingFastPath {
+            throw InvalidOperationException(
+                "Qwen3ManagedBackend embedding fast path is disabled for multi-layer or large-dimension GGUF models (layerCount=$totalLayerCount, embdDim=$embdDim). Pass allowEmbeddingFastPath: true or use LlamaCppBackend."
+            )
+        }
+
         if tokenIds.Length == 0 {
             let zero = [embdDim]float32
             return SelectiveLmHead.RmsNorm(zero, outputNormWeight, rmsEpsilon)
@@ -440,8 +503,42 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
         return output
     }
 
-    private func LoadCompactLayers(gguf GgufFile, d int32)[]ManagedTransformerLayer {
-        if d > 512 {
+    private func DetectTotalLayerCount(gguf GgufFile) int32 {
+        let arch = gguf.GetArchitecture()
+        let keys = []string{
+            "$arch.block_count",
+            "qwen3.block_count",
+            "qwen35.block_count",
+            "qwen2.block_count",
+            "llama.block_count"
+        }
+        for i in 0 ... keys.Length {
+            if gguf.IntMetadata.TryGetValue(keys[i], out let count) && count > 0L {
+                return int32(count)
+            }
+        }
+
+        var maxLayer = -1
+        for tensorName, _ in gguf.Tensors {
+            if tensorName.StartsWith("blk.", StringComparison.Ordinal) {
+                let dotIdx = tensorName.IndexOf('.', 4)
+                if dotIdx > 4 {
+                    let numPart = tensorName[4 .. dotIdx]
+                    if Int32.TryParse(numPart, out let blkIdx) && blkIdx > maxLayer {
+                        maxLayer = blkIdx
+                    }
+                }
+            }
+        }
+        return if maxLayer >= 0 {
+            maxLayer + 1
+        } else {
+            0
+        }
+    }
+
+    private func LoadCompactLayers(gguf GgufFile, d int32, layerCount int32)[]ManagedTransformerLayer {
+        if d > 512 || layerCount > 8 {
             return []ManagedTransformerLayer{}
         }
 

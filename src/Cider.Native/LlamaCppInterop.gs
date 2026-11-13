@@ -195,6 +195,14 @@ public shared class LlamaCppInterop {
     public func llama_backend_free();
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    @return: MarshalAs(UnmanagedType.U1)
+    public func llama_supports_mmap() bool;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    @return: MarshalAs(UnmanagedType.U1)
+    public func llama_supports_gpu_offload() bool;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_model_default_params() LlamaModelParams;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
@@ -219,9 +227,11 @@ public shared class LlamaCppInterop {
     public func llama_vocab_n_tokens(vocab nint) int32;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    @return: MarshalAs(UnmanagedType.U1)
     public func llama_model_is_recurrent(model nint) bool;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    @return: MarshalAs(UnmanagedType.U1)
     public func llama_model_is_hybrid(model nint) bool;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
@@ -231,17 +241,18 @@ public shared class LlamaCppInterop {
         textLen int32,
         tokens nint,
         nTokensMax int32,
-        addSpecial bool,
-        parseSpecial bool
+        @MarshalAs(UnmanagedType.U1) addSpecial bool,
+        @MarshalAs(UnmanagedType.U1) parseSpecial bool
     ) int32;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_get_memory(ctx nint) nint;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
-    public func llama_memory_clear(mem nint, data bool);
+    public func llama_memory_clear(mem nint, @MarshalAs(UnmanagedType.U1) data bool);
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    @return: MarshalAs(UnmanagedType.U1)
     public func llama_memory_seq_rm(mem nint, seqId int32, p0 int32, p1 int32) bool;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
@@ -287,10 +298,16 @@ public shared class LlamaCppInterop {
     public func llama_batch_ext_add_token(batch nint, seqId int32, tokenId int32) int32;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    @return: MarshalAs(UnmanagedType.U1)
     public func llama_batch_ext_set_pos(batch nint, idx int32, ref pos int32) bool;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
-    public func llama_batch_ext_set_output_logits(batch nint, idx int32, value bool) bool;
+    @return: MarshalAs(UnmanagedType.U1)
+    public func llama_batch_ext_set_output_logits(
+        batch nint,
+        idx int32,
+        @MarshalAs(UnmanagedType.U1) value bool
+    ) bool;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_process(ctx nint, processType int32, batch nint) int32;

@@ -219,21 +219,25 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
 
     // Resolves a single-token option label (e.g. "A", "B", "0", "1") to its vocabulary token ID.
     public func ResolveLabelTokenId(labelToken string) int32 {
+        if string.IsNullOrEmpty(labelToken) || labelToken.Length == 0 {
+            throw DecisionValidationException(422, "labels", "Label token must not be empty")
+        }
+
         if labelTokenCache.TryGetValue(labelToken, out let cachedId) {
             return cachedId
         }
 
         let directTokens = Tokenize(labelToken, false, false)
-        var resolvedId = 0
-        if directTokens.Length > 0 {
-            resolvedId = directTokens[0]
-        } else {
-            let fallbackTokens = Tokenize(labelToken, true, false)
-            if fallbackTokens.Length > 0 {
-                resolvedId = fallbackTokens[fallbackTokens.Length - 1]
-            }
+        let n = directTokens.Length
+        if n != 1 {
+            throw DecisionValidationException(
+                422,
+                "labels",
+                "Label token '$labelToken' tokenized into $n tokens; expected exactly 1 token"
+            )
         }
 
+        let resolvedId = directTokens[0]
         labelTokenCache[labelToken] = resolvedId
         return resolvedId
     }
@@ -310,23 +314,41 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
 
                     if b > 0 {
                         if !isHybridOrRecurrent {
-                            if memPtr != IntPtr.Zero {
+                            let rmOk = if memPtr != IntPtr.Zero {
                                 LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, prefixLen, -1)
+                            } else {
+                                false
+                            }
+                            if !rmOk {
+                                if memPtr != IntPtr.Zero {
+                                    LlamaCppInterop.llama_memory_clear(memPtr, false)
+                                }
+                                if prefixLen > 0 {
+                                    DecodeTokens(prefixTokens, 0, 0, false)
+                                }
                             }
                         } else if prefixStatePtr != IntPtr.Zero && prefixStateSize > nuint(0) {
-                            LlamaCppInterop.llama_state_seq_set_data_ext(
+                            let restored = LlamaCppInterop.llama_state_seq_set_data_ext(
                                 ctxPtr,
                                 prefixStatePtr,
                                 prefixStateSize,
                                 0,
                                 LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
                             )
+                            if restored == nuint(0) {
+                                if memPtr != IntPtr.Zero {
+                                    LlamaCppInterop.llama_memory_clear(memPtr, false)
+                                }
+                                if prefixLen > 0 {
+                                    DecodeTokens(prefixTokens, 0, 0, false)
+                                }
+                            }
                         } else {
                             if memPtr != IntPtr.Zero {
                                 LlamaCppInterop.llama_memory_clear(memPtr, false)
                             }
                             if prefixLen > 0 {
-                                DecodeTokens(prefixTokens, 0, 0, suffixTokens.Length == 0)
+                                DecodeTokens(prefixTokens, 0, 0, false)
                             }
                         }
                     }
@@ -349,8 +371,16 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
 
                     let labelCount = branch.Labels.Length
                     let labelLogits = [labelCount]float64
+                    let seenTokenIds = HashSet[int32]()
                     for i in 0 ... labelCount {
                         let tokenId = ResolveLabelTokenId(branch.Labels[i].LabelToken)
+                        if !seenTokenIds.Add(tokenId) {
+                            throw DecisionValidationException(
+                                422,
+                                "labels",
+                                "Duplicate token ID resolved for branch labels"
+                            )
+                        }
                         if tokenId >= 0 && tokenId < nVocab {
                             labelLogits[i] = float64(vocabLogits[tokenId])
                         } else {

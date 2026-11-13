@@ -158,11 +158,8 @@ def check_tag(nupkgs_version: str | None, tag: str) -> list[str]:
     if nupkgs_version is not None:
         if kind == "release" and nupkgs_version != core:
             errors.append(f"tag {tag} needs package version {core}, found {nupkgs_version}")
-        if kind == "prerelease" and not (
-            nupkgs_version == tag.removeprefix("v")
-            or re.fullmatch(rf"{re.escape(core)}-g[0-9a-f]+", nupkgs_version)
-        ):
-            errors.append(f"tag {tag} needs package version {tag.removeprefix('v')} or {core}-g<sha>, found {nupkgs_version}")
+        if kind == "prerelease" and nupkgs_version != tag.removeprefix("v"):
+            errors.append(f"tag {tag} needs package version {tag.removeprefix('v')}, found {nupkgs_version}")
     return errors
 
 
@@ -265,7 +262,8 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     row("job publish-github-release", args.github_release == "success", args.github_release)
     row("job publish-nuget", args.nuget == "success", args.nuget)
 
-    missing_ids = wait_for_feed(args.feed_url, args.version, args.wait_minutes)
+    wait_minutes = args.wait_minutes if args.nuget == "success" else 0
+    missing_ids = wait_for_feed(args.feed_url, args.version, wait_minutes)
     row(f"nuget.org ({len(PACKAGES)} packages)", not missing_ids, ", ".join(missing_ids))
 
     view = subprocess.run(
