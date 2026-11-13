@@ -1,0 +1,57 @@
+# Cider.NET
+
+**Low-level System One decision model library (`Choice`, `Score`, `Noul`) for .NET, written in [G#](https://github.com/DavidObando/gsharp).**
+
+`Cider.NET` evaluates structured or unstructured application state against bounded, typed questions in a **single prefill forward pass**, reading next-token logits over permitted option labels to return calibrated probability distributions and confidence scores without autoregressive text generation.
+
+## Installation
+
+```sh
+dotnet add package Cider.NET
+```
+
+For in-process GGUF weight loading (`libllama` Metal/CPU P/Invoke and pure-G# selective LM-head projection), also install [`Cider.Native`](https://www.nuget.org/packages/Cider.Native/).
+
+## Quick Start (G#)
+
+```gsharp
+package Demo
+
+import Cider
+import System
+
+let backend = OllamaRawBackend("http://127.0.0.1:11434")
+let client = DecisionClient(backend, "qwen3:0.6b")
+
+let req = DecisionRequest.Create(
+    "qwen3:0.6b",
+    "Customer says: I was charged twice on my invoice and need an immediate refund.",
+    NamedQuestion("team", Question.Choice(
+        "Which team should handle this ticket?",
+        ChoiceOption("billing", "Invoices, charges, and refunds"),
+        ChoiceOption("technical", "Product bugs and outages")
+    )),
+    NamedQuestion("urgency", Question.Score(
+        "How urgent is this request?",
+        "Routine", "Time-sensitive", "Critical"
+    )),
+    NamedQuestion("refund", Question.Noul("Is the customer explicitly requesting a refund?"))
+)
+
+let resp = client.Decide(req)
+Console.WriteLine("Team: ${resp.GetAnswer("team")?.SelectedChoice}")
+Console.WriteLine("Urgency: ${resp.GetAnswer("urgency")?.ScoreValue}")
+Console.WriteLine("Refund P(yes): ${resp.GetAnswer("refund")?.NoulValue}")
+```
+
+## Features
+
+- **Three Decision Primitives**: `Choice` (up to 255 options), `Score` (up to 50 ordered rubric levels), and `Noul` (calibrated binary probability in `[0, 1]`).
+- **Pluggable Prompt Policies**: `PromptStructureV1` (Simple-Jev v1), `Tev1` (Together AI Tev1), and `Decider` (`Mapika/decider`).
+- **Position-Bias Cancellation**: `Permutations = 2` evaluates forward and reversed option orders and averages probabilities.
+- **Anti-Injection State Fencing & Label-Mass Guard**: Random 64-bit hex `<state-{nonce}>` boundary tags and `MinLabelMass` enforcement.
+- **Calibration Math**: Jev 1.13 `ChoiceConfidence` & `ScoreConfidence`, `EntropyConfidence`, `ExpectedCalibrationError` (ECE), `BrierScore`, `NegativeLogLikelihood`, and `FitTemperature`.
+
+## License
+
+MIT — see [LICENSE](https://github.com/DavidObando/Cider/blob/main/LICENSE).

@@ -1,6 +1,41 @@
 <Project>
   <PropertyGroup>
-    <!-- Repository uses SHA-256 Git object format; disable SDK SourceLink SHA-1 validation -->
+    <!-- Repository uses SHA-256 Git object format; disable SDK SourceLink SHA-1 validation
+         and provide a cached SHA-1 mirror to Nerdbank.GitVersioning's ManagedGit engine. -->
     <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <GitVersionBaseDirectory>$(MSBuildThisFileDirectory)</GitVersionBaseDirectory>
+    <NBGV_PrivateP2PAuxTargets>$(MSBuildThisFileDirectory)build/nbgv-sha256.targets</NBGV_PrivateP2PAuxTargets>
+
+    <!-- Package & Product Metadata (versioned via Nerdbank.GitVersioning + version.json) -->
+    <Authors>David Obando</Authors>
+    <Owners>David Obando</Owners>
+    <Company>David Obando</Company>
+    <Product>Cider</Product>
+    <Copyright>Copyright (c) 2026 David Obando</Copyright>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/DavidObando/Cider</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/DavidObando/Cider</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>cider;system-one;jev;decision-model;qwen;llm;gguf;ollama;gsharp;dotnet</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageOutputPath>$(MSBuildThisFileDirectory)out/nupkgs</PackageOutputPath>
+
+    <!-- Symbol packages for all packable projects -->
+    <IncludeSymbols Condition="'$(IsPackable)' != 'false'">true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
   </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Nerdbank.GitVersioning" Version="3.11.13-beta" PrivateAssets="All" />
+    <Content Include="$(MSBuildThisFileDirectory)version.json" Link="version.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Visible>false</Visible>
+      <Pack>false</Pack>
+    </Content>
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(IsPackable)' != 'false'">
+    <None Include="$(MSBuildThisFileDirectory)LICENSE" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
 </Project>

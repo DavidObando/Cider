@@ -1,0 +1,185 @@
+name: build
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Cancel superseded PR runs while keeping main and v* tag runs non-cancellable.
+concurrency:
+  group: build-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NBGV_SetCloudBuildVersionVars: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: Restore
+        run: dotnet restore Cider.slnx
+
+      - name: Show Nerdbank.GitVersioning version
+        run: |
+          dotnet tool install --global nbgv || dotnet tool update --global nbgv
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          mirror_dir="$(python3 build/nbgv-sha1-mirror.py)"
+          nbgv get-version -p "$mirror_dir"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            simple_version=$(nbgv get-version -p "$mirror_dir" -v SimpleVersion)
+            kind=$(python3 build/release-publish.py tag-kind "$GITHUB_REF_NAME")
+            if [ "$kind" = none ] || [[ "$GITHUB_REF_NAME" != "v${simple_version}" && "$GITHUB_REF_NAME" != "v${simple_version}-"* ]]; then
+              echo "error: tag '$GITHUB_REF_NAME' does not match Nerdbank.GitVersioning SimpleVersion 'v${simple_version}'" >&2
+              exit 1
+            fi
+          fi
+          {
+            echo "### Nerdbank.GitVersioning"
+            echo ''
+            echo '```'
+            nbgv get-version -p "$mirror_dir"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build
+        run: dotnet build Cider.slnx --configuration Release --no-restore -graph
+
+      - name: Test
+        run: dotnet test Cider.slnx --configuration Release --no-build --nologo
+
+      - name: Smoke-test Cider.Server
+        run: dotnet run --project src/Cider.Server/Cider.Server.gsproj --configuration Release --no-build -- --self-test
+
+      - name: Pack NuGet packages
+        run: |
+          rm -rf out/bin/Release/nupkgs
+          dotnet pack Cider.slnx --configuration Release --no-build -o out/bin/Release/nupkgs
+
+      - name: Verify the packed NuGet packages
+        run: python3 build/release-publish.py verify --nuget-only --nupkgs out/bin/Release/nupkgs
+
+      - name: Upload NuGet packages
+        uses: actions/upload-artifact@v5
+        with:
+          name: nuget-packages
+          path: out/bin/Release/nupkgs/*
+
+  publish-verify:
+    needs: [build]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
+      prerelease: ${{ steps.verify.outputs.prerelease }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download NuGet packages
+        uses: actions/download-artifact@v5
+        with:
+          name: nuget-packages
+          path: ./nupkgs
+
+      - name: Verify the release artifacts and tag
+        id: verify
+        run: python3 build/release-publish.py verify --nupkgs ./nupkgs --tag "$GITHUB_REF_NAME"
+
+  publish-github-release:
+    needs: [publish-verify]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.publish-verify.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download NuGet packages
+        uses: actions/download-artifact@v5
+        with:
+          name: nuget-packages
+          path: ./nupkgs
+
+      # The release stays a draft until publish-finalize. view || create and upload --clobber make a re-run safe.
+      - name: Create or update the draft GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ needs.publish-verify.outputs.prerelease }}
+        run: |
+          flags=(--draft --generate-notes --title "$GITHUB_REF_NAME")
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${flags[@]}"
+          gh release upload "$GITHUB_REF_NAME" ./nupkgs/*.nupkg ./nupkgs/*.snupkg --repo "$GITHUB_REPOSITORY" --clobber
+
+  publish-nuget:
+    needs: [publish-verify]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.publish-verify.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      # nuget.org trusted publishing: id-token: write lets NuGet/login get a GitHub OIDC token.
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download NuGet packages
+        uses: actions/download-artifact@v5
+        with:
+          name: nuget-packages
+          path: ./nupkgs
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Get a short-lived nuget.org API key (trusted publishing)
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: david-obando
+
+      - name: Push Cider.NET, Cider.Native, and Cider.Server to NuGet
+        env:
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+        run: python3 build/release-publish.py nuget-push --nupkgs ./nupkgs
+
+  publish-finalize:
+    needs: [publish-verify, publish-github-release, publish-nuget]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.publish-verify.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check every destination and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 build/release-publish.py finalize \
+            --tag "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --version "${{ needs.publish-verify.outputs.version }}" \
+            --prerelease "${{ needs.publish-verify.outputs.prerelease }}" \
+            --github-release "${{ needs.publish-github-release.result }}" \
+            --nuget "${{ needs.publish-nuget.result }}"

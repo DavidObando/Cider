@@ -3,9 +3,19 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>Cider.Server</AssemblyName>
     <RootNamespace>Cider.Server</RootNamespace>
-    <Description>Jev-compatible POST /v1/systemone HTTP decision server powered by Cider.</Description>
+    <PackageId>Cider.Server</PackageId>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>cider-server</ToolCommandName>
+    <NoPackageAnalysis>true</NoPackageAnalysis>
+    <Title>Cider.Server — Local /v1/systemone HTTP Server Tool</Title>
+    <Description>Drop-in Jev-compatible POST /v1/systemone and /v1/classifier HTTP decision server tool powered by Cider.NET and Cider.Native.</Description>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Cider\Cider.gsproj" />
