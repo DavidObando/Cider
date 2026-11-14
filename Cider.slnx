@@ -14,6 +14,7 @@
   <Folder Name="/src/">
     <Project Path="src/Cider/Cider.gsproj" Type="C#" />
     <Project Path="src/Cider.Native/Cider.Native.gsproj" Type="C#" />
+    <Project Path="src/Cider.Native.Runtime/Cider.Native.Runtime.gsproj" Type="C#" />
     <Project Path="src/Cider.Server/Cider.Server.gsproj" Type="C#" />
   </Folder>
   <Folder Name="/bench/">

@@ -1,0 +1,15 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+
+  <PropertyGroup>
+    <_CiderRuntimeNativeDir Condition=" '$(_CiderRuntimePackWanted)' == 'true' and '$(NuGetPackageRoot)' != '' ">$([MSBuild]::NormalizeDirectory('$(NuGetPackageRoot)', 'cider.native.runtime.$(_CiderEffectiveRid)', '$(CiderNativeVersion)', 'runtimes', '$(_CiderEffectiveRid)', 'native'))</_CiderRuntimeNativeDir>
+  </PropertyGroup>
+
+  <ItemGroup Condition=" '$(_CiderRuntimeNativeDir)' != '' and Exists('$(_CiderRuntimeNativeDir)') ">
+    <_CiderBundledNativeItem Include="$(_CiderRuntimeNativeDir)*" />
+    <None Include="@(_CiderBundledNativeItem)"
+          CopyToOutputDirectory="PreserveNewest"
+          Link="runtimes\$(_CiderEffectiveRid)\native\%(Filename)%(Extension)"
+          Visible="false" />
+  </ItemGroup>
+
+</Project>
