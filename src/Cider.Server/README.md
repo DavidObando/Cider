@@ -13,10 +13,13 @@ dotnet tool install --global Cider.Server
 ## Usage
 
 ```sh
-# Start the /v1/systemone server on port 8080
-cider-server --port 8080 --model jev-1.13.0
+# (Optional) Download a small Qwen3-0.6B GGUF file directly (or pass an Ollama tag like `qwen3:0.6b`)
+curl -L -o qwen3-0.6b.gguf https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
 
-# Run a self-contained smoke test
+# Start the /v1/systemone server in-process using the GGUF weights
+cider-server --port 8080 --backend llamacpp --gguf qwen3-0.6b.gguf --model qwen3:0.6b
+
+# Or run a self-contained deterministic smoke test
 cider-server --self-test
 ```
 

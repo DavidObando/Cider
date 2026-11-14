@@ -12,6 +12,62 @@ Cider brings [Jev](https://typesafe.ai/)-style bounded probabilistic decisions (
 
 Instead of generating and parsing free-form text token by token, Cider performs a **single prefill forward pass**, reuses shared context prefixes across questions, and reads the next-token logits directly over permitted option labels to return calibrated probability distributions and confidence scores in milliseconds.
 
+## TL;DR
+
+Spin up a local, Jev-compatible `/v1/systemone` decision server backed by a small Qwen model (`Qwen3-0.6B`) loaded directly in-process via `libllama`, and query all three decision primitives (`choice`, `score`, and `noul`) in a single request:
+
+```sh
+# 1. Install the server tool
+dotnet tool install --global Cider.Server
+
+# 2. (Optional) Download a small Qwen3-0.6B GGUF via curl, hf, or ollama:
+curl -L -o qwen3-0.6b.gguf https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
+# Or with Hugging Face CLI: hf download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --local-dir .
+# Or if already pulled in Ollama (`ollama pull qwen3:0.6b`), pass `--gguf qwen3:0.6b` directly
+
+# 3. Start the server in-process using the GGUF weights (or `--gguf qwen3:0.6b`)
+cider-server --port 8080 --backend llamacpp --gguf qwen3-0.6b.gguf --model qwen3:0.6b
+```
+
+Then in another terminal, send a structured decision request to `POST /v1/systemone`:
+
+```sh
+curl -s http://127.0.0.1:8080/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "qwen3:0.6b",
+    "state": "Hi, I was charged twice on invoice #912 and my Stripe webhook is returning HTTP 500. Please refund the duplicate charge ASAP.",
+    "questions": {
+      "department": {
+        "type": "choice",
+        "instructions": "Which team should handle this ticket first?",
+        "criteria": {
+          "billing": "Invoices, duplicate charges, and refunds",
+          "technical": "API errors, webhooks, and outages",
+          "sales": "Pricing and plan upgrades"
+        }
+      },
+      "urgency": {
+        "type": "score",
+        "instructions": "How urgent is this customer request?",
+        "criteria": [
+          "Low: general question, no impact",
+          "Medium: minor issue or billing inquiry",
+          "High: time-sensitive billing or production error"
+        ]
+      },
+      "refund_requested": {
+        "type": "noul",
+        "instructions": "Is the customer explicitly asking for a refund?",
+        "criteria": {
+          "true": "Customer asks for money back or a refund",
+          "false": "No refund is requested"
+        }
+      }
+    }
+  }' | jq .
+```
+
 ## NuGet Packages
 
 | Package | Description |
