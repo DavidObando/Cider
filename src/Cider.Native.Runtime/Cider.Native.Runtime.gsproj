@@ -1,0 +1,66 @@
+<Project Sdk="Gsharp.NET.Sdk">
+
+  <!-- Per-RID native llama.cpp runtime packages (Cider.Native.Runtime.<rid>), modeled after
+       DavidObando/gsharp's Gsharp.NET.Sdk.Compiler.gsproj (ADR-0207). -->
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <NoWarn>$(NoWarn);NU5128;NU5100;NU5131;NU5017</NoWarn>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <IncludeSymbols>false</IncludeSymbols>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <EnableDefaultEmbeddedResourceItems>false</EnableDefaultEmbeddedResourceItems>
+    <EnableDefaultNoneItems>false</EnableDefaultNoneItems>
+    <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <NoPackageAnalysis>true</NoPackageAnalysis>
+    <PackageId>Cider.Native.Runtime</PackageId>
+    <PackageTags>cider;llama.cpp;gguf;native;runtime;gsharp;dotnet</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/DavidObando/Cider</PackageProjectUrl>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <Description>Prebuilt native llama.cpp runtime libraries for Cider.Native. Reference Cider.Native, which restores the matching Cider.Native.Runtime.&lt;rid&gt; package automatically.</Description>
+
+    <CiderRuntimePackRuntimeIdentifiers>linux-x64;linux-arm64;win-x64;win-arm64;osx-x64;osx-arm64</CiderRuntimePackRuntimeIdentifiers>
+    <IsPackable Condition=" '$(CiderRuntimePackRid)' == '' ">false</IsPackable>
+    <IsPackable Condition=" '$(CiderRuntimePackRid)' != '' ">true</IsPackable>
+  </PropertyGroup>
+
+  <PropertyGroup Condition=" '$(CiderRuntimePackRid)' != '' ">
+    <PackageId>Cider.Native.Runtime.$(CiderRuntimePackRid)</PackageId>
+    <Title>Cider.Native.Runtime.$(CiderRuntimePackRid) — Native llama.cpp Runtime for $(CiderRuntimePackRid)</Title>
+    <Description>Prebuilt native llama.cpp (v0.9.0) runtime libraries for $(CiderRuntimePackRid). Restored automatically by Cider.Native.</Description>
+  </PropertyGroup>
+
+  <ItemGroup Condition=" '$(CiderRuntimePackRid)' != '' ">
+    <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+
+  <!-- When `dotnet pack Cider.slnx` runs, BeforeTargets="Pack" runs before NuGet's Pack condition check
+       and fans out inner Pack calls for each of the 6 RIDs. -->
+  <Target Name="CiderPackRuntimeRids" BeforeTargets="Pack" Condition=" '$(CiderRuntimePackRid)' == '' ">
+    <ItemGroup>
+      <_CiderRuntimePackRid Include="$(CiderRuntimePackRuntimeIdentifiers)" />
+    </ItemGroup>
+    <Exec Command="python3 &quot;$(MSBuildThisFileDirectory)..\..\build\stage-llama-runtimes.py&quot; --rid all --output &quot;$(MSBuildThisFileDirectory)..\..\out\llama-runtimes&quot;" />
+    <MSBuild Projects="$(MSBuildProjectFullPath)"
+             Targets="Pack"
+             Properties="CiderRuntimePackRid=%(_CiderRuntimePackRid.Identity);NoBuild=true;PackageOutputPath=$(PackageOutputPath)"
+             BuildInParallel="false" />
+  </Target>
+
+  <Target Name="_CiderStageRuntimeRid" BeforeTargets="_GetPackageFiles" Condition=" '$(CiderRuntimePackRid)' != '' ">
+    <PropertyGroup>
+      <_CiderRidStageRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\out\llama-runtimes'))</_CiderRidStageRoot>
+      <_CiderRidStageDir>$(_CiderRidStageRoot)/$(CiderRuntimePackRid)</_CiderRidStageDir>
+    </PropertyGroup>
+    <Exec Command="python3 &quot;$(MSBuildThisFileDirectory)..\..\build\stage-llama-runtimes.py&quot; --rid $(CiderRuntimePackRid) --output &quot;$(_CiderRidStageRoot)&quot;"
+          Condition=" !Exists('$(_CiderRidStageDir)') " />
+    <ItemGroup>
+      <_CiderRidNativeFile Include="$(_CiderRidStageDir)\*" />
+      <None Include="@(_CiderRidNativeFile)" Pack="true" Visible="false" PackagePath="runtimes/$(CiderRuntimePackRid)/native/" />
+    </ItemGroup>
+  </Target>
+
+</Project>

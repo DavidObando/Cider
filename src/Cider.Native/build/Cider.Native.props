@@ -1,0 +1,19 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+
+  <PropertyGroup>
+    <!-- Derive the Cider.Native package version from the package folder name (~/.nuget/packages/cider.native/<version>/build/). -->
+    <_CiderNativeVersionCandidate>$([System.IO.Path]::GetFileName($([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..'))))</_CiderNativeVersionCandidate>
+    <CiderNativeVersion Condition=" '$(CiderNativeVersion)' == '' and $([System.Text.RegularExpressions.Regex]::IsMatch('$(_CiderNativeVersionCandidate)', '^[0-9]+\.[0-9]+\.[0-9]+')) ">$(_CiderNativeVersionCandidate)</CiderNativeVersion>
+    <CiderRuntimePackRuntimeIdentifiers>linux-x64;linux-arm64;win-x64;win-arm64;osx-x64;osx-arm64</CiderRuntimePackRuntimeIdentifiers>
+    <_CiderEffectiveRid Condition=" '$(RuntimeIdentifier)' != '' ">$(RuntimeIdentifier)</_CiderEffectiveRid>
+    <_CiderEffectiveRid Condition=" '$(_CiderEffectiveRid)' == '' and '$(MSBuildRuntimeType)' == 'Core' ">$([System.Runtime.InteropServices.RuntimeInformation]::RuntimeIdentifier)</_CiderEffectiveRid>
+    <_CiderRuntimePackWanted Condition=" '$(CiderUseBundledLlamaRuntime)' != 'false' and '$(CiderNativeVersion)' != '' and '$(_CiderEffectiveRid)' != '' and $([System.String]::Copy(';$(CiderRuntimePackRuntimeIdentifiers);').Contains(';$(_CiderEffectiveRid);')) ">true</_CiderRuntimePackWanted>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageDownload Include="Cider.Native.Runtime.$(_CiderEffectiveRid)"
+                     Version="[$(CiderNativeVersion)]"
+                     Condition=" '$(_CiderRuntimePackWanted)' == 'true' " />
+  </ItemGroup>
+
+</Project>

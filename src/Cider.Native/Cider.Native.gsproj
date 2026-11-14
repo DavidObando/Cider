@@ -12,6 +12,10 @@
 
   <ItemGroup>
     <None Include="README.md" Pack="true" PackagePath="\" />
+    <None Include="build\Cider.Native.props" Pack="true" PackagePath="build\Cider.Native.props" Visible="false" />
+    <None Include="build\Cider.Native.targets" Pack="true" PackagePath="build\Cider.Native.targets" Visible="false" />
+    <None Include="buildTransitive\Cider.Native.props" Pack="true" PackagePath="buildTransitive\Cider.Native.props" Visible="false" />
+    <None Include="buildTransitive\Cider.Native.targets" Pack="true" PackagePath="buildTransitive\Cider.Native.targets" Visible="false" />
   </ItemGroup>
 
   <ItemGroup>

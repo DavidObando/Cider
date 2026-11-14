@@ -142,13 +142,50 @@ public shared class LlamaCppInterop {
                 }
             }
 
+            let rid = GetCurrentRid()
+            let libFileNames = GetPlatformLlamaFileNames()
+
+            // 1. Check bundled runtimes/<rid>/native/ next to the executing assembly / app base directory
+            let baseDir = AppContext.BaseDirectory
+            if rid.Length > 0 && baseDir.Length > 0 {
+                let runtimeDir = Path.Combine(baseDir, "runtimes", rid, "native")
+                let h1 = TryLoadFromRuntimeDirectory(runtimeDir, libFileNames)
+                if h1 != IntPtr.Zero {
+                    cachedHandle = h1
+                    return cachedHandle
+                }
+            }
+
+            // 2. Check AppContext.BaseDirectory directly
+            if baseDir.Length > 0 {
+                let h2 = TryLoadFromRuntimeDirectory(baseDir, libFileNames)
+                if h2 != IntPtr.Zero {
+                    cachedHandle = h2
+                    return cachedHandle
+                }
+            }
+
+            // 3. Check restored Cider.Native.Runtime.<rid> package in ~/.nuget/packages
+            if rid.Length > 0 {
+                let nugetHandle = TryLoadFromNuGetCache(rid, libFileNames)
+                if nugetHandle != IntPtr.Zero {
+                    cachedHandle = nugetHandle
+                    return cachedHandle
+                }
+            }
+
+            // 4. Check standard host system paths
             let candidates = []string{
                 "/opt/homebrew/lib/libllama.dylib",
                 "/opt/homebrew/opt/llama.cpp/lib/libllama.dylib",
                 "/usr/local/lib/libllama.dylib",
+                "/usr/local/lib/libllama.so",
+                "/usr/lib/libllama.so",
+                "libllama.0.dylib",
                 "libllama.dylib",
-                "llama.dll",
-                "libllama.so"
+                "libllama.so.0",
+                "libllama.so",
+                "llama.dll"
             }
 
             for candidate in candidates {
@@ -166,6 +203,110 @@ public shared class LlamaCppInterop {
 
             return IntPtr.Zero
         }
+    }
+
+    private func GetCurrentRid() string {
+        let arch = RuntimeInformation.ProcessArchitecture
+        let archStr = switch arch {
+            case Architecture.Arm64: "arm64"
+            case Architecture.X64: "x64"
+            default: ""
+        }
+        if archStr.Length == 0 {
+            return ""
+        }
+        if RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
+            return "osx-$archStr"
+        }
+        if RuntimeInformation.IsOSPlatform(OSPlatform.Linux) {
+            return "linux-$archStr"
+        }
+        if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) {
+            return "win-$archStr"
+        }
+        return ""
+    }
+
+    private func GetPlatformLlamaFileNames() []string {
+        if RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
+            return []string{"libllama.0.dylib", "libllama.dylib"}
+        }
+        if RuntimeInformation.IsOSPlatform(OSPlatform.Linux) {
+            return []string{"libllama.so.0", "libllama.so"}
+        }
+        if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) {
+            return []string{"llama.dll", "libllama.dll"}
+        }
+        return []string{"libllama.0.dylib", "libllama.so.0", "llama.dll"}
+    }
+
+    private func TryLoadFromRuntimeDirectory(dir string, libFileNames []string) nint {
+        if !Directory.Exists(dir) {
+            return IntPtr.Zero
+        }
+
+        // Preload sibling ggml libraries when present so OS loaders without @loader_path RPATH resolve them.
+        let preloadNames = []string{
+            "libomp.dll",
+            "ggml-base.dll",
+            "ggml-cpu.dll",
+            "ggml.dll",
+            "libggml-base.so.0",
+            "libggml.so.0",
+            "libggml-base.0.dylib",
+            "libggml.0.dylib"
+        }
+        for pName in preloadNames {
+            let pPath = Path.Combine(dir, pName)
+            if File.Exists(pPath) {
+                NativeLibrary.TryLoad(pPath, out let _)
+            }
+        }
+
+        for libName in libFileNames {
+            let fullPath = Path.Combine(dir, libName)
+            if File.Exists(fullPath) {
+                if NativeLibrary.TryLoad(fullPath, out let handle) && handle != IntPtr.Zero {
+                    return handle
+                }
+            }
+        }
+        return IntPtr.Zero
+    }
+
+    private func TryLoadFromNuGetCache(rid string, libFileNames []string) nint {
+        var packagesRoot = Environment.GetEnvironmentVariable("NUGET_PACKAGES") ?? ""
+        if packagesRoot.Length == 0 {
+            let home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            if home.Length > 0 {
+                packagesRoot = Path.Combine(home, ".nuget", "packages")
+            }
+        }
+        if packagesRoot.Length == 0 || !Directory.Exists(packagesRoot) {
+            return IntPtr.Zero
+        }
+
+        let pkgDir = Path.Combine(packagesRoot, "cider.native.runtime.$rid")
+        if !Directory.Exists(pkgDir) {
+            return IntPtr.Zero
+        }
+
+        try {
+            let versionDirs = Directory.GetDirectories(pkgDir)
+            Array.Sort(versionDirs)
+            var idx = versionDirs.Length - 1
+            while idx >= 0 {
+                let nativeDir = Path.Combine(versionDirs[idx], "runtimes", rid, "native")
+                let h = TryLoadFromRuntimeDirectory(nativeDir, libFileNames)
+                if h != IntPtr.Zero {
+                    return h
+                }
+                idx = idx - 1
+            }
+        } catch (Exception) {
+            return IntPtr.Zero
+        }
+        return IntPtr.Zero
     }
 
     // Safely checks whether libllama can be dynamically loaded on the current machine.

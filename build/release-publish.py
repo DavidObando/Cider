@@ -23,8 +23,11 @@ import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
-# Dependency order: Cider.NET first, then Cider.Native (depends on Cider.NET), then Cider.Server (tool).
-PACKAGES = ("Cider.NET", "Cider.Native", "Cider.Server")
+RIDS = ("linux-x64", "linux-arm64", "win-x64", "win-arm64", "osx-x64", "osx-arm64")
+RUNTIME_PACKAGES = tuple(f"Cider.Native.Runtime.{rid}" for rid in RIDS)
+# Dependency order: Cider.NET first, then Cider.Native (depends on Cider.NET and restores Cider.Native.Runtime.<rid>), then Cider.Server (tool).
+SDK_PACKAGES = ("Cider.NET", "Cider.Native", "Cider.Server")
+PACKAGES = (*RUNTIME_PACKAGES, *SDK_PACKAGES)
 SYMBOL_PACKAGES = ("Cider.NET", "Cider.Native", "Cider.Server")
 NUGET_SOURCE = "https://api.nuget.org/v3/index.json"
 FLAT_CONTAINER = "https://api.nuget.org/v3-flatcontainer"
@@ -34,7 +37,7 @@ CORE = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
 PRERELEASE_IDENTIFIER = rf"(?:{NUMBER}|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
 TAG_PATTERN = re.compile(rf"v(?P<core>{CORE})(?:-(?P<pre>{PRERELEASE_IDENTIFIER}(?:\.{PRERELEASE_IDENTIFIER})*))?")
 PACKAGE_FILE = re.compile(
-    r"^(?P<id>Cider\.NET|Cider\.Native|Cider\.Server)\.(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\.(?P<ext>nupkg|snupkg)$"
+    r"^(?P<id>Cider\.Native\.Runtime\.(?:linux-x64|linux-arm64|win-x64|win-arm64|osx-x64|osx-arm64)|Cider\.NET|Cider\.Native|Cider\.Server)\.(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\.(?P<ext>nupkg|snupkg)$"
 )
 
 
@@ -117,7 +120,39 @@ def check_package_metadata(nupkg: Path, package_id: str, version: str) -> list[s
     if "LICENSE" not in entries:
         errors.append(f"{nupkg.name}: missing LICENSE file at the package root")
 
+    if package_id.startswith("Cider.Native.Runtime."):
+        rid = package_id.removeprefix("Cider.Native.Runtime.")
+        prefix = f"runtimes/{rid}/native/"
+        native_entries = [e for e in entries if e.startswith(prefix) and not e.endswith("/")]
+        if not native_entries:
+            errors.append(f"{nupkg.name}: contains no native libraries under {prefix}")
+
     return errors
+
+
+def check_native_props(native_file: Path, version: str) -> list[str]:
+    """Cider.Native restores Cider.Native.Runtime.<rid> with PackageDownload; verify build/Cider.Native.props."""
+    try:
+        with zipfile.ZipFile(native_file) as archive:
+            text = archive.read("build/Cider.Native.props").decode("utf-8-sig")
+    except (zipfile.BadZipFile, KeyError) as error:
+        return [f"{native_file.name}: cannot read build/Cider.Native.props: {error}"]
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as error:
+        return [f"{native_file.name}: build/Cider.Native.props is not valid XML: {error}"]
+    versions = [
+        e.get("Version", "")
+        for e in root.iter()
+        if local(e.tag) == "PackageDownload" and e.get("Include", "").startswith("Cider.Native.Runtime.")
+    ]
+    if not versions:
+        return [f"{native_file.name}: build/Cider.Native.props has no PackageDownload of Cider.Native.Runtime"]
+    return [
+        f"{native_file.name}: PackageDownload version {found} is not [$(CiderNativeVersion)] or [{version}]"
+        for found in versions
+        if found not in ("[$(CiderNativeVersion)]", f"[{version}]")
+    ]
 
 
 def check_nuget_packages(nupkgs: Path) -> tuple[list[str], str | None]:
@@ -146,7 +181,11 @@ def check_nuget_packages(nupkgs: Path) -> tuple[list[str], str | None]:
     if len(versions) != 1:
         errors.append(f"the packages carry {len(versions)} versions, expected one: {sorted(versions)}")
         return errors, None
-    return errors, next(iter(versions))
+    version = next(iter(versions))
+    native_file = nupkgs / f"Cider.Native.{version}.nupkg"
+    if native_file.is_file():
+        errors += check_native_props(native_file, version)
+    return errors, version
 
 
 def check_tag(nupkgs_version: str | None, tag: str) -> list[str]:
@@ -184,10 +223,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
-def push_files(nupkgs: Path) -> list[Path]:
+def push_files(nupkgs: Path, group: str) -> list[Path]:
     primary, symbols, _ = list_packages(nupkgs)
+    if group == "runtime":
+        names = RUNTIME_PACKAGES
+    elif group == "sdk":
+        names = SDK_PACKAGES
+    else:
+        names = PACKAGES
     files: list[Path] = []
-    for name in PACKAGES:
+    for name in names:
         versions = primary.get(name, [])
         if len(versions) != 1:
             raise SystemExit(f"expected exactly one {name} package in {nupkgs}, found {versions}")
@@ -202,7 +247,7 @@ def cmd_nuget_push(args: argparse.Namespace) -> int:
     if not api_key:
         print(f"{args.api_key_env} is not set", file=sys.stderr)
         return 1
-    files = push_files(args.nupkgs)
+    files = push_files(args.nupkgs, args.group)
     for path in files:
         command = [
             args.dotnet,
@@ -224,7 +269,7 @@ def cmd_nuget_push(args: argparse.Namespace) -> int:
                 print(f"push of {path.name} failed {args.attempts} times", file=sys.stderr)
                 return 1
             time.sleep(args.pause)
-    print(f"pushed {len(files)} files ({', '.join(PACKAGES)})")
+    print(f"pushed {len(files)} files of group {args.group}")
     return 0
 
 
@@ -319,6 +364,7 @@ def main(argv: list[str] | None = None) -> int:
     verify.add_argument("--nuget-only", action="store_true")
 
     push = sub.add_parser("nuget-push", help="push Cider packages to nuget.org")
+    push.add_argument("--group", choices=("runtime", "sdk", "all"), default="all")
     push.add_argument("--nupkgs", type=Path, required=True)
     push.add_argument("--source", default=NUGET_SOURCE)
     push.add_argument("--api-key-env", default="NUGET_API_KEY")

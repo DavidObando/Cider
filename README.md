@@ -73,7 +73,8 @@ curl -s http://127.0.0.1:8080/v1/systemone \
 | Package | Description |
 | --- | --- |
 | [`Cider.NET`](https://www.nuget.org/packages/Cider.NET/) | Core System One library (`DecisionClient`, `Choice`, `Score`, `Noul`, `PromptPlanner`, `DecisionMath`, `OllamaRawBackend`, `SystemOneHttpBackend`, `OllamaBlobResolver`). |
-| [`Cider.Native`](https://www.nuget.org/packages/Cider.Native/) | In-process GGUF v3 parser, byte-level BPE tokenizer, $K$-row `SelectiveLmHead`, `Qwen3ManagedBackend`, and `LlamaCppBackend` (Metal/CPU P/Invoke). |
+| [`Cider.Native`](https://www.nuget.org/packages/Cider.Native/) | In-process GGUF v3 parser, byte-level BPE tokenizer, $K$-row `SelectiveLmHead`, `Qwen3ManagedBackend`, and `LlamaCppBackend` (Metal/CPU P/Invoke). Automatically restores the matching `Cider.Native.Runtime.<rid>` package. |
+| `Cider.Native.Runtime.<rid>` | Prebuilt native `llama.cpp` (`v0.9.0`) shared libraries for `linux-x64`, `linux-arm64`, `win-x64`, `win-arm64`, `osx-x64`, and `osx-arm64` (Metal). |
 | [`Cider.Server`](https://www.nuget.org/packages/Cider.Server/) | `cider-server` `.NET` tool serving a drop-in Jev-compatible `POST /v1/systemone` & `POST /v1/classifier` HTTP endpoint. |
 
 ```sh
