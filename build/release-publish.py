@@ -127,6 +127,17 @@ def check_package_metadata(nupkg: Path, package_id: str, version: str) -> list[s
         if not native_entries:
             errors.append(f"{nupkg.name}: contains no native libraries under {prefix}")
 
+    if package_id == "Cider.Server":
+        for rid in RIDS:
+            runtime_file = (
+                "llama.dll" if rid.startswith("win-")
+                else "libllama.0.dylib" if rid.startswith("osx-")
+                else "libllama.so.0"
+            )
+            prefix = f"tools/net10.0/any/runtimes/{rid}/native/"
+            if prefix + runtime_file not in entries:
+                errors.append(f"{nupkg.name}: missing bundled native runtime {prefix}{runtime_file}")
+
     return errors
 
 
@@ -153,6 +164,31 @@ def check_native_props(native_file: Path, version: str) -> list[str]:
         for found in versions
         if found not in ("[$(CiderNativeVersion)]", f"[{version}]")
     ]
+
+
+def check_server_runtime_payloads(nupkgs: Path, version: str) -> list[str]:
+    """Verify that the tool bundles the complete payload of each RID runtime package."""
+    errors: list[str] = []
+    try:
+        with zipfile.ZipFile(nupkgs / f"Cider.Server.{version}.nupkg") as server:
+            server_entries = set(server.namelist())
+            for rid in RIDS:
+                runtime_file = nupkgs / f"Cider.Native.Runtime.{rid}.{version}.nupkg"
+                if not runtime_file.is_file():
+                    continue
+                with zipfile.ZipFile(runtime_file) as runtime:
+                    prefix = f"runtimes/{rid}/native/"
+                    for entry in runtime.namelist():
+                        if not entry.startswith(prefix) or entry.endswith("/"):
+                            continue
+                        bundled_entry = f"tools/net10.0/any/{entry}"
+                        if bundled_entry not in server_entries:
+                            errors.append(f"Cider.Server.{version}.nupkg: missing {bundled_entry}")
+                        elif server.read(bundled_entry) != runtime.read(entry):
+                            errors.append(f"Cider.Server.{version}.nupkg: runtime payload differs at {bundled_entry}")
+    except (OSError, zipfile.BadZipFile, RuntimeError, LookupError, ValueError) as error:
+        errors.append(f"cannot verify server runtime payloads: {error}")
+    return errors
 
 
 def check_nuget_packages(nupkgs: Path) -> tuple[list[str], str | None]:
@@ -185,6 +221,8 @@ def check_nuget_packages(nupkgs: Path) -> tuple[list[str], str | None]:
     native_file = nupkgs / f"Cider.Native.{version}.nupkg"
     if native_file.is_file():
         errors += check_native_props(native_file, version)
+    if (nupkgs / f"Cider.Server.{version}.nupkg").is_file():
+        errors += check_server_runtime_payloads(nupkgs, version)
     return errors, version
 
 

@@ -10,6 +10,9 @@ Install as a global `.NET` tool:
 dotnet tool install --global Cider.Server
 ```
 
+The tool includes native llama.cpp libraries for Linux, Windows, and macOS on x64 and ARM64.
+The `llamacpp` backend uses the bundled runtime; no separate llama.cpp installation is required.
+
 ## Usage
 
 ```sh
@@ -21,6 +24,9 @@ cider-server --port 8080 --backend llamacpp --gguf qwen3-0.6b.gguf --model qwen3
 
 # Or run a self-contained deterministic smoke test
 cider-server --self-test
+
+# Check native library loading and initialization, then run the deterministic smoke test (no model needed)
+cider-server --self-test --backend llamacpp
 ```
 
 ## Endpoints & Wire Contract

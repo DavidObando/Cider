@@ -6,7 +6,7 @@ import System
 import System.Collections.Generic
 import System.Threading
 
-func Main(args []string) {
+func Main(args[]string) {
     var port = 8080
     var servedModel = "jev-1.13.0"
     var backendKind = "ollama"
@@ -56,22 +56,25 @@ func Main(args []string) {
         }
     }
 
-    let targetModel = if ggufOrModel.Length > 0 { ggufOrModel } else { servedModel }
+    if selfTest && backendKind == "llamacpp" {
+        if !LlamaCppInterop.IsAvailable() {
+            Console.Error.WriteLine("libllama native library is not available on this machine")
+            Environment.ExitCode = 1
+            return
+        }
+        LlamaCppInterop.EnsureBackendInitialized()
+    }
+
+    let targetModel = if ggufOrModel.Length > 0 {
+        ggufOrModel
+    } else {
+        servedModel
+    }
     let backend ILogitBackend = if selfTest || backendKind == "deterministic" {
         let det = DeterministicLogitBackend()
-        det.SetQuestionLogits("dept", map[string, float64]{
-            "billing": 2.75,
-            "tech": 0.0
-        })
-        det.SetQuestionLogits("urg", map[string, float64]{
-            "0": 0.0,
-            "1": 1.1,
-            "2": 2.8
-        })
-        det.SetQuestionLogits("refund", map[string, float64]{
-            "true": 2.95,
-            "false": 0.0
-        })
+        det.SetQuestionLogits("dept", map[string, float64]{"billing": 2.75, "tech": 0.0})
+        det.SetQuestionLogits("urg", map[string, float64]{"0": 0.0, "1": 1.1, "2": 2.8})
+        det.SetQuestionLogits("refund", map[string, float64]{"true": 2.95, "false": 0.0})
         det
     } else if backendKind == "llamacpp" {
         LlamaCppBackend(targetModel, nGpuLayers: -1)
@@ -88,7 +91,9 @@ func Main(args []string) {
     server.MaxInflight = maxInflight
 
     if selfTest {
-        let sampleRequest = `{"model":"` + servedModel + `","state":"Customer charged twice on invoice #912 and requests immediate refund.","questions":{"dept":{"type":"choice","instructions":"Route the ticket to the right department.","criteria":{"billing":"Invoices, charges, and refunds","tech":"Outages and bugs"}},"urg":{"type":"score","instructions":"Rate ticket urgency.","criteria":["Low","Med","High"]},"refund":{"type":"noul","instructions":"Is the customer requesting a refund?","criteria":{"true":"Customer asks for a refund","false":"No refund requested"}}}}`
+        let sampleRequest = `{"model":"` +
+            servedModel +
+            `","state":"Customer charged twice on invoice #912 and requests immediate refund.","questions":{"dept":{"type":"choice","instructions":"Route the ticket to the right department.","criteria":{"billing":"Invoices, charges, and refunds","tech":"Outages and bugs"}},"urg":{"type":"score","instructions":"Rate ticket urgency.","criteria":["Low","Med","High"]},"refund":{"type":"noul","instructions":"Is the customer requesting a refund?","criteria":{"true":"Customer asks for a refund","false":"No refund requested"}}}}`
         var authHeader string? = nil
         if let key = apiKey && key.Length > 0 {
             authHeader = "Bearer " + key
@@ -102,7 +107,8 @@ func Main(args []string) {
     }
 
     let actualPort = server.Start(port)
-    Console.WriteLine("Cider System One Server listening on http://127.0.0.1:$actualPort (model: $servedModel, backend: ${backend.Name()})")
+    Console.WriteLine(
+        "Cider System One Server listening on http://127.0.0.1:$actualPort (model: $servedModel, backend: ${backend.Name()})"
+    )
     Thread.Sleep(Timeout.Infinite)
 }
-
