@@ -112,7 +112,11 @@ public class GgufAndSelectiveHeadTests {
             hidden[d] = float32((d % 7) - 3) * 0.25F
             weights[d] = float32((d % 5) - 2) * 0.20F
             weights[embdDim + d] = float32(d - 16) * 0.05F
-            weights[2 * embdDim + d] = if d % 2 == 0 { 0.35F } else { -0.15F }
+            weights[2 * embdDim + d] = if d % 2 == 0 {
+                0.35F
+            } else {
+                -0.15F
+            }
         }
 
         let expected = [rowCount]float64
@@ -167,10 +171,7 @@ public class GgufAndSelectiveHeadTests {
                 "satisfaction",
                 Question.Score("Rate customer satisfaction.", "Unhappy", "Okay", "Delighted")
             ),
-            NamedQuestion(
-                "resolved",
-                Question.Noul("Was the order delivered?", "Delivered on time", "Not delivered")
-            )
+            NamedQuestion("resolved", Question.Noul("Was the order delivered?", "Delivered on time", "Not delivered"))
         )
 
         let resp = client.Decide(req)
@@ -206,21 +207,56 @@ public class GgufAndSelectiveHeadTests {
             Assert.Equal(QuestionKind.Noul, na.Kind)
             Assert.True(na.NoulValue > 0.75)
         }
+
+        // Verify Question Independence (Issue #7 item 3):
+        // Evaluating each question in an isolated 1-question Decide call yields identical probabilities
+        // to the multi-question shared-prefix batch (using PromptPolicy.Tev1 / Decider where system prompt
+        // does not embed the sibling question list, or comparing reordered multi-question batches).
+        let reqBatchForward = DecisionRequest.Create(
+            "cider-synthetic-qwen3",
+            "Order #1024 was delivered on time and the customer is delighted.",
+            NamedQuestion(
+                "sentiment",
+                Question.ChoiceFromKeys("Classify sentiment.", "positive", "neutral", "negative")
+            ),
+            NamedQuestion("resolved", Question.Noul("Was the order delivered?", "Delivered on time", "Not delivered"))
+        )
+        reqBatchForward.Options.Policy = PromptPolicy.Tev1
+
+        let reqBatchReversed = DecisionRequest.Create(
+            "cider-synthetic-qwen3",
+            "Order #1024 was delivered on time and the customer is delighted.",
+            NamedQuestion("resolved", Question.Noul("Was the order delivered?", "Delivered on time", "Not delivered")),
+            NamedQuestion(
+                "sentiment",
+                Question.ChoiceFromKeys("Classify sentiment.", "positive", "neutral", "negative")
+            )
+        )
+        reqBatchReversed.Options.Policy = PromptPolicy.Tev1
+
+        let reqSingleChoice = DecisionRequest.Create(
+            "cider-synthetic-qwen3",
+            "Order #1024 was delivered on time and the customer is delighted.",
+            NamedQuestion(
+                "sentiment",
+                Question.ChoiceFromKeys("Classify sentiment.", "positive", "neutral", "negative")
+            )
+        )
+        reqSingleChoice.Options.Policy = PromptPolicy.Tev1
+
+        let respFwd = client.Decide(reqBatchForward)
+        let respRev = client.Decide(reqBatchReversed)
+        let respSingle = client.Decide(reqSingleChoice)
+
+        let pBatchFwd = respFwd.GetAnswer("sentiment")!!.ChoiceProbabilities["positive"]
+        let pBatchRev = respRev.GetAnswer("sentiment")!!.ChoiceProbabilities["positive"]
+        let pSingle = respSingle.GetAnswer("sentiment")!!.ChoiceProbabilities["positive"]
+        Assert.Equal(pSingle, pBatchFwd, 12)
+        Assert.Equal(pSingle, pBatchRev, 12)
     }
 
-    private func BuildTestSyntheticGguf() []uint8 {
-        let tokens = []string{
-            "<|im_start|>",
-            "<|im_end|>",
-            "<think>",
-            "</think>",
-            "A",
-            "B",
-            "C",
-            "0",
-            "1",
-            "2"
-        }
+    private func BuildTestSyntheticGguf()[]uint8 {
+        let tokens = []string{"<|im_start|>", "<|im_end|>", "<think>", "</think>", "A", "B", "C", "0", "1", "2"}
         let embdDim = 32
         let vocabSize = tokens.Length
 
@@ -255,9 +291,7 @@ public class GgufAndSelectiveHeadTests {
             GgufWriter.CreateF32Tensor("output.weight", dims2d, outValues)
         }
 
-        let extras = map[string, string]{
-            "general.name": "cider-synthetic-qwen3"
-        }
+        let extras = map[string, string]{"general.name": "cider-synthetic-qwen3"}
 
         return GgufWriter.BuildSyntheticGguf(tokens, []string{}, tensors, "qwen3", embdDim, 32, extras)
     }

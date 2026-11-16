@@ -57,7 +57,11 @@ public class DecisionClient {
             }
 
             if qResults.Count == 0 {
-                throw DecisionValidationException(500, "questions.${nq.Id}", "Backend returned no logit results for question '${nq.Id}'")
+                throw DecisionValidationException(
+                    500,
+                    "questions.${nq.Id}",
+                    "Backend returned no logit results for question '${nq.Id}'"
+                )
             }
 
             var questionMinMass = 1.0
@@ -130,7 +134,12 @@ public class DecisionClient {
         return resp.Answers[0].Result
     }
 
-    public func DecideNoul(stateText string, instructions string, trueCriterion string? = nil, falseCriterion string? = nil) float64 {
+    public func DecideNoul(
+        stateText string,
+        instructions string,
+        trueCriterion string? = nil,
+        falseCriterion string? = nil
+    ) float64 {
         let req = DecisionRequest.Create(
             DefaultModel,
             stateText,
@@ -172,10 +181,15 @@ public class DecisionClient {
 
             let accumProbs = [n]float64
             let permCount = Math.Min(branches.Count, results.Count)
+            let choiceBiases[]?float64 = if options.ChoiceLabelBiases.Length > 0 {
+                options.ChoiceLabelBiases
+            } else {
+                nil
+            }
             for pIdx in 0 ... permCount {
                 let br = branches[pIdx]
                 let rs = results[pIdx]
-                let probs = DecisionMath.Softmax(rs.LabelLogits, options.ChoiceTemperature)
+                let probs = DecisionMath.SoftmaxWithBias(rs.LabelLogits, options.ChoiceTemperature, choiceBiases)
                 let len = Math.Min(br.Labels.Length, probs.Length)
                 for i in 0 ... len {
                     let semKey = br.Labels[i].SemanticKey
@@ -219,10 +233,15 @@ public class DecisionClient {
             let n = q.Rubric.Length
             let accumProbs = [n]float64
             let permCount = Math.Min(branches.Count, results.Count)
+            let scoreBiases[]?float64 = if options.ScoreLabelBiases.Length > 0 {
+                options.ScoreLabelBiases
+            } else {
+                nil
+            }
             for pIdx in 0 ... permCount {
                 let br = branches[pIdx]
                 let rs = results[pIdx]
-                let probs = DecisionMath.Softmax(rs.LabelLogits, options.ScoreTemperature)
+                let probs = DecisionMath.SoftmaxWithBias(rs.LabelLogits, options.ScoreTemperature, scoreBiases)
                 let len = Math.Min(br.Labels.Length, probs.Length)
                 for i in 0 ... len {
                     let semKey = br.Labels[i].SemanticKey
@@ -273,9 +292,21 @@ public class DecisionClient {
             let (fwdTrue, fwdFalse) = ExtractBinaryNoulLogits(branches[0], results[0])
             if branches.Count >= 2 && results.Count >= 2 {
                 let (revTrue, revFalse) = ExtractBinaryNoulLogits(branches[1], results[1])
-                noulProb = DecisionMath.NoulFromPermutedLogits(fwdTrue, fwdFalse, revTrue, revFalse, options.NoulTemperature)
+                noulProb = DecisionMath.NoulFromPermutedLogits(
+                    fwdTrue,
+                    fwdFalse,
+                    revTrue,
+                    revFalse,
+                    options.NoulTemperature,
+                    options.NoulLogitBias
+                )
             } else {
-                noulProb = DecisionMath.NoulFromBinaryLogits(fwdTrue, fwdFalse, options.NoulTemperature)
+                noulProb = DecisionMath.NoulFromBinaryLogits(
+                    fwdTrue,
+                    fwdFalse,
+                    options.NoulTemperature,
+                    options.NoulLogitBias
+                )
             }
         }
 
@@ -293,7 +324,10 @@ public class DecisionClient {
         return ans
     }
 
-    private func ExtractBinaryNoulLogits(branch PlannedQuestionBranch, result BranchLogitResult) (trueLogit float64, falseLogit float64) {
+    private func ExtractBinaryNoulLogits(branch PlannedQuestionBranch, result BranchLogitResult)(
+        trueLogit float64,
+        falseLogit float64
+    ) {
         var tLogit = 0.0
         var fLogit = 0.0
         let len = Math.Min(branch.Labels.Length, result.LabelLogits.Length)

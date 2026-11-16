@@ -9,6 +9,7 @@ public class DeterministicLogitBackend : ILogitBackend {
     public var ModelVersion string = "cider-deterministic-1.0"
     public var DefaultLabelMass float64 = 0.99
     public var PositionBiasFirstSlot float64 = 0.0
+    public var SlotPositionBiases[]float64 = []float64{}
     public var SimulatedSharedPrefixTokens int32 = 64
     public var SimulatedSuffixTokens int32 = 16
 
@@ -56,9 +57,12 @@ public class DeterministicLogitBackend : ILogitBackend {
                     baseLogit = float64(labelCount - i)
                 }
 
-                // Optional position bias on the first presented option slot ("A" / "0")
+                // Optional position bias on the first presented option slot ("A" / "0") or per-slot bias vector
                 if i == 0 && PositionBiasFirstSlot != 0.0 {
                     baseLogit = baseLogit + PositionBiasFirstSlot
+                }
+                if i < SlotPositionBiases.Length {
+                    baseLogit = baseLogit + SlotPositionBiases[i]
                 }
 
                 logits[i] = baseLogit
@@ -70,7 +74,11 @@ public class DeterministicLogitBackend : ILogitBackend {
             }
 
             let inTokens = SimulatedSharedPrefixTokens + SimulatedSuffixTokens
-            let cached = if bIdx == 0 { 0 } else { SimulatedSharedPrefixTokens }
+            let cached = if bIdx == 0 {
+                0
+            } else {
+                SimulatedSharedPrefixTokens
+            }
             totalInput = totalInput + inTokens
             totalCached = totalCached + cached
 

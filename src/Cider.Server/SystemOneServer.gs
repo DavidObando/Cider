@@ -1,5 +1,6 @@
 package Cider.Server
 
+import Cider
 import System
 import System.Collections.Generic
 import System.Globalization
@@ -10,7 +11,6 @@ import System.Text
 import System.Text.Json
 import System.Threading
 import System.Threading.Tasks
-import Cider
 
 // Lightweight, Jev-compatible HTTP server exposing POST /v1/systemone, POST /v1/classifier,
 // GET /v1/models, and GET /health over loopback HTTP/1.1 or direct in-memory invocation.
@@ -42,9 +42,17 @@ public class SystemOneServer : IDisposable {
 
     public prop Port int32 -> boundPort
 
-    public prop BaseUrl string -> if boundPort > 0 { "http://127.0.0.1:$boundPort" } else { "" }
+    public prop BaseUrl string -> if boundPort > 0 {
+        "http://127.0.0.1:$boundPort"
+    } else {
+        ""
+    }
 
-    public prop IsRunning bool -> if let l = listener { l.IsListening } else { false }
+    public prop IsRunning bool -> if let l = listener {
+        l.IsListening
+    } else {
+        false
+    }
 
     public prop CurrentInflight int32 -> Volatile.Read(in currentInflight)
 
@@ -74,12 +82,10 @@ public class SystemOneServer : IDisposable {
         if let tokenSource = cts {
             try {
                 tokenSource.Cancel()
-            } catch (Exception) {
-            }
+            } catch (Exception) { }
             try {
                 tokenSource.Dispose()
-            } catch (Exception) {
-            }
+            } catch (Exception) { }
             cts = nil
         }
 
@@ -88,12 +94,10 @@ public class SystemOneServer : IDisposable {
                 if httpListener.IsListening {
                     httpListener.Stop()
                 }
-            } catch (Exception) {
-            }
+            } catch (Exception) { }
             try {
                 httpListener.Close()
-            } catch (Exception) {
-            }
+            } catch (Exception) { }
             listener = nil
         }
 
@@ -109,20 +113,21 @@ public class SystemOneServer : IDisposable {
     }
 
     // Processes an HTTP request directly in memory (used by both the live HttpListener loop and unit tests).
-    public func HandleRawRequest(
-        method string,
-        path string,
-        authHeader string? = nil,
-        requestBody string = ""
-    ) (statusCode int32, headers map[string, string], responseBody string) {
-        let headers = map[string, string]{
-            "Content-Type": "application/json"
-        }
+    public func HandleRawRequest(method string, path string, authHeader string? = nil, requestBody string = "")(
+        statusCode int32,
+        headers map[string, string],
+        responseBody string
+    ) {
+        let headers = map[string, string]{"Content-Type": "application/json"}
 
         // 1. Optional Bearer API key authentication check
         if let requiredKey = ApiKey && requiredKey.Length > 0 {
             let expectedHeader = "Bearer " + requiredKey
-            let actualHeader = if let ah = authHeader { ah.Trim() } else { "" }
+            let actualHeader = if let ah = authHeader {
+                ah.Trim()
+            } else {
+                ""
+            }
             if actualHeader != expectedHeader {
                 return 401, headers, "{\"error\": \"Unauthorized\"}"
             }
@@ -136,7 +141,11 @@ public class SystemOneServer : IDisposable {
                 return 529, headers, "{\"error\": \"Server overloaded\"}"
             }
 
-            let maxBytes = if MaxRequestBodyBytes > 0L { MaxRequestBodyBytes } else { 1048576L }
+            let maxBytes = if MaxRequestBodyBytes > 0L {
+                MaxRequestBodyBytes
+            } else {
+                1048576L
+            }
             if int64(Encoding.UTF8.GetByteCount(requestBody)) > maxBytes {
                 return 413, headers, "{\"error\":\"Request payload too large\"}"
             }
@@ -147,12 +156,11 @@ public class SystemOneServer : IDisposable {
         }
     }
 
-    private func DispatchAdmittedRequest(
-        method string,
-        path string,
-        requestBody string,
-        headers map[string, string]
-    ) (statusCode int32, respHeaders map[string, string], responseBody string) {
+    private func DispatchAdmittedRequest(method string, path string, requestBody string, headers map[string, string])(
+        statusCode int32,
+        respHeaders map[string, string],
+        responseBody string
+    ) {
         let normMethod = NormalizeMethod(method)
         let normPath = NormalizePath(path)
 
@@ -180,10 +188,11 @@ public class SystemOneServer : IDisposable {
         return 404, headers, "{\"error\":\"Not found\"}"
     }
 
-    private func HandleDecisionPost(
-        requestBody string,
-        headers map[string, string]
-    ) (statusCode int32, respHeaders map[string, string], responseBody string) {
+    private func HandleDecisionPost(requestBody string, headers map[string, string])(
+        statusCode int32,
+        respHeaders map[string, string],
+        responseBody string
+    ) {
         let (parseStatus, parseErrorJson, decisionReq) = SystemOneServer.TryParseDecisionRequest(
             requestBody,
             ServedModelId,
@@ -197,15 +206,29 @@ public class SystemOneServer : IDisposable {
         let req = decisionReq
         try {
             let decisionResp = Client.Decide(req)
-            headers["x-systemone-label-mass"] = decisionResp.Usage.MinObservedLabelMass.ToString("F4", CultureInfo.InvariantCulture)
+            headers["x-systemone-label-mass"] = decisionResp
+                .Usage
+                .MinObservedLabelMass
+                .ToString("F4", CultureInfo.InvariantCulture)
             headers["x-systemone-branches"] = decisionResp.Usage.Branches.ToString(CultureInfo.InvariantCulture)
-            headers["x-systemone-cached-tokens"] = decisionResp.Usage.CachedTokens.ToString(CultureInfo.InvariantCulture)
+            headers["x-systemone-cached-tokens"] = decisionResp
+                .Usage
+                .CachedTokens
+                .ToString(CultureInfo.InvariantCulture)
 
-            let effectiveModel = if ServedModelId.Length > 0 { ServedModelId } else { decisionResp.Model }
+            let effectiveModel = if ServedModelId.Length > 0 {
+                ServedModelId
+            } else {
+                decisionResp.Model
+            }
             let json = SystemOneServer.FormatDecisionResponseJson(decisionResp, effectiveModel)
             return 200, headers, json
         } catch (ex DecisionValidationException) {
-            let status = if ex.StatusCode >= 400 && ex.StatusCode < 600 { ex.StatusCode } else { 422 }
+            let status = if ex.StatusCode >= 400 && ex.StatusCode < 600 {
+                ex.StatusCode
+            } else {
+                422
+            }
             return status, headers, SystemOneServer.FormatValidationExceptionJson(ex)
         } catch (ex LowLabelMassException) {
             return 502, headers, SystemOneServer.FormatLowLabelMassJson(ex)
@@ -234,9 +257,7 @@ public class SystemOneServer : IDisposable {
     private func ProcessHttpContext(ctx HttpListenerContext) {
         let inflight = Interlocked.Increment(ref currentInflight)
         try {
-            let headers = map[string, string]{
-                "Content-Type": "application/json"
-            }
+            let headers = map[string, string]{"Content-Type": "application/json"}
 
             if inflight > MaxInflight {
                 headers["Retry-After"] = "1"
@@ -246,19 +267,31 @@ public class SystemOneServer : IDisposable {
 
             let req = ctx.Request
             let method = req.HttpMethod ?? "GET"
-            let rawPath = if let u = req.Url { u.AbsolutePath } else { "/" }
+            let rawPath = if let u = req.Url {
+                u.AbsolutePath
+            } else {
+                "/"
+            }
             let authHeader = req.Headers["Authorization"]
 
             if let requiredKey = ApiKey && requiredKey.Length > 0 {
                 let expectedHeader = "Bearer " + requiredKey
-                let actualHeader = if let ah = authHeader { ah.Trim() } else { "" }
+                let actualHeader = if let ah = authHeader {
+                    ah.Trim()
+                } else {
+                    ""
+                }
                 if actualHeader != expectedHeader {
                     WriteHttpResponse(ctx.Response, 401, headers, "{\"error\": \"Unauthorized\"}")
                     return
                 }
             }
 
-            let maxBytes = if MaxRequestBodyBytes > 0L { MaxRequestBodyBytes } else { 1048576L }
+            let maxBytes = if MaxRequestBodyBytes > 0L {
+                MaxRequestBodyBytes
+            } else {
+                1048576L
+            }
             if req.ContentLength64 > maxBytes {
                 WriteHttpResponse(ctx.Response, 413, headers, "{\"error\":\"Request payload too large\"}")
                 return
@@ -279,15 +312,18 @@ public class SystemOneServer : IDisposable {
         } catch (Exception) {
             try {
                 ctx.Response.Abort()
-            } catch (Exception) {
-            }
+            } catch (Exception) { }
         } finally {
             Interlocked.Decrement(ref currentInflight)
         }
     }
 
-    private func ReadBoundedRequestBody(stream Stream, maxBytes int64) (tooLarge bool, body string) {
-        let limit = if maxBytes > 0L && maxBytes <= 67108864L { int32(maxBytes) } else { 1048576 }
+    private func ReadBoundedRequestBody(stream Stream, maxBytes int64)(tooLarge bool, body string) {
+        let limit = if maxBytes > 0L && maxBytes <= 67108864L {
+            int32(maxBytes)
+        } else {
+            1048576
+        }
         using let ms = MemoryStream()
         let buf = [8192]uint8
         var totalRead = 0
@@ -347,10 +383,10 @@ public class SystemOneServer : IDisposable {
         var p = path.Trim()
         let qIdx = p.IndexOf('?')
         if qIdx >= 0 {
-            p = p[..qIdx]
+            p = p[.. qIdx]
         }
         if p.Length > 1 && p.EndsWith('/') {
-            p = p[..^1]
+            p = p[.. ^1]
         }
         if p.Length == 0 {
             return "/"
@@ -362,7 +398,11 @@ public class SystemOneServer : IDisposable {
         let tcp = TcpListener(IPAddress.Loopback, 0)
         tcp.Start()
         let ep = tcp.LocalEndpoint as IPEndPoint
-        let port = if let ipEp = ep { ipEp.Port } else { 18080 }
+        let port = if let ipEp = ep {
+            ipEp.Port
+        } else {
+            18080
+        }
         tcp.Stop()
         return port
     }
@@ -383,10 +423,11 @@ public class SystemOneServer : IDisposable {
         }
 
         public func FormatModelsJson(servedModelId string) string {
-            return "{\"object\":\"list\",\"data\":[{\"id\":" + CanonicalJson.EscapeString(servedModelId) + ",\"object\":\"model\"}]}"
+            return "{\"object\":\"list\",\"data\":[{\"id\":" + CanonicalJson.EscapeString(servedModelId) +
+                ",\"object\":\"model\"}]}"
         }
 
-        public func FormatDetailErrorJson(loc []string, message string) string {
+        public func FormatDetailErrorJson(loc[]string, message string) string {
             let sb = StringBuilder()
             sb.Append("{\"detail\":[{\"loc\":[")
             for i in 0 ... loc.Length {
@@ -448,7 +489,7 @@ public class SystemOneServer : IDisposable {
             servedModelId string = "jev-1.13.0",
             enforceModelId bool = false,
             defaultOptions DecisionOptions? = nil
-        ) (statusCode int32, errorJson string, request DecisionRequest?) {
+        )(statusCode int32, errorJson string, request DecisionRequest?) {
             if string.IsNullOrWhiteSpace(requestBody) {
                 return 400, "{\"error\":\"Request body is required\"}", nil
             }
@@ -507,10 +548,7 @@ public class SystemOneServer : IDisposable {
                     }
                 } else {
                     if messagesElem.ValueKind != JsonValueKind.Array {
-                        let err = FormatDetailErrorJson(
-                            []string{"body", "messages"},
-                            "messages must be an array"
-                        )
+                        let err = FormatDetailErrorJson([]string{"body", "messages"}, "messages must be an array")
                         return 422, err, nil
                     }
 
@@ -523,18 +561,16 @@ public class SystemOneServer : IDisposable {
                             )
                             return 422, err, nil
                         }
-                        if !msgItem.TryGetProperty("role", out let roleElem) || roleElem.ValueKind != JsonValueKind.String {
-                            let err = FormatDetailErrorJson(
-                                []string{"body", "messages"},
-                                "Message role is required"
-                            )
+                        if !msgItem.TryGetProperty("role", out let roleElem) ||
+                            roleElem.ValueKind != JsonValueKind
+                            .String {
+                            let err = FormatDetailErrorJson([]string{"body", "messages"}, "Message role is required")
                             return 422, err, nil
                         }
-                        if !msgItem.TryGetProperty("content", out let contentElem) || contentElem.ValueKind != JsonValueKind.String {
-                            let err = FormatDetailErrorJson(
-                                []string{"body", "messages"},
-                                "Message content is required"
-                            )
+                        if !msgItem.TryGetProperty("content", out let contentElem) ||
+                            contentElem.ValueKind != JsonValueKind
+                            .String {
+                            let err = FormatDetailErrorJson([]string{"body", "messages"}, "Message content is required")
                             return 422, err, nil
                         }
                         let roleStr = roleElem.GetString() ?? ""
@@ -543,10 +579,7 @@ public class SystemOneServer : IDisposable {
                     }
 
                     if msgList.Count == 0 {
-                        let err = FormatDetailErrorJson(
-                            []string{"body", "messages"},
-                            "messages must not be empty"
-                        )
+                        let err = FormatDetailErrorJson([]string{"body", "messages"}, "messages must not be empty")
                         return 422, err, nil
                     }
 
@@ -558,11 +591,10 @@ public class SystemOneServer : IDisposable {
                 }
 
                 // 3. Validate "questions"
-                if !root.TryGetProperty("questions", out let questionsElem) || questionsElem.ValueKind != JsonValueKind.Object {
-                    let err = FormatDetailErrorJson(
-                        []string{"body", "questions"},
-                        "questions is required"
-                    )
+                if !root.TryGetProperty("questions", out let questionsElem) ||
+                    questionsElem.ValueKind != JsonValueKind
+                    .Object {
+                    let err = FormatDetailErrorJson([]string{"body", "questions"}, "questions is required")
                     return 422, err, nil
                 }
 
@@ -571,10 +603,7 @@ public class SystemOneServer : IDisposable {
                     let qId = qProp.Name
                     let qObj = qProp.Value
                     if string.IsNullOrWhiteSpace(qId) {
-                        let err = FormatDetailErrorJson(
-                            []string{"body", "questions"},
-                            "Question key must not be empty"
-                        )
+                        let err = FormatDetailErrorJson([]string{"body", "questions"}, "Question key must not be empty")
                         return 422, err, nil
                     }
 
@@ -590,10 +619,7 @@ public class SystemOneServer : IDisposable {
                     for fieldProp in qObj.EnumerateObject() {
                         let fName = fieldProp.Name
                         if fName != "type" && fName != "instructions" && fName != "criteria" {
-                            let err = FormatDetailErrorJson(
-                                []string{"body", "questions", qId, fName},
-                                "Unknown field"
-                            )
+                            let err = FormatDetailErrorJson([]string{"body", "questions", qId, fName}, "Unknown field")
                             return 422, err, nil
                         }
                     }
@@ -630,7 +656,9 @@ public class SystemOneServer : IDisposable {
                             )
                             return 422, err, nil
                         }
-                        if !qObj.TryGetProperty("criteria", out let critElem) || critElem.ValueKind != JsonValueKind.Object {
+                        if !qObj.TryGetProperty("criteria", out let critElem) ||
+                            critElem.ValueKind != JsonValueKind
+                            .Object {
                             let err = FormatDetailErrorJson(
                                 []string{"body", "questions", qId, "criteria"},
                                 "criteria object is required for choice questions"
@@ -688,7 +716,9 @@ public class SystemOneServer : IDisposable {
                             )
                             return 422, err, nil
                         }
-                        if !qObj.TryGetProperty("criteria", out let critElem) || critElem.ValueKind != JsonValueKind.Array {
+                        if !qObj.TryGetProperty("criteria", out let critElem) ||
+                            critElem.ValueKind != JsonValueKind
+                            .Array {
                             let err = FormatDetailErrorJson(
                                 []string{"body", "questions", qId, "criteria"},
                                 "criteria array is required for score questions"
@@ -733,7 +763,9 @@ public class SystemOneServer : IDisposable {
                         var trueCriterion string? = nil
                         var falseCriterion string? = nil
 
-                        if qObj.TryGetProperty("criteria", out let critElem) && critElem.ValueKind != JsonValueKind.Null {
+                        if qObj.TryGetProperty("criteria", out let critElem) &&
+                            critElem.ValueKind != JsonValueKind
+                            .Null {
                             if critElem.ValueKind != JsonValueKind.Object {
                                 let err = FormatDetailErrorJson(
                                     []string{"body", "questions", qId, "criteria"},
@@ -773,8 +805,16 @@ public class SystemOneServer : IDisposable {
                             }
                         }
 
-                        let hasTrue = if let tc = trueCriterion { !string.IsNullOrWhiteSpace(tc) } else { false }
-                        let hasFalse = if let fc = falseCriterion { !string.IsNullOrWhiteSpace(fc) } else { false }
+                        let hasTrue = if let tc = trueCriterion {
+                            !string.IsNullOrWhiteSpace(tc)
+                        } else {
+                            false
+                        }
+                        let hasFalse = if let fc = falseCriterion {
+                            !string.IsNullOrWhiteSpace(fc)
+                        } else {
+                            false
+                        }
                         if !hasInstructions && !hasTrue && !hasFalse {
                             let err = FormatDetailErrorJson(
                                 []string{"body", "questions", qId},
@@ -783,7 +823,9 @@ public class SystemOneServer : IDisposable {
                             return 422, err, nil
                         }
 
-                        namedQuestionsList.Add(NamedQuestion(qId, Question.Noul(instructions, trueCriterion, falseCriterion)))
+                        namedQuestionsList.Add(
+                            NamedQuestion(qId, Question.Noul(instructions, trueCriterion, falseCriterion))
+                        )
                     } else {
                         let err = FormatDetailErrorJson(
                             []string{"body", "questions", qId, "type"},
@@ -794,10 +836,7 @@ public class SystemOneServer : IDisposable {
                 }
 
                 if namedQuestionsList.Count == 0 {
-                    let err = FormatDetailErrorJson(
-                        []string{"body", "questions"},
-                        "questions is required"
-                    )
+                    let err = FormatDetailErrorJson([]string{"body", "questions"}, "questions is required")
                     return 422, err, nil
                 }
 
@@ -820,7 +859,8 @@ public class SystemOneServer : IDisposable {
                         opts.Permutations = permVal
                     }
                 }
-                if root.TryGetProperty("min_label_mass", out let massElem) && massElem.ValueKind == JsonValueKind.Number {
+                if root.TryGetProperty("min_label_mass", out let massElem) &&
+                    massElem.ValueKind == JsonValueKind.Number {
                     if massElem.TryGetDouble(out let massVal) {
                         opts.MinLabelMass = massVal
                     }
@@ -833,7 +873,11 @@ public class SystemOneServer : IDisposable {
                 req.Options = opts
                 return 200, "", req
             } catch (ex DecisionValidationException) {
-                let status = if ex.StatusCode >= 400 && ex.StatusCode < 600 { ex.StatusCode } else { 422 }
+                let status = if ex.StatusCode >= 400 && ex.StatusCode < 600 {
+                    ex.StatusCode
+                } else {
+                    422
+                }
                 return status, FormatValidationExceptionJson(ex), nil
             } catch (JsonException) {
                 return 400, "{\"error\":\"Malformed JSON request body\"}", nil
@@ -975,6 +1019,9 @@ public class SystemOneServer : IDisposable {
                 dst.ChoiceTemperature = s.ChoiceTemperature
                 dst.ScoreTemperature = s.ScoreTemperature
                 dst.NoulTemperature = s.NoulTemperature
+                dst.ChoiceLabelBiases = s.ChoiceLabelBiases
+                dst.ScoreLabelBiases = s.ScoreLabelBiases
+                dst.NoulLogitBias = s.NoulLogitBias
                 dst.MinLabelMass = s.MinLabelMass
                 dst.Permutations = s.Permutations
                 dst.Policy = s.Policy
