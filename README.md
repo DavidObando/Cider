@@ -20,13 +20,11 @@ Spin up a local, Jev-compatible `/v1/systemone` decision server backed by a smal
 # 1. Install the server tool
 dotnet tool install --global Cider.Server
 
-# 2. (Optional) Download a small Qwen3-0.6B GGUF via curl, hf, or ollama:
-curl -L -o qwen3-0.6b.gguf https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
-# Or with Hugging Face CLI: hf download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --local-dir .
-# Or if already pulled in Ollama (`ollama pull qwen3:0.6b`), pass `--gguf qwen3:0.6b` directly
+# 2. Pull the small Qwen3-0.6B model via Ollama
+ollama pull qwen3:0.6b
 
-# 3. Start the server in-process using the GGUF weights (or `--gguf qwen3:0.6b`)
-cider-server --port 8080 --backend llamacpp --gguf qwen3-0.6b.gguf --model qwen3:0.6b
+# 3. Start the server in-process using the local Ollama GGUF blob
+cider-server --port 8080 --backend llamacpp --gguf qwen3:0.6b --model qwen3:0.6b
 ```
 
 Then in another terminal, send a structured decision request to `POST /v1/systemone`:
