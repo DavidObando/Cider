@@ -98,6 +98,8 @@ public shared class LlamaCppInterop {
     private let syncLock object = Object()
     private var cachedHandle nint = IntPtr.Zero
     private var backendInitialized bool = false
+    private var cachedGgmlHandle nint = IntPtr.Zero
+    private var nativeDir string = ""
     private var resolverRegistered bool = RegisterResolver()
 
     public func EnsureResolver() {
@@ -113,6 +115,9 @@ public shared class LlamaCppInterop {
                 (libraryName, assembly, searchPath) -> {
                     if libraryName == "llama" {
                         return TryLoadLlamaLibrary()
+                    }
+                    if libraryName == "ggml" {
+                        return TryLoadGgmlLibrary()
                     }
                     return IntPtr.Zero
                 }
@@ -138,6 +143,7 @@ public shared class LlamaCppInterop {
             if let customLib = envOverride && customLib.Length > 0 {
                 if NativeLibrary.TryLoad(customLib, out let customHandle) && customHandle != IntPtr.Zero {
                     cachedHandle = customHandle
+                    nativeDir = Path.GetDirectoryName(Path.GetFullPath(customLib)) ?? ""
                     return cachedHandle
                 }
             }
@@ -205,6 +211,53 @@ public shared class LlamaCppInterop {
         }
     }
 
+    // Resolves libggml from the same directory as libllama so that backend plugins can be registered.
+    private func TryLoadGgmlLibrary() nint {
+        if cachedGgmlHandle != IntPtr.Zero {
+            return cachedGgmlHandle
+        }
+        // Make sure libllama (and therefore nativeDir) has been resolved first.
+        TryLoadLlamaLibrary()
+
+        lock syncLock {
+            if cachedGgmlHandle != IntPtr.Zero {
+                return cachedGgmlHandle
+            }
+            if nativeDir.Length > 0 {
+                let ggmlNames = []string{"libggml.so.0", "libggml.0.dylib", "libggml.dylib", "libggml.so", "ggml.dll"}
+                for name in ggmlNames {
+                    let fullPath = Path.Combine(nativeDir, name)
+                    if File.Exists(fullPath) && NativeLibrary.TryLoad(fullPath, out let handle) && handle != IntPtr.Zero {
+                        cachedGgmlHandle = handle
+                        return cachedGgmlHandle
+                    }
+                }
+            }
+            return IntPtr.Zero
+        }
+    }
+
+    // Registers dynamically loadable ggml backends (CPU, Metal, ...). Release builds of llama.cpp ship
+    // them as separate shared libraries, and model loading fails with "no backends are loaded" otherwise.
+    private func LoadGgmlBackends() {
+        try {
+            if nativeDir.Length > 0 {
+                let dirPtr = Marshal.StringToCoTaskMemUTF8(nativeDir)
+                try {
+                    ggml_backend_load_all_from_path(dirPtr)
+                } finally {
+                    Marshal.FreeCoTaskMem(dirPtr)
+                }
+            } else {
+                ggml_backend_load_all()
+            }
+        } catch (DllNotFoundException) {
+            // libggml is not resolvable separately; backends are expected to be linked into libllama.
+        } catch (EntryPointNotFoundException) {
+            // Older ggml builds without dynamic backend loading.
+        }
+    }
+
     private func GetCurrentRid() string {
         let arch = RuntimeInformation.ProcessArchitecture
         let archStr = switch arch {
@@ -267,6 +320,7 @@ public shared class LlamaCppInterop {
             let fullPath = Path.Combine(dir, libName)
             if File.Exists(fullPath) {
                 if NativeLibrary.TryLoad(fullPath, out let handle) && handle != IntPtr.Zero {
+                    nativeDir = dir
                     return handle
                 }
             }
@@ -323,10 +377,48 @@ public shared class LlamaCppInterop {
         }
         lock syncLock {
             if !backendInitialized {
+                LoadGgmlBackends()
                 llama_backend_init()
                 backendInitialized = true
             }
         }
+    }
+
+    @DllImport("ggml", CallingConvention: CallingConvention.Cdecl)
+    public func ggml_backend_load_all();
+
+    @DllImport("ggml", CallingConvention: CallingConvention.Cdecl)
+    public func ggml_backend_load_all_from_path(dirPath nint);
+
+    @DllImport("ggml", CallingConvention: CallingConvention.Cdecl)
+    public func ggml_backend_dev_count() nuint;
+
+    @DllImport("ggml", CallingConvention: CallingConvention.Cdecl)
+    public func ggml_backend_dev_get(index nuint) nint;
+
+    // ggml_backend_dev_type: 0 = CPU, 1 = GPU, 2 = integrated GPU, 3 = accelerator.
+    @DllImport("ggml", CallingConvention: CallingConvention.Cdecl)
+    public func ggml_backend_dev_type(device nint) int32;
+
+    // True when a loaded ggml backend exposes a GPU device (llama_supports_gpu_offload also counts RPC).
+    public func HasGpuDevice() bool {
+        EnsureResolver()
+        try {
+            let count = int(ggml_backend_dev_count())
+            var i = 0
+            while i < count {
+                let kind = ggml_backend_dev_type(ggml_backend_dev_get(nuint(i)))
+                if kind == 1 || kind == 2 {
+                    return true
+                }
+                i = i + 1
+            }
+        } catch (DllNotFoundException) {
+            return LlamaCppInterop.llama_supports_gpu_offload()
+        } catch (EntryPointNotFoundException) {
+            return LlamaCppInterop.llama_supports_gpu_offload()
+        }
+        return false
     }
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)

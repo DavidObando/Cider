@@ -137,16 +137,23 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
     public prop VocabSize int32 -> nVocab
     public prop IsHybridOrRecurrent bool -> isHybridOrRecurrent
     public prop NGpuLayers int32 -> gpuLayers
-    public prop EngineKind NativeEngineKind -> if gpuLayers == 0 {
-        NativeEngineKind.LlamaCppCpu
-    } else {
+    // True only when layers may be offloaded and a loaded ggml backend exposes a GPU device.
+    private func UsesGpu() bool -> gpuLayers != 0 && LlamaCppInterop.HasGpuDevice()
+
+    public prop EngineKind NativeEngineKind -> if UsesGpu() && RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
         NativeEngineKind.LlamaCppMetal
+    } else {
+        NativeEngineKind.LlamaCppCpu
     }
 
-    public func Name() string -> if gpuLayers == 0 {
-        "llamacpp-cpu"
-    } else {
-        "llamacpp-metal"
+    public func Name() string {
+        if !UsesGpu() {
+            return "llamacpp-cpu"
+        }
+        if RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
+            return "llamacpp-metal"
+        }
+        return "llamacpp-gpu"
     }
 
     public func (ILogitBackend) Name() string -> Name()
