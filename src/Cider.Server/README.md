@@ -13,6 +13,9 @@ dotnet tool install --global Cider.Server
 The tool includes native llama.cpp libraries for Linux, Windows, and macOS on x64 and ARM64.
 The `llamacpp` backend uses the bundled runtime; no separate llama.cpp installation is required.
 
+Source builds also stage the selected RID runtime and copy it to the server output directory.
+The first build needs network access to download the native archive; later builds reuse it.
+
 ## Usage
 
 ```sh
