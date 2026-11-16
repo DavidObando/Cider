@@ -137,6 +137,7 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
     public prop VocabSize int32 -> nVocab
     public prop IsHybridOrRecurrent bool -> isHybridOrRecurrent
     public prop NGpuLayers int32 -> gpuLayers
+
     // True only when layers may be offloaded and a loaded ggml backend exposes a GPU device.
     private func UsesGpu() bool -> gpuLayers != 0 && LlamaCppInterop.HasGpuDevice()
 
@@ -311,6 +312,10 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                 var totalInput = 0
                 var totalCached = 0
 
+                // Evaluate one question suffix per llama_decode on seq_id=0 (n_seq_max=1), rewinding
+                // KV memory (pure attention) or restoring the saved sequence checkpoint (hybrid SSM)
+                // after each branch. This guarantees exact question independence and avoids multi-sequence
+                // batch decode probability drift observed in llama.cpp under quantized weights.
                 for b in 0 ... branchCount {
                     let branch = batch.Branches[b]
                     let suffixTokens = if b == 0 {

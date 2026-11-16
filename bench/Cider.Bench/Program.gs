@@ -38,7 +38,11 @@ public data class CalibrationBenchResult(
     PreEce float64,
     PostEce float64,
     PreBrier float64,
-    PostBrier float64
+    PostBrier float64,
+    PreAuroc float64,
+    PostAuroc float64,
+    PreAurc float64,
+    PostAurc float64
 )
 
 // Holds discovered local GGUF model metadata.
@@ -75,7 +79,7 @@ public class ChoiceBenchItem {
     public var Id string = ""
     public var StateText string = ""
     public var Instructions string = ""
-    public var Options []ChoiceOption = []ChoiceOption{}
+    public var Options[]ChoiceOption = []ChoiceOption{}
     public var GoldKey string = ""
 
     public init(id string, stateText string, instructions string, goldKey string, options ...ChoiceOption) {
@@ -92,7 +96,7 @@ public class ScoreBenchItem {
     public var Id string = ""
     public var StateText string = ""
     public var Instructions string = ""
-    public var Rubric []string = []string{}
+    public var Rubric[]string = []string{}
     public var TargetScore float64 = 0.0
 
     public init(id string, stateText string, instructions string, targetScore float64, rubric ...string) {
@@ -130,7 +134,7 @@ public class NoulBenchItem {
     }
 }
 
-func Main(args []string) {
+func Main(args[]string) {
     var skipLive = false
     var forceNative = false
     var runAllModels = false
@@ -148,7 +152,9 @@ func Main(args []string) {
 
     Console.WriteLine("# Cider Benchmark & Calibration Harness")
     Console.WriteLine()
-    Console.WriteLine("Runtime: .NET ${Environment.Version} | OS: ${Environment.OSVersion} | Cores: ${Environment.ProcessorCount}")
+    Console.WriteLine(
+        "Runtime: .NET ${Environment.Version} | OS: ${Environment.OSVersion} | Cores: ${Environment.ProcessorCount}"
+    )
     Console.WriteLine()
 
     // =========================================================================
@@ -158,14 +164,23 @@ func Main(args []string) {
     Console.WriteLine("## Suite 1: Core Microbenchmarks & Calibration Verification")
     Console.WriteLine()
 
-    let (fanOutStats, singleStats, allocPerReqBytes, allocPerDecisionBytes, dotRowAllocBytes, k4ProjAllocBytes) = RunCorePipelineAndAllocationBenchmarks()
+    let (
+        fanOutStats,
+        singleStats,
+        allocPerReqBytes,
+        allocPerDecisionBytes,
+        dotRowAllocBytes,
+        k4ProjAllocBytes
+    ) = RunCorePipelineAndAllocationBenchmarks()
     let lmHeadRows = RunSelectiveLmHeadBenchmarks()
     let calResult = RunTemperatureCalibrationBenchmark()
     let suite1ElapsedMs = ElapsedMilliseconds(suite1Start, Stopwatch.GetTimestamp())
 
     Console.WriteLine("### 1.1 PromptPlanner + DecisionClient Throughput & Managed Heap Allocation")
     Console.WriteLine()
-    Console.WriteLine("| Benchmark Workload | Iterations | p50 Latency | p95 Latency | p99 Latency | Throughput | Heap Allocated |")
+    Console.WriteLine(
+        "| Benchmark Workload | Iterations | p50 Latency | p95 Latency | p99 Latency | Throughput | Heap Allocated |"
+    )
     Console.WriteLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
     Console.WriteLine(
         "| 1-Question `Decide` (`Choice`) | ${singleStats.Iterations} | ${FmtF2(singleStats.P50Us)} us | ${FmtF2(singleStats.P95Us)} us | ${FmtF2(singleStats.P99Us)} us | ${FmtF0(singleStats.OpsPerSec)} dec/s | ${allocPerDecisionBytes} B/dec |"
@@ -183,9 +198,13 @@ func Main(args []string) {
     )
     Console.WriteLine()
 
-    Console.WriteLine("### 1.2 Selective K-Row LM Head vs Full-Vocabulary Projection (`d = 2048`, `vocab = 151,936`, `K = 4`)")
+    Console.WriteLine(
+        "### 1.2 Selective K-Row LM Head vs Full-Vocabulary Projection (`d = 2048`, `vocab = 151,936`, `K = 4`)"
+    )
     Console.WriteLine()
-    Console.WriteLine("| Quantization | Row Stride | Selective `K = 4` (us) | Full Vocab `151,936` (ms) | Selective Speedup |")
+    Console.WriteLine(
+        "| Quantization | Row Stride | Selective `K = 4` (us) | Full Vocab `151,936` (ms) | Selective Speedup |"
+    )
     Console.WriteLine("| --- | ---: | ---: | ---: | ---: |")
     for i in 0 ... lmHeadRows.Length {
         let row = lmHeadRows[i]
@@ -200,14 +219,32 @@ func Main(args []string) {
     let nllDeltaPct = PctChange(calResult.PreNll, calResult.PostNll)
     let eceDeltaPct = PctChange(calResult.PreEce, calResult.PostEce)
     let brierDeltaPct = PctChange(calResult.PreBrier, calResult.PostBrier)
-    Console.WriteLine("- **Calibration Dataset**: 20 4-option items (10 train / ${calResult.ItemCount} held-out test, Held-Out Top-1 Accuracy = ${FmtF1(calResult.Accuracy * 100.0)}%)")
-    Console.WriteLine("- **Fitted Temperature (`T*`)**: `${FmtF4(calResult.FittedTemperature)}` (grid + golden-section search over `[0.05, 5.0]` on 10-item train split)")
+    Console.WriteLine(
+        "- **Calibration Dataset**: 20 4-option items (10 train / ${calResult.ItemCount} held-out test, Held-Out Top-1 Accuracy = ${FmtF1(calResult.Accuracy * 100.0)}%)"
+    )
+    Console.WriteLine(
+        "- **Fitted Temperature (`T*`)**: `${FmtF4(calResult.FittedTemperature)}` (grid + golden-section search over `[0.05, 5.0]` on 10-item train split)"
+    )
     Console.WriteLine()
-    Console.WriteLine("| Metric | Pre-Calibration (`T = 1.0000`) | Post-Calibration (`T* = ${FmtF4(calResult.FittedTemperature)}`) | Relative Change |")
+    Console.WriteLine(
+        "| Metric | Pre-Calibration (`T = 1.0000`) | Post-Calibration (`T* = ${FmtF4(calResult.FittedTemperature)}`) | Relative Change |"
+    )
     Console.WriteLine("| --- | ---: | ---: | ---: |")
-    Console.WriteLine("| Negative Log-Likelihood (`NLL`) | ${FmtF4(calResult.PreNll)} | **${FmtF4(calResult.PostNll)}** | ${FmtSignedPct(nllDeltaPct)} |")
-    Console.WriteLine("| Expected Calibration Error (`ECE`) | ${FmtF4(calResult.PreEce)} | **${FmtF4(calResult.PostEce)}** | ${FmtSignedPct(eceDeltaPct)} |")
-    Console.WriteLine("| Brier Score (`BrierScore`) | ${FmtF4(calResult.PreBrier)} | **${FmtF4(calResult.PostBrier)}** | ${FmtSignedPct(brierDeltaPct)} |")
+    Console.WriteLine(
+        "| Negative Log-Likelihood (`NLL`) | ${FmtF4(calResult.PreNll)} | **${FmtF4(calResult.PostNll)}** | ${FmtSignedPct(nllDeltaPct)} |"
+    )
+    Console.WriteLine(
+        "| Expected Calibration Error (`ECE`) | ${FmtF4(calResult.PreEce)} | **${FmtF4(calResult.PostEce)}** | ${FmtSignedPct(eceDeltaPct)} |"
+    )
+    Console.WriteLine(
+        "| Brier Score (`BrierScore`) | ${FmtF4(calResult.PreBrier)} | **${FmtF4(calResult.PostBrier)}** | ${FmtSignedPct(brierDeltaPct)} |"
+    )
+    Console.WriteLine(
+        "| Error-Detection `AUROC` (rank-invariant) | ${FmtF4(calResult.PreAuroc)} | **${FmtF4(calResult.PostAuroc)}** | 0.0% |"
+    )
+    Console.WriteLine(
+        "| Risk-Coverage `AURC` (rank-invariant) | ${FmtF4(calResult.PreAurc)} | **${FmtF4(calResult.PostAurc)}** | 0.0% |"
+    )
     Console.WriteLine()
     Console.WriteLine("_Suite 1 completed in ${FmtF1(suite1ElapsedMs)} ms._")
     Console.WriteLine()
@@ -223,8 +260,16 @@ func Main(args []string) {
     let ollamaOnline = CheckOllamaDaemonAvailable("http://127.0.0.1:11434")
     let llamaNativeAvailable = LlamaCppInterop.IsAvailable()
 
-    let ollamaStatus = if ollamaOnline { "Online" } else { "Offline" }
-    let llamaStatus = if llamaNativeAvailable { "Available" } else { "Not Found" }
+    let ollamaStatus = if ollamaOnline {
+        "Online"
+    } else {
+        "Offline"
+    }
+    let llamaStatus = if llamaNativeAvailable {
+        "Available"
+    } else {
+        "Not Found"
+    }
 
     Console.WriteLine("### 2.1 Local GGUF Blob & Runtime Discovery")
     Console.WriteLine()
@@ -237,7 +282,11 @@ func Main(args []string) {
         let info = discovered[i]
         if let path = info.ResolvedPath {
             let shortBlob = Path.GetFileName(path)
-            let shortDisplay = if shortBlob.Length > 22 { shortBlob[..22] + "..." } else { shortBlob }
+            let shortDisplay = if shortBlob.Length > 22 {
+                shortBlob[.. 22] + "..."
+            } else {
+                shortBlob
+            }
             Console.WriteLine(
                 "| `${info.ModelTag}` | `${shortDisplay}` | ${FmtF1(info.FileSizeMb)} MB | `${info.Architecture}` | ${info.EmbeddingDim} | ${info.VocabSize} |"
             )
@@ -290,7 +339,9 @@ func Main(args []string) {
     if liveSummaries.Count == 0 {
         Console.WriteLine("_No live local models were available to execute Suite 2._")
     } else {
-        Console.WriteLine("| Backend | Model | Status | `Choice` Acc | `Noul` Acc | Return 12d vs 45d `P(true)` | `Score` MAE | 1-Q p50 / p95 (ms) | 3-Q Fan-Out (ms) | Cached / Input Toks |")
+        Console.WriteLine(
+            "| Backend | Model | Status | `Choice` Acc | `Noul` Acc | Return 12d vs 45d `P(true)` | `Score` MAE | 1-Q p50 / p95 (ms) | 3-Q Fan-Out (ms) | Cached / Input Toks |"
+        )
         Console.WriteLine("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for i in 0 ... liveSummaries.Count {
             let s = liveSummaries[i]
@@ -301,9 +352,7 @@ func Main(args []string) {
                     "| `${s.BackendName}` | `${s.ModelName}` | OK | ${s.ChoiceCorrect}/${s.ChoiceTotal} (${FmtF0(choicePct)}%) | ${s.NoulCorrect}/${s.NoulTotal} (${FmtF0(noulPct)}%) | ${FmtF2(s.Return12dProb)} vs ${FmtF2(s.Return45dProb)} | ${FmtF2(s.ScoreMae)} | ${FmtF1(s.SingleP50Ms)} / ${FmtF1(s.SingleP95Ms)} ms | ${FmtF1(s.FanOut3QMs)} ms | ${s.FanOutCachedTokens} / ${s.FanOutInputTokens} |"
                 )
             } else {
-                Console.WriteLine(
-                    "| `${s.BackendName}` | `${s.ModelName}` | ${s.Status} | — | — | — | — | — | — | — |"
-                )
+                Console.WriteLine("| `${s.BackendName}` | `${s.ModelName}` | ${s.Status} | — | — | — | — | — | — | — |")
             }
         }
     }
@@ -314,7 +363,7 @@ func Main(args []string) {
 // Suite 1 Implementation: Pipeline Throughput, SelectiveLmHead, & Calibration
 // =============================================================================
 
-func RunCorePipelineAndAllocationBenchmarks() (
+func RunCorePipelineAndAllocationBenchmarks()(
     fanOutStats LatencyStats,
     singleStats LatencyStats,
     allocPerReqBytes int64,
@@ -325,46 +374,12 @@ func RunCorePipelineAndAllocationBenchmarks() (
     let backend = DeterministicLogitBackend()
     backend.SetQuestionLogits(
         "route",
-        map[string, float64]{
-            "billing": 4.2,
-            "technical": 1.1,
-            "sales": 0.3,
-            "compliance": -0.8
-        }
+        map[string, float64]{"billing": 4.2, "technical": 1.1, "sales": 0.3, "compliance": -0.8}
     )
-    backend.SetQuestionLogits(
-        "tier",
-        map[string, float64]{
-            "enterprise": 3.8,
-            "growth": 1.4,
-            "free": -0.5
-        }
-    )
-    backend.SetQuestionLogits(
-        "urgency",
-        map[string, float64]{
-            "0": -1.2,
-            "1": 0.4,
-            "2": 2.1,
-            "3": 4.5
-        }
-    )
-    backend.SetQuestionLogits(
-        "sentiment",
-        map[string, float64]{
-            "0": 3.4,
-            "1": 1.8,
-            "2": -0.2,
-            "3": -1.5
-        }
-    )
-    backend.SetQuestionLogits(
-        "sla_breach",
-        map[string, float64]{
-            "true": 3.6,
-            "false": -0.9
-        }
-    )
+    backend.SetQuestionLogits("tier", map[string, float64]{"enterprise": 3.8, "growth": 1.4, "free": -0.5})
+    backend.SetQuestionLogits("urgency", map[string, float64]{"0": -1.2, "1": 0.4, "2": 2.1, "3": 4.5})
+    backend.SetQuestionLogits("sentiment", map[string, float64]{"0": 3.4, "1": 1.8, "2": -0.2, "3": -1.5})
+    backend.SetQuestionLogits("sla_breach", map[string, float64]{"true": 3.6, "false": -0.9})
 
     let client = DecisionClient(backend, "jev-latest")
 
@@ -399,12 +414,7 @@ func RunCorePipelineAndAllocationBenchmarks() (
         ),
         NamedQuestion(
             "tier",
-            Question.ChoiceFromKeys(
-                "Identify the customer subscription tier.",
-                "enterprise",
-                "growth",
-                "free"
-            )
+            Question.ChoiceFromKeys("Identify the customer subscription tier.", "enterprise", "growth", "free")
         ),
         NamedQuestion(
             "urgency",
@@ -524,10 +534,15 @@ func RunCorePipelineAndAllocationBenchmarks() (
         Console.WriteLine(sink)
     }
 
-    return computedFanOutStats, computedSingleStats, perFanOutReqBytes, perSingleBytes, dotBytesPerDecision, projBytesPerCall
+    return computedFanOutStats,
+    computedSingleStats,
+    perFanOutReqBytes,
+    perSingleBytes,
+    dotBytesPerDecision,
+    projBytesPerCall
 }
 
-func RunSelectiveLmHeadBenchmarks() []LmHeadBenchRow {
+func RunSelectiveLmHeadBenchmarks()[]LmHeadBenchRow {
     let embdDim = 2048
     let fullVocabSize = 151936
     let physicalRows = 256
@@ -546,12 +561,7 @@ func RunSelectiveLmHeadBenchmarks() []LmHeadBenchRow {
         fullVocabTokenIds[i] = i & 255
     }
 
-    let quantTypes = []GgmlType{
-        GgmlType.F32,
-        GgmlType.F16,
-        GgmlType.Q8_0,
-        GgmlType.Q4_0
-    }
+    let quantTypes = []GgmlType{GgmlType.F32, GgmlType.F16, GgmlType.Q8_0, GgmlType.Q4_0}
     let quantNames = []string{"F32", "F16", "Q8_0", "Q4_0"}
     let results = [quantTypes.Length]LmHeadBenchRow
 
@@ -579,7 +589,11 @@ func RunSelectiveLmHeadBenchmarks() []LmHeadBenchRow {
         let _ = SelectiveLmHead.ComputeCandidateLogits(weightBytes, embdDim, qType, hidden, fullVocabTokenIds)
         let fullMs = ElapsedMilliseconds(fullStart, Stopwatch.GetTimestamp())
         let fullUs = fullMs * 1000.0
-        let speedup = if k4AvgUs > 0.0 { fullUs / k4AvgUs } else { 1.0 }
+        let speedup = if k4AvgUs > 0.0 {
+            fullUs / k4AvgUs
+        } else {
+            1.0
+        }
 
         results[qIdx] = LmHeadBenchRow(qName, stride, k4AvgUs, fullMs, speedup)
     }
@@ -617,11 +631,27 @@ func RunTemperatureCalibrationBenchmark() CalibrationBenchResult {
 
     let goldIndices = []int32{
         // Train gold indices (items 0..9)
-        0, 1, 0, 2, 3,
-        0, 1, 1, 0, 1,
+        0,
+        1,
+        0,
+        2,
+        3,
+        0,
+        1,
+        1,
+        0,
+        1,
         // Held-out test gold indices (items 10..19)
-        2, 3, 0, 1, 2,
-        3, 0, 1, 2, 1
+        2,
+        3,
+        0,
+        1,
+        2,
+        3,
+        0,
+        1,
+        2,
+        1
     }
 
     let trainCount = 10
@@ -676,6 +706,10 @@ func RunTemperatureCalibrationBenchmark() CalibrationBenchResult {
     let postEce = DecisionMath.ExpectedCalibrationError(postConfs, correct, 5)
     let preBrier = DecisionMath.BrierScore(preConfs, correct)
     let postBrier = DecisionMath.BrierScore(postConfs, correct)
+    let preAuroc = DecisionMath.ErrorDetectionAuroc(preConfs, correct)
+    let postAuroc = DecisionMath.ErrorDetectionAuroc(postConfs, correct)
+    let preAurc = DecisionMath.RiskCoverageAurc(preConfs, correct)
+    let postAurc = DecisionMath.RiskCoverageAurc(postConfs, correct)
     let accuracy = float64(numCorrect) / float64(testCount)
 
     return CalibrationBenchResult(
@@ -687,7 +721,11 @@ func RunTemperatureCalibrationBenchmark() CalibrationBenchResult {
         preEce,
         postEce,
         preBrier,
-        postBrier
+        postBrier,
+        preAuroc,
+        postAuroc,
+        preAurc,
+        postAurc
     )
 }
 
@@ -695,7 +733,7 @@ func RunTemperatureCalibrationBenchmark() CalibrationBenchResult {
 // Suite 2 Implementation: Model Discovery & 12-Question Live Battery
 // =============================================================================
 
-func DiscoverLocalModels(modelTags []string) []DiscoveredModelInfo {
+func DiscoverLocalModels(modelTags[]string)[]DiscoveredModelInfo {
     let list = [modelTags.Length]DiscoveredModelInfo
     for i in 0 ... modelTags.Length {
         let tag = modelTags[i]
@@ -714,6 +752,7 @@ func DiscoverLocalModels(modelTags []string) []DiscoveredModelInfo {
                 vocab = gguf.GetVocabSize()
             } catch (Exception) {
                 // Keep file path and size if GGUF header metadata parsing fails
+
             }
             list[i] = DiscoveredModelInfo(tag, path, sizeMb, arch, embd, vocab)
         } else {
@@ -736,7 +775,7 @@ func CheckOllamaDaemonAvailable(baseUrl string) bool {
     }
 }
 
-func BuildChoiceBattery() []ChoiceBenchItem {
+func BuildChoiceBattery()[]ChoiceBenchItem {
     return []ChoiceBenchItem{
         ChoiceBenchItem(
             "choice_support_route",
@@ -781,7 +820,7 @@ func BuildChoiceBattery() []ChoiceBenchItem {
     }
 }
 
-func BuildScoreBattery() []ScoreBenchItem {
+func BuildScoreBattery()[]ScoreBenchItem {
     return []ScoreBenchItem{
         ScoreBenchItem(
             "score_urgency_emergency",
@@ -826,7 +865,7 @@ func BuildScoreBattery() []ScoreBenchItem {
     }
 }
 
-func BuildNoulBattery() []NoulBenchItem {
+func BuildNoulBattery()[]NoulBenchItem {
     return []NoulBenchItem{
         NoulBenchItem(
             "noul_return_12d",
@@ -877,7 +916,18 @@ func RunLiveBatteryWithOllama(modelName string) LiveBenchmarkSummary {
             "ollama-raw",
             modelName,
             "Skipped (${ShortErrorMessage(e.Message)})",
-            0, 4, 0, 4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0
+            0,
+            4,
+            0,
+            4,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0,
+            0
         )
     }
 }
@@ -891,7 +941,18 @@ func RunLiveBatteryWithManagedGguf(modelName string, ggufPath string) LiveBenchm
             "qwen3-managed",
             modelName,
             "Skipped (${ShortErrorMessage(e.Message)})",
-            0, 4, 0, 4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0
+            0,
+            4,
+            0,
+            4,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0,
+            0
         )
     }
 }
@@ -905,16 +966,23 @@ func RunLiveBatteryWithLlamaCpp(modelName string, ggufPath string) LiveBenchmark
             "llamacpp-metal",
             modelName,
             "Unavailable (${ShortErrorMessage(e.Message)})",
-            0, 4, 0, 4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0
+            0,
+            4,
+            0,
+            4,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0,
+            0
         )
     }
 }
 
-func EvaluateBackendOnLiveBattery(
-    backend ILogitBackend,
-    modelName string,
-    policy PromptPolicy
-) LiveBenchmarkSummary {
+func EvaluateBackendOnLiveBattery(backend ILogitBackend, modelName string, policy PromptPolicy) LiveBenchmarkSummary {
     let client = DecisionClient(backend, modelName)
     let choiceItems = BuildChoiceBattery()
     let scoreItems = BuildScoreBattery()
@@ -926,10 +994,7 @@ func EvaluateBackendOnLiveBattery(
     let warmupReq = DecisionRequest.Create(
         modelName,
         choiceItems[0].StateText,
-        NamedQuestion(
-            choiceItems[0].Id,
-            Question.Choice(choiceItems[0].Instructions, choiceItems[0].Options)
-        )
+        NamedQuestion(choiceItems[0].Id, Question.Choice(choiceItems[0].Instructions, choiceItems[0].Options))
     )
     warmupReq.Options.Policy = policy
     warmupReq.Options.MinLabelMass = 0.0
@@ -989,10 +1054,7 @@ func EvaluateBackendOnLiveBattery(
         let req = DecisionRequest.Create(
             modelName,
             item.StateText,
-            NamedQuestion(
-                item.Id,
-                Question.Noul(item.Instructions, item.TrueCriterion, item.FalseCriterion)
-            )
+            NamedQuestion(item.Id, Question.Noul(item.Instructions, item.TrueCriterion, item.FalseCriterion))
         )
         req.Options.Policy = policy
         req.Options.MinLabelMass = 0.0
@@ -1086,7 +1148,7 @@ func EvaluateBackendOnLiveBattery(
 // Timing, Statistics, & Formatting Helpers
 // =============================================================================
 
-func InitializeNormalFp16Pattern(buffer []uint8) {
+func InitializeNormalFp16Pattern(buffer[]uint8) {
     // 0x3C00 is 1.0 in IEEE-754 FP16 (little-endian: 0x00, 0x3C) and normal in FP32/Q8_0/Q4_0
     var i = 0
     let len = buffer.Length
@@ -1107,7 +1169,7 @@ func ElapsedMicroseconds(startTimestamp int64, endTimestamp int64) float64 {
     return (delta * 1000000.0) / float64(Stopwatch.Frequency)
 }
 
-func ComputeLatencyStats(samplesUs []float64, totalMs float64) LatencyStats {
+func ComputeLatencyStats(samplesUs[]float64, totalMs float64) LatencyStats {
     let count = samplesUs.Length
     if count == 0 {
         return LatencyStats(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -1134,7 +1196,7 @@ func ComputeLatencyStats(samplesUs []float64, totalMs float64) LatencyStats {
     return LatencyStats(count, totalMs, meanUs, p50Us, p95Us, p99Us, opsPerSec)
 }
 
-func PercentileSorted(sorted []float64, quantile float64) float64 {
+func PercentileSorted(sorted[]float64, quantile float64) float64 {
     let n = sorted.Length
     if n == 0 {
         return 0.0
@@ -1161,9 +1223,13 @@ func PctChange(before float64, after float64) float64 {
 
 func ShortErrorMessage(msg string) string {
     let firstLineIdx = msg.IndexOf('\n')
-    let clean = if firstLineIdx >= 0 { msg[..firstLineIdx].Trim() } else { msg.Trim() }
+    let clean = if firstLineIdx >= 0 {
+        msg[.. firstLineIdx].Trim()
+    } else {
+        msg.Trim()
+    }
     if clean.Length > 48 {
-        return clean[..48] + "..."
+        return clean[.. 48] + "..."
     }
     return clean
 }
@@ -1183,4 +1249,3 @@ func FmtSignedPct(pct float64) string {
     }
     return "+$formatted%"
 }
-

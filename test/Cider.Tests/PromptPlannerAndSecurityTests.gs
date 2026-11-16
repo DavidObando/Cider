@@ -46,10 +46,7 @@ public class PromptPlannerAndSecurityTests {
                     ChoiceOption("shipping", "Checking delivery status")
                 )
             ),
-            NamedQuestion(
-                "urgency",
-                Question.Score("Rate urgency.", "Low", "Medium", "High")
-            )
+            NamedQuestion("urgency", Question.Score("Rate urgency.", "Low", "Medium", "High"))
         )
 
         let batch = PromptPlanner.Plan(req)
@@ -72,7 +69,10 @@ public class PromptPlannerAndSecurityTests {
         let reqRatingNoul = DecisionRequest.Create(
             "jev-latest",
             "Customer asks for a refund on order #42.",
-            NamedQuestion("eligible", Question.Noul("Is order eligible for refund?", "Within 30 days", "Outside 30 days"))
+            NamedQuestion(
+                "eligible",
+                Question.Noul("Is order eligible for refund?", "Within 30 days", "Outside 30 days")
+            )
         )
         reqRatingNoul.Options.NoulMode = NoulScoringMode.RatingTokens1To9
         let ratingBatch = PromptPlanner.Plan(reqRatingNoul)
@@ -91,14 +91,17 @@ public class PromptPlannerAndSecurityTests {
         reqTev.Options.Policy = PromptPolicy.Tev1
         let tevBatch = PromptPlanner.Plan(reqTev)
         Assert.Contains(PromptPlanner.Tev1SystemText, tevBatch.SharedPrefix)
-        Assert.Contains("{\n\"state\": \"Server CPU is at 99%.\"," , tevBatch.SharedPrefix)
+        Assert.Contains("{\n\"state\": \"Server CPU is at 99%.\",", tevBatch.SharedPrefix)
         Assert.Equal("", tevBatch.Branches[0].AssistantPrefill)
         Assert.Contains("\"question\":\"Select severity.\",\"options\":", tevBatch.Branches[0].QuestionSuffix)
 
         let reqDecider = DecisionRequest.Create(
             "jev-latest",
             "Server CPU is at 99%.",
-            NamedQuestion("sev", Question.Choice("Select severity.", ChoiceOption("ok", "Normal"), ChoiceOption("critical", "Alert")))
+            NamedQuestion(
+                "sev",
+                Question.Choice("Select severity.", ChoiceOption("ok", "Normal"), ChoiceOption("critical", "Alert"))
+            )
         )
         reqDecider.Options.Policy = PromptPolicy.Decider
         let deciderBatch = PromptPlanner.Plan(reqDecider)
@@ -164,6 +167,25 @@ public class PromptPlannerAndSecurityTests {
         Assert.False(permBatch.Branches[2].ReversedOrder)
         Assert.Equal("0", permBatch.Branches[2].Labels[0].LabelToken)
         Assert.Equal("0", permBatch.Branches[2].Labels[0].SemanticKey)
+
+        // Cyclic N-way Choice permutations (Permutations = 4 on 4-option Choice):
+        // Every option visits every label slot A, B, C, D exactly once across the 4 branches.
+        let reqCyclic = DecisionRequest.Create(
+            "jev-latest",
+            "State text",
+            NamedQuestion("q4", Question.ChoiceFromKeys("Pick one of four", "k0", "k1", "k2", "k3"))
+        )
+        reqCyclic.Options.Permutations = 4
+        let cyclicBatch = PromptPlanner.Plan(reqCyclic)
+        Assert.Equal(4, cyclicBatch.Branches.Length)
+        for p in 0 ... 4 {
+            let br = cyclicBatch.Branches[p]
+            Assert.Equal(p, br.PermutationIndex)
+            Assert.Equal(p, br.PermutationShift)
+            Assert.False(br.ReversedOrder)
+            Assert.Equal("A", br.Labels[0].LabelToken)
+            Assert.Equal("k$p", br.Labels[0].SemanticKey)
+        }
     }
 
     @Fact
@@ -210,7 +232,11 @@ public class PromptPlannerAndSecurityTests {
 
     @Fact
     public func ValidateRequest_EnforcesSchemaAndSemanticConstraints() {
-        let emptyModelReq = DecisionRequest.Create("", "ctx", NamedQuestion("q", Question.ChoiceFromKeys("inst", "a", "b")))
+        let emptyModelReq = DecisionRequest.Create(
+            "",
+            "ctx",
+            NamedQuestion("q", Question.ChoiceFromKeys("inst", "a", "b"))
+        )
         AssertThrowsValidation(emptyModelReq, 400)
 
         let zeroQuestionsReq = DecisionRequest()
@@ -254,11 +280,7 @@ public class PromptPlannerAndSecurityTests {
         )
         AssertThrowsValidation(dupChoiceKeyReq, 422)
 
-        let emptyNoulReq = DecisionRequest.Create(
-            "jev-latest",
-            "ctx",
-            NamedQuestion("q", Question.Noul("", nil, nil))
-        )
+        let emptyNoulReq = DecisionRequest.Create("jev-latest", "ctx", NamedQuestion("q", Question.Noul("", nil, nil)))
         AssertThrowsValidation(emptyNoulReq, 422)
     }
 
@@ -321,7 +343,10 @@ public class PromptPlannerAndSecurityTests {
             // Verify the real QuestionSuffix follows after the fenced SharedPrefix and ends with the real prefill
             let branch = batch.Branches[0]
             Assert.StartsWith("Question to score now:\n", branch.QuestionSuffix)
-            Assert.EndsWith("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n{\"answer\": \"", branch.QuestionSuffix)
+            Assert.EndsWith(
+                "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n{\"answer\": \"",
+                branch.QuestionSuffix
+            )
         }
     }
 

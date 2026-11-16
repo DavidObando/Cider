@@ -24,7 +24,7 @@ public shared class DecisionMath {
 
     // Computes normalized Shannon entropy confidence: 1 - H(p) / ln(N), clamped to [0, 1].
     // Returns 1.0 when probabilities.Length <= 1.
-    public func EntropyConfidence(probabilities []float64) float64 {
+    public func EntropyConfidence(probabilities[]float64) float64 {
         let n = probabilities.Length
         if n <= 1 {
             return 1.0
@@ -47,7 +47,7 @@ public shared class DecisionMath {
     }
 
     // Returns the (index, probability) of the highest probability entry (ties won by lowest index).
-    public func TopProbability(probabilities []float64) (index int32, probability float64) {
+    public func TopProbability(probabilities[]float64)(index int32, probability float64) {
         let count = probabilities.Length
         if count == 0 {
             return 0, 0.0
@@ -66,7 +66,7 @@ public shared class DecisionMath {
 
     // Computes numerically stable log-sum-exp: max + ln(sum(exp(x_i - max))).
     // Returns Double.NegativeInfinity when logits is empty.
-    public func LogSumExp(logits []float64) float64 {
+    public func LogSumExp(logits[]float64) float64 {
         let count = logits.Length
         if count == 0 {
             return Double.NegativeInfinity
@@ -94,7 +94,7 @@ public shared class DecisionMath {
     }
 
     // Computes probability mass allocated to permitted label tokens relative to full vocabulary log-sum-exp.
-    public func ComputeLabelMass(labelLogits []float64, fullVocabLogSumExp float64) float64 {
+    public func ComputeLabelMass(labelLogits[]float64, fullVocabLogSumExp float64) float64 {
         if labelLogits.Length == 0 {
             return 0.0
         }
@@ -115,17 +115,30 @@ public shared class DecisionMath {
     }
 
     // Computes numerically stable temperature-scaled softmax over raw logits.
-    public func Softmax(logits []float64, temperature float64) []float64 {
+    public func Softmax(logits[]float64, temperature float64)[]float64 {
+        return SoftmaxWithBias(logits, temperature, nil)
+    }
+
+    // Computes numerically stable temperature-scaled softmax after subtracting optional per-label prior biases.
+    public func SoftmaxWithBias(logits[]float64, temperature float64, labelBiases[]?float64 = nil)[]float64 {
         let count = logits.Length
         let result = [count]float64
         if count == 0 {
             return result
         }
 
-        let invTemp = if temperature > 0.0 { 1.0 / temperature } else { 1.0 }
-        var maxScaled = logits[0] * invTemp
-        for i in 1 ... count {
-            let scaled = logits[i] * invTemp
+        let invTemp = if temperature > 0.0 {
+            1.0 / temperature
+        } else {
+            1.0
+        }
+        var maxScaled = Double.NegativeInfinity
+        for i in 0 ... count {
+            var bias = 0.0
+            if let biases = labelBiases && i < biases.Length {
+                bias = biases[i]
+            }
+            let scaled = (logits[i] - bias) * invTemp
             if scaled > maxScaled {
                 maxScaled = scaled
             }
@@ -133,7 +146,11 @@ public shared class DecisionMath {
 
         var sum = 0.0
         for i in 0 ... count {
-            let expVal = Math.Exp(logits[i] * invTemp - maxScaled)
+            var bias = 0.0
+            if let biases = labelBiases && i < biases.Length {
+                bias = biases[i]
+            }
+            let expVal = Math.Exp((logits[i] - bias) * invTemp - maxScaled)
             result[i] = expVal
             sum = sum + expVal
         }
@@ -146,8 +163,49 @@ public shared class DecisionMath {
         return result
     }
 
+    // Estimates a zero-mean per-label prior bias vector from content-free or permutation-balanced logit rows.
+    public func EstimateLabelPriorBias(logitRows[][]float64)[]float64 {
+        if logitRows.Length == 0 {
+            return []float64{}
+        }
+
+        let labelCount = logitRows[0].Length
+        if labelCount == 0 {
+            return []float64{}
+        }
+
+        let colSums = [labelCount]float64
+        var validRows = 0
+        for r in 0 ... logitRows.Length {
+            let row = logitRows[r]
+            if row.Length >= labelCount {
+                for k in 0 ... labelCount {
+                    colSums[k] = colSums[k] + row[k]
+                }
+                validRows = validRows + 1
+            }
+        }
+
+        let biases = [labelCount]float64
+        if validRows == 0 {
+            return biases
+        }
+
+        var meanSum = 0.0
+        for k in 0 ... labelCount {
+            biases[k] = colSums[k] / float64(validRows)
+            meanSum = meanSum + biases[k]
+        }
+
+        let grandMean = meanSum / float64(labelCount)
+        for k in 0 ... labelCount {
+            biases[k] = biases[k] - grandMean
+        }
+        return biases
+    }
+
     // Computes probability-weighted expected rubric score over 0..N-1 levels.
-    public func ExpectedScore(probabilities []float64) float64 {
+    public func ExpectedScore(probabilities[]float64) float64 {
         var expected = 0.0
         for i in 0 ... probabilities.Length {
             expected = expected + float64(i) * probabilities[i]
@@ -156,7 +214,7 @@ public shared class DecisionMath {
     }
 
     // Computes Jev 1.13 Score confidence: 1 - N * MAD_mode / floor(N^2 / 4).
-    public func ScoreConfidence(probabilities []float64) float64 {
+    public func ScoreConfidence(probabilities[]float64) float64 {
         let n = probabilities.Length
         if n <= 1 {
             return 1.0
@@ -186,9 +244,14 @@ public shared class DecisionMath {
         return Math.Clamp(raw, 0.0, 1.0)
     }
 
-    // Computes p(true) from binary (true, false) logits at the given temperature.
-    public func NoulFromBinaryLogits(trueLogit float64, falseLogit float64, temperature float64) float64 {
-        let probs = Softmax([]float64{trueLogit, falseLogit}, temperature)
+    // Computes p(true) from binary (true, false) logits at the given temperature and optional logit bias.
+    public func NoulFromBinaryLogits(
+        trueLogit float64,
+        falseLogit float64,
+        temperature float64,
+        logitBias float64 = 0.0
+    ) float64 {
+        let probs = Softmax([]float64{trueLogit - logitBias, falseLogit}, temperature)
         return probs[0]
     }
 
@@ -198,15 +261,16 @@ public shared class DecisionMath {
         forwardFalseLogit float64,
         reverseTrueLogit float64,
         reverseFalseLogit float64,
-        temperature float64
+        temperature float64,
+        logitBias float64 = 0.0
     ) float64 {
-        let pForward = NoulFromBinaryLogits(forwardTrueLogit, forwardFalseLogit, temperature)
-        let pReverse = NoulFromBinaryLogits(reverseTrueLogit, reverseFalseLogit, temperature)
+        let pForward = NoulFromBinaryLogits(forwardTrueLogit, forwardFalseLogit, temperature, logitBias)
+        let pReverse = NoulFromBinaryLogits(reverseTrueLogit, reverseFalseLogit, temperature, logitBias)
         return 0.5 * (pForward + pReverse)
     }
 
     // Implements Simple-Jev v1 9-level Noul scoring over digit tokens '1'..'9'.
-    public func NoulFromRatingDigits(digitLogits []float64, temperature float64) float64 {
+    public func NoulFromRatingDigits(digitLogits[]float64, temperature float64) float64 {
         if digitLogits.Length == 0 {
             return 0.5
         }
@@ -220,7 +284,7 @@ public shared class DecisionMath {
     }
 
     // Computes mean squared Brier score: mean((p_i - y_i)^2).
-    public func BrierScore(predictedProbabilities []float64, actualOutcomes []bool) float64 {
+    public func BrierScore(predictedProbabilities[]float64, actualOutcomes[]bool) float64 {
         let n = Math.Min(predictedProbabilities.Length, actualOutcomes.Length)
         if n == 0 {
             return 0.0
@@ -228,7 +292,11 @@ public shared class DecisionMath {
 
         var sumSq = 0.0
         for i in 0 ... n {
-            let target = if actualOutcomes[i] { 1.0 } else { 0.0 }
+            let target = if actualOutcomes[i] {
+                1.0
+            } else {
+                0.0
+            }
             let diff = predictedProbabilities[i] - target
             sumSq = sumSq + diff * diff
         }
@@ -236,7 +304,7 @@ public shared class DecisionMath {
     }
 
     // Computes mean negative log-likelihood: mean(-ln(clamp(p_i, 1e-15, 1.0))).
-    public func NegativeLogLikelihood(goldProbabilities []float64) float64 {
+    public func NegativeLogLikelihood(goldProbabilities[]float64) float64 {
         let count = goldProbabilities.Length
         if count == 0 {
             return 0.0
@@ -251,13 +319,17 @@ public shared class DecisionMath {
     }
 
     // Computes equal-width bin Expected Calibration Error (ECE) over [0, 1].
-    public func ExpectedCalibrationError(confidences []float64, correct []bool, numBins int32 = 10) float64 {
+    public func ExpectedCalibrationError(confidences[]float64, correct[]bool, numBins int32 = 10) float64 {
         let n = Math.Min(confidences.Length, correct.Length)
         if n == 0 {
             return 0.0
         }
 
-        let bins = if numBins > 0 { numBins } else { 10 }
+        let bins = if numBins > 0 {
+            numBins
+        } else {
+            10
+        }
         let binCounts = [bins]int32
         let binConfSums = [bins]float64
         let binAccSums = [bins]float64
@@ -293,8 +365,8 @@ public shared class DecisionMath {
 
     // Finds the temperature T in [minTemp, maxTemp] that minimizes multiclass NLL via grid + golden-section search.
     public func FitTemperature(
-        logitRows [][]float64,
-        goldIndices []int32,
+        logitRows[][]float64,
+        goldIndices[]int32,
         minTemp float64 = 0.05,
         maxTemp float64 = 5.0,
         steps int32 = 100
@@ -304,13 +376,25 @@ public shared class DecisionMath {
             return 1.0
         }
 
-        let lo = if minTemp > 1e-4 { minTemp } else { 1e-4 }
-        let hi = if maxTemp > lo { maxTemp } else { lo }
+        let lo = if minTemp > 1e-4 {
+            minTemp
+        } else {
+            1e-4
+        }
+        let hi = if maxTemp > lo {
+            maxTemp
+        } else {
+            lo
+        }
         if hi <= lo {
             return lo
         }
 
-        let gridSteps = if steps > 2 { steps } else { 20 }
+        let gridSteps = if steps > 2 {
+            steps
+        } else {
+            20
+        }
         var bestK = 0
         var bestTemp = lo
         var bestNll = EvaluateTemperatureNll(logitRows, goldIndices, n, lo)
@@ -325,8 +409,16 @@ public shared class DecisionMath {
             }
         }
 
-        let leftK = if bestK > 0 { bestK - 1 } else { 0 }
-        let rightK = if bestK < gridSteps { bestK + 1 } else { gridSteps }
+        let leftK = if bestK > 0 {
+            bestK - 1
+        } else {
+            0
+        }
+        let rightK = if bestK < gridSteps {
+            bestK + 1
+        } else {
+            gridSteps
+        }
         var a = lo + (hi - lo) * (float64(leftK) / float64(gridSteps))
         var b = lo + (hi - lo) * (float64(rightK) / float64(gridSteps))
 
@@ -362,8 +454,8 @@ public shared class DecisionMath {
     }
 
     private func EvaluateTemperatureNll(
-        logitRows [][]float64,
-        goldIndices []int32,
+        logitRows[][]float64,
+        goldIndices[]int32,
         count int32,
         temperature float64
     ) float64 {
@@ -383,5 +475,279 @@ public shared class DecisionMath {
             return 0.0
         }
         return sumNll / float64(validCount)
+    }
+
+    // Fits two-parameter Platt scaling (temperature T and logit bias b) minimizing binary NLL
+    // for P(true) = sigmoid(((trueLogit - falseLogit) - b) / T).
+    public func FitPlattScaling(
+        trueLogits[]float64,
+        falseLogits[]float64,
+        actualOutcomes[]bool,
+        minTemp float64 = 0.05,
+        maxTemp float64 = 5.0,
+        maxAbsBias float64 = 4.0,
+        steps int32 = 40
+    )(temperature float64, logitBias float64) {
+        let n = Math.Min(Math.Min(trueLogits.Length, falseLogits.Length), actualOutcomes.Length)
+        if n == 0 {
+            return 1.0, 0.0
+        }
+
+        let loT = if minTemp > 1e-4 {
+            minTemp
+        } else {
+            1e-4
+        }
+        let hiT = if maxTemp > loT {
+            maxTemp
+        } else {
+            loT
+        }
+        let absB = if maxAbsBias > 0.0 {
+            maxAbsBias
+        } else {
+            4.0
+        }
+        let gridSteps = if steps > 4 {
+            steps
+        } else {
+            20
+        }
+
+        var bestT = 1.0
+        var bestB = 0.0
+        var bestNll = EvaluatePlattNll(trueLogits, falseLogits, actualOutcomes, n, bestT, bestB)
+
+        for tIdx in 0 ... gridSteps + 1 {
+            let t = loT + (hiT - loT) * (float64(tIdx) / float64(gridSteps))
+            for bIdx in 0 ... gridSteps + 1 {
+                let b = -absB + (2.0 * absB) * (float64(bIdx) / float64(gridSteps))
+                let nll = EvaluatePlattNll(trueLogits, falseLogits, actualOutcomes, n, t, b)
+                if nll < bestNll {
+                    bestNll = nll
+                    bestT = t
+                    bestB = b
+                }
+            }
+        }
+
+        // Coordinate golden-section refinement around (bestT, bestB)
+        let invPhi = (Math.Sqrt(5.0) - 1.0) / 2.0
+        let stepT = (hiT - loT) / float64(gridSteps)
+        let stepB = (2.0 * absB) / float64(gridSteps)
+
+        for pass in 0 ... 3 {
+            // Refine bias b holding bestT fixed
+            var ba = Math.Max(-absB, bestB - stepB)
+            var bb = Math.Min(absB, bestB + stepB)
+            var bc = bb - invPhi * (bb - ba)
+            var bd = ba + invPhi * (bb - ba)
+            var fbc = EvaluatePlattNll(trueLogits, falseLogits, actualOutcomes, n, bestT, bc)
+            var fbd = EvaluatePlattNll(trueLogits, falseLogits, actualOutcomes, n, bestT, bd)
+            for iter in 0 ... 20 {
+                if fbc < fbd {
+                    bb = bd
+                    bd = bc
+                    fbd = fbc
+                    bc = bb - invPhi * (bb - ba)
+                    fbc = EvaluatePlattNll(trueLogits, falseLogits, actualOutcomes, n, bestT, bc)
+                } else {
+                    ba = bc
+                    bc = bd
+                    fbc = fbd
+                    bd = ba + invPhi * (bb - ba)
+                    fbd = EvaluatePlattNll(trueLogits, falseLogits, actualOutcomes, n, bestT, bd)
+                }
+            }
+            let midB = 0.5 * (ba + bb)
+            let midBNll = EvaluatePlattNll(trueLogits, falseLogits, actualOutcomes, n, bestT, midB)
+            if midBNll < bestNll {
+                bestNll = midBNll
+                bestB = midB
+            }
+
+            // Refine temperature T holding bestB fixed
+            var ta = Math.Max(loT, bestT - stepT)
+            var tb = Math.Min(hiT, bestT + stepT)
+            var tc = tb - invPhi * (tb - ta)
+            var td = ta + invPhi * (tb - ta)
+            var ftc = EvaluatePlattNll(trueLogits, falseLogits, actualOutcomes, n, tc, bestB)
+            var ftd = EvaluatePlattNll(trueLogits, falseLogits, actualOutcomes, n, td, bestB)
+            for iter in 0 ... 20 {
+                if ftc < ftd {
+                    tb = td
+                    td = tc
+                    ftd = ftc
+                    tc = tb - invPhi * (tb - ta)
+                    ftc = EvaluatePlattNll(trueLogits, falseLogits, actualOutcomes, n, tc, bestB)
+                } else {
+                    ta = tc
+                    tc = td
+                    ftc = ftd
+                    td = ta + invPhi * (tb - ta)
+                    ftd = EvaluatePlattNll(trueLogits, falseLogits, actualOutcomes, n, td, bestB)
+                }
+            }
+            let midT = 0.5 * (ta + tb)
+            let midTNll = EvaluatePlattNll(trueLogits, falseLogits, actualOutcomes, n, midT, bestB)
+            if midTNll < bestNll {
+                bestNll = midTNll
+                bestT = midT
+            }
+        }
+
+        return Math.Clamp(bestT, loT, hiT), Math.Clamp(bestB, -absB, absB)
+    }
+
+    private func EvaluatePlattNll(
+        trueLogits[]float64,
+        falseLogits[]float64,
+        actualOutcomes[]bool,
+        count int32,
+        temperature float64,
+        logitBias float64
+    ) float64 {
+        if count <= 0 {
+            return 0.0
+        }
+        var sumNll = 0.0
+        for i in 0 ... count {
+            let pTrue = NoulFromBinaryLogits(trueLogits[i], falseLogits[i], temperature, logitBias)
+            let pGold = if actualOutcomes[i] {
+                pTrue
+            } else {
+                1.0 - pTrue
+            }
+            let clamped = Math.Clamp(pGold, 1e-15, 1.0)
+            sumNll = sumNll - Math.Log(clamped)
+        }
+        return sumNll / float64(count)
+    }
+
+    // Computes Area Under the ROC Curve (AUROC) for confidence scores separating correct (true)
+    // from incorrect (false) predictions. Note: strictly monotone confidence transforms preserve AUROC.
+    public func ErrorDetectionAuroc(confidences[]float64, correct[]bool) float64 {
+        let n = Math.Min(confidences.Length, correct.Length)
+        if n == 0 {
+            return 0.5
+        }
+
+        var posCount = 0
+        var negCount = 0
+        for i in 0 ... n {
+            if correct[i] {
+                posCount = posCount + 1
+            } else {
+                negCount = negCount + 1
+            }
+        }
+
+        if posCount == 0 {
+            return 0.0
+        }
+        if negCount == 0 {
+            return 1.0
+        }
+
+        var concordant = 0.0
+        for i in 0 ... n {
+            if correct[i] {
+                let ci = confidences[i]
+                for j in 0 ... n {
+                    if !correct[j] {
+                        let cj = confidences[j]
+                        let diff = ci - cj
+                        if diff > 1e-15 {
+                            concordant = concordant + 1.0
+                        } else if Math.Abs(diff) <= 1e-15 {
+                            concordant = concordant + 0.5
+                        }
+                    }
+                }
+            }
+        }
+
+        return Math.Clamp(concordant / (float64(posCount) * float64(negCount)), 0.0, 1.0)
+    }
+
+    // Computes Area Under the Risk-Coverage Curve (AURC) when predictions are gated from highest
+    // to lowest confidence (lower is better; 0.0 means zero selective error across all coverages).
+    public func RiskCoverageAurc(confidences[]float64, correct[]bool) float64 {
+        let n = Math.Min(confidences.Length, correct.Length)
+        if n == 0 {
+            return 0.0
+        }
+
+        let order = [n]int32
+        for i in 0 ... n {
+            order[i] = i
+        }
+
+        // Insertion sort by descending confidence (tie-broken by index, then averaged across equal-confidence groups)
+        for i in 1 ... n {
+            let keyIdx = order[i]
+            let keyConf = confidences[keyIdx]
+            var j = i - 1
+            while j >= 0 && confidences[order[j]] < keyConf {
+                order[j + 1] = order[j]
+                j = j - 1
+            }
+            order[j + 1] = keyIdx
+        }
+
+        var cumulativeErrors = 0.0
+        var sumRisk = 0.0
+        var idx = 0
+        while idx < n {
+            let groupStart = idx
+            let groupConf = confidences[order[groupStart]]
+            var groupErrors = 0.0
+            while idx < n && Math.Abs(confidences[order[idx]] - groupConf) <= 1e-15 {
+                if !correct[order[idx]] {
+                    groupErrors = groupErrors + 1.0
+                }
+                idx = idx + 1
+            }
+
+            let groupLen = idx - groupStart
+            let avgGroupError = groupErrors / float64(groupLen)
+            for k in 0 ... groupLen {
+                cumulativeErrors = cumulativeErrors + avgGroupError
+                let coveredCount = float64(groupStart + k + 1)
+                sumRisk = sumRisk + (cumulativeErrors / coveredCount)
+            }
+        }
+
+        return Math.Clamp(sumRisk / float64(n), 0.0, 1.0)
+    }
+
+    // Computes selective coverage and accuracy among predictions meeting confidence >= minConfidence.
+    public func SelectiveAccuracyAtConfidence(confidences[]float64, correct[]bool, minConfidence float64)(
+        coverage float64,
+        selectiveAccuracy float64
+    ) {
+        let n = Math.Min(confidences.Length, correct.Length)
+        if n == 0 {
+            return 0.0, 1.0
+        }
+
+        var accepted = 0
+        var acceptedCorrect = 0
+        for i in 0 ... n {
+            if confidences[i] >= minConfidence {
+                accepted = accepted + 1
+                if correct[i] {
+                    acceptedCorrect = acceptedCorrect + 1
+                }
+            }
+        }
+
+        let cov = float64(accepted) / float64(n)
+        let acc = if accepted > 0 {
+            float64(acceptedCorrect) / float64(accepted)
+        } else {
+            1.0
+        }
+        return cov, acc
     }
 }

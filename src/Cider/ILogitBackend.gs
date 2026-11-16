@@ -3,23 +3,20 @@ package Cider
 import System
 
 // Mapping between a single-token model label (e.g., "A", "B", "0", "1") and the public semantic key.
-public data class LabelBinding(
-    LabelToken string,
-    SemanticKey string,
-    Description string? = nil
-)
+public data class LabelBinding(LabelToken string, SemanticKey string, Description string? = nil)
 
 // One rendered scoring branch for a question (or one permutation of a question).
 public class PlannedQuestionBranch {
     public var QuestionId string = ""
     public var Kind QuestionKind = QuestionKind.Choice
     public var PermutationIndex int32 = 0
+    public var PermutationShift int32 = 0
     public var ReversedOrder bool = false
     public var SharedPrefix string = ""
     public var QuestionSuffix string = ""
     public var AssistantPrefill string = ""
     public var FullPrompt string = ""
-    public var Labels []LabelBinding = []LabelBinding{}
+    public var Labels[]LabelBinding = []LabelBinding{}
 }
 
 // A complete planned batch of scoring branches sharing a common state prefix.
@@ -28,7 +25,7 @@ public class PlannedPromptBatch {
     public var Policy PromptPolicy = PromptPolicy.PromptStructureV1
     public var FenceNonce string = ""
     public var SharedPrefix string = ""
-    public var Branches []PlannedQuestionBranch = []PlannedQuestionBranch{}
+    public var Branches[]PlannedQuestionBranch = []PlannedQuestionBranch{}
 }
 
 // Raw logit readout for a single PlannedQuestionBranch returned by an ILogitBackend.
@@ -36,7 +33,7 @@ public class BranchLogitResult {
     public var QuestionId string = ""
     public var PermutationIndex int32 = 0
     // Logits ordered 1-to-1 with PlannedQuestionBranch.Labels
-    public var LabelLogits []float64 = []float64{}
+    public var LabelLogits[]float64 = []float64{}
     // Optional full-vocabulary log-sum-exp (or observed label probability sum) for LabelMass calculation
     public var ObservedLabelMass float64 = 1.0
     public var InputTokens int32 = 0
@@ -46,7 +43,7 @@ public class BranchLogitResult {
 // Result of scoring a PlannedPromptBatch across an execution backend.
 public class BatchScoreResult {
     public var ModelVersion string = ""
-    public var BranchResults []BranchLogitResult = []BranchLogitResult{}
+    public var BranchResults[]BranchLogitResult = []BranchLogitResult{}
     public var TotalInputTokens int32 = 0
     public var TotalCachedTokens int32 = 0
 }
@@ -54,5 +51,6 @@ public class BatchScoreResult {
 // Low-level execution backend contract that evaluates planned prompt branches and returns label logits.
 public interface ILogitBackend {
     func Name() string;
+
     func ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult;
 }

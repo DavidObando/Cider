@@ -86,6 +86,52 @@ public class DecisionClientAndServerTests {
     }
 
     @Fact
+    public func DecisionClient_CyclicNWayPermutations_And_LabelBiases_CancelMultiSlotPositionBias() {
+        // Outer slots A (0) and D (3) have a strong +2.0 position bias while middle slots B (1) and C (2) have -1.0.
+        // Candidate "c_mid" (initially at index 2, slot C) has the highest true semantic logit (2.4 vs 2.0),
+        // but 2-permutation reversal only swaps (0 <-> 3) and (1 <-> 2), so "c_mid" never visits slots A or D!
+        let backend = DeterministicLogitBackend()
+        backend.SlotPositionBiases = []float64{2.0, -1.0, -1.0, 2.0}
+        backend.SetQuestionLogits("q4", map[string, float64]{"a_edge": 2.0, "b_mid": 1.8, "c_mid": 2.4, "d_edge": 1.9})
+
+        let client = DecisionClient(backend, "jev-latest")
+
+        // 1. With Permutations = 1 or Permutations = 2 (reverse only), outer-slot bias makes "a_edge" win falsely
+        let reqPerm2 = DecisionRequest.Create(
+            "jev-latest",
+            "State for 4-way choice",
+            NamedQuestion("q4", Question.ChoiceFromKeys("Select best", "a_edge", "b_mid", "c_mid", "d_edge"))
+        )
+        reqPerm2.Options.Permutations = 2
+        let respPerm2 = client.Decide(reqPerm2)
+        Assert.Equal(2, respPerm2.Usage.Branches)
+        Assert.Equal("a_edge", respPerm2.Answers[0].Result.SelectedChoice)
+
+        // 2. With Permutations = 4 (cyclic N-way rotation), every candidate visits A, B, C, and D once -> "c_mid" wins
+        let reqPerm4 = DecisionRequest.Create(
+            "jev-latest",
+            "State for 4-way choice",
+            NamedQuestion("q4", Question.ChoiceFromKeys("Select best", "a_edge", "b_mid", "c_mid", "d_edge"))
+        )
+        reqPerm4.Options.Permutations = 4
+        let respPerm4 = client.Decide(reqPerm4)
+        Assert.Equal(4, respPerm4.Usage.Branches)
+        Assert.Equal("c_mid", respPerm4.Answers[0].Result.SelectedChoice)
+
+        // 3. With Permutations = 1 + calibrated ChoiceLabelBiases, single-branch scoring also recovers "c_mid"
+        let reqBiasedCal = DecisionRequest.Create(
+            "jev-latest",
+            "State for 4-way choice",
+            NamedQuestion("q4", Question.ChoiceFromKeys("Select best", "a_edge", "b_mid", "c_mid", "d_edge"))
+        )
+        reqBiasedCal.Options.Permutations = 1
+        reqBiasedCal.Options.ChoiceLabelBiases = []float64{2.0, -1.0, -1.0, 2.0}
+        let respBiasedCal = client.Decide(reqBiasedCal)
+        Assert.Equal(1, respBiasedCal.Usage.Branches)
+        Assert.Equal("c_mid", respBiasedCal.Answers[0].Result.SelectedChoice)
+    }
+
+    @Fact
     public func DecisionClient_LowLabelMass_ThrowsException_And_TryDecideFailsClosed() {
         let backend = DeterministicLogitBackend()
         backend.SetQuestionLabelMass("q1", 0.01)
@@ -244,7 +290,9 @@ public class DecisionClientAndServerTests {
             File.WriteAllBytes(expectedBlobPath, []uint8{0x47, 0x47, 0x55, 0x46})
 
             let manifestPath = Path.Combine(manifestDir, "0.6b")
-            let manifestJson = "{\"schemaVersion\":2,\"layers\":[{\"mediaType\":\"application/vnd.ollama.image.model\",\"digest\":\"sha256:" + digestHex + "\",\"size\":4}]}"
+            let manifestJson = "{\"schemaVersion\":2,\"layers\":[{\"mediaType\":\"application/vnd.ollama.image.model\",\"digest\":\"sha256:" +
+                digestHex +
+                "\",\"size\":4}]}"
             File.WriteAllText(manifestPath, manifestJson)
 
             let resolved = OllamaBlobResolver.TryResolveGgufPath("qwen3:0.6b", fixtureRoot)
@@ -265,7 +313,10 @@ public class DecisionClientAndServerTests {
         let defaultRoot = OllamaBlobResolver.GetDefaultModelsRoot()
         Assert.True(defaultRoot.Length > 0)
         if Directory.Exists(defaultRoot) {
-            let missingInLocal = OllamaBlobResolver.TryResolveGgufPath("nonexistent-cider-test-model:latest", defaultRoot)
+            let missingInLocal = OllamaBlobResolver.TryResolveGgufPath(
+                "nonexistent-cider-test-model:latest",
+                defaultRoot
+            )
             Assert.Null(missingInLocal)
         }
     }

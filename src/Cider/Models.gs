@@ -31,7 +31,7 @@ public enum StateKind {
 public class StateValue {
     public var Kind StateKind = StateKind.Text
     public var TextValue string = ""
-    public var Messages []ChatMessage = []ChatMessage{}
+    public var Messages[]ChatMessage = []ChatMessage{}
 
     shared {
         public func FromText(text string) StateValue {
@@ -48,7 +48,7 @@ public class StateValue {
             return s
         }
 
-        public func FromMessages(messages []ChatMessage) StateValue {
+        public func FromMessages(messages[]ChatMessage) StateValue {
             let s = StateValue()
             s.Kind = StateKind.Messages
             s.Messages = messages
@@ -66,10 +66,10 @@ public class Question {
     public var Instructions string = ""
 
     // For Choice: ordered candidate options (2..255).
-    public var Choices []ChoiceOption = []ChoiceOption{}
+    public var Choices[]ChoiceOption = []ChoiceOption{}
 
     // For Score: ordered rubric level descriptions from lowest (0) to highest (N-1).
-    public var Rubric []string = []string{}
+    public var Rubric[]string = []string{}
 
     // For Noul: optional criteria describing what qualifies as true vs false.
     public var TrueCriterion string? = nil
@@ -123,6 +123,9 @@ public class DecisionOptions {
     public var ChoiceTemperature float64 = 1.0
     public var ScoreTemperature float64 = 1.0
     public var NoulTemperature float64 = 1.0
+    public var ChoiceLabelBiases[]float64 = []float64{}
+    public var ScoreLabelBiases[]float64 = []float64{}
+    public var NoulLogitBias float64 = 0.0
     public var MinLabelMass float64 = 0.10
     public var Permutations int32 = 1
     public var Policy PromptPolicy = PromptPolicy.PromptStructureV1
@@ -135,7 +138,7 @@ public class DecisionOptions {
 public class DecisionRequest {
     public var Model string = "jev-latest"
     public var State StateValue = StateValue.FromText("")
-    public var Questions []NamedQuestion = []NamedQuestion{}
+    public var Questions[]NamedQuestion = []NamedQuestion{}
     public var Options DecisionOptions = DecisionOptions()
 
     shared {
@@ -156,7 +159,7 @@ public class Answer {
     // Choice result fields
     public var SelectedChoice string = ""
     public var ChoiceProbabilities map[string, float64] = map[string, float64]{}
-    public var ChoiceOrder []string = []string{}
+    public var ChoiceOrder[]string = []string{}
 
     // Score result fields
     public var ScoreValue float64 = 0.0
@@ -189,7 +192,7 @@ public data class NamedAnswer(Id string, Result Answer)
 // Complete System One decision response.
 public class DecisionResponse {
     public var Model string = ""
-    public var Answers []NamedAnswer = []NamedAnswer{}
+    public var Answers[]NamedAnswer = []NamedAnswer{}
     public var AnswerMap map[string, Answer] = map[string, Answer]{}
     public var Usage DecisionUsage = DecisionUsage(0, 0, 0, 1, 1.0)
 
@@ -207,14 +210,14 @@ public data class ValidationErrorDetail(Path string, Message string)
 // Thrown when a DecisionRequest violates System One schema or semantic constraints (HTTP 400 / 422).
 public class DecisionValidationException : Exception {
     public var StatusCode int32 = 422
-    public var Details []ValidationErrorDetail = []ValidationErrorDetail{}
+    public var Details[]ValidationErrorDetail = []ValidationErrorDetail{}
 
     public init(statusCode int32, path string, message string) : base(message) {
         StatusCode = statusCode
         Details = []ValidationErrorDetail{ValidationErrorDetail(path, message)}
     }
 
-    public init(statusCode int32, details []ValidationErrorDetail, message string) : base(message) {
+    public init(statusCode int32, details[]ValidationErrorDetail, message string) : base(message) {
         StatusCode = statusCode
         Details = details
     }
@@ -227,7 +230,7 @@ public class LowLabelMassException : Exception {
     public var RequiredMass float64 = 0.0
 
     public init(questionId string, observedMass float64, requiredMass float64)
-        : base("Question '$questionId' label mass $observedMass fell below minimum $requiredMass") {
+    : base("Question '$questionId' label mass $observedMass fell below minimum $requiredMass") {
         QuestionId = questionId
         ObservedMass = observedMass
         RequiredMass = requiredMass

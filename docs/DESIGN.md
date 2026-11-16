@@ -45,8 +45,12 @@ Selects one option from a mutually exclusive candidate map (`Key -> Description?
 - **Label Mapping:**
   - For $2 \le N \le 50$: single-token ASCII labels `A`–`Z` ($0..25$), then `a`–`x` ($26..49$) in declaration order.
   - For $51 \le N \le 255$: tokenizer-verified distinct two-letter uppercase tokens (`AA`, `AB`, ...) that tokenize to exactly one token ID at the assistant prefill boundary.
-- **Probability Distribution:** Given raw logits $z = (z_1, \dots, z_N)$ for the $N$ candidate label token IDs and a calibration temperature $T_{\text{choice}} > 0$:
-  $$p_i = \frac{\exp((z_i - z_{\max}) / T_{\text{choice}})}{\sum_{j=1}^N \exp((z_j - z_{\max}) / T_{\text{choice}})}$$
+- **Probability Distribution & Optional Label-Prior Debiasing:** Given raw logits $z = (z_1, \dots, z_N)$ for the $N$ candidate label token IDs, optional zero-mean per-slot label prior biases $b = (b_1, \dots, b_N)$ (`ChoiceLabelBiases`, estimated via `DecisionMath.EstimateLabelPriorBias`), and calibration temperature $T_{\text{choice}} > 0$:
+  $$\tilde{z}_i = z_i - b_i, \qquad p_i = \frac{\exp((\tilde{z}_i - \tilde{z}_{\max}) / T_{\text{choice}})}{\sum_{j=1}^N \exp((\tilde{z}_j - \tilde{z}_{\max}) / T_{\text{choice}})}$$
+- **Option-Order Permutations (`Permutations`):**
+  - `Permutations = 1` (default): single forward pass.
+  - `Permutations = 2`: evaluates forward ($0 \dots N-1$) and reversed ($N-1 \dots 0$) candidate orderings and averages semantic probabilities.
+  - `Permutations = P` ($3 \le P \le N$): evaluates $P$ cyclic shifts (`srcIdx = (i + shift) % N` via `PromptPlanner.AssignChoiceLabelsCyclic`). When $P = N$, every candidate visits every label slot (`A`, `B`, `C`, ...) exactly once, canceling arbitrary $N$-way position bias even on middle slots.
 - **Selected Choice:** $\arg\max_i p_i$ (ties broken deterministically by first declared candidate).
 - **Confidence (Jev 1.13 parity):** Normalized top probability between uniform ($1/N$) and certainty ($1$):
   $$\text{confidence}_{\text{choice}} = \text{clamp}\left(\frac{N \cdot p_{\max} - 1}{N - 1},\; 0,\; 1\right)$$
@@ -69,7 +73,8 @@ Estimates the probability that a proposition about the state is true. Can be eva
 Cider supports two selectable Noul readout strategies:
 
 1. **Direct Binary Logit Readout (`BinaryLabels`, Default for Fine-Tuned Decision Models & Fast Mode):**
-   - Scores two single-token labels (`A` = true, `B` = false, or `Yes` / `No`) at temperature $T_{\text{noul}}$, returning $p(\text{true}) = \sigma((z_{\text{true}} - z_{\text{false}}) / T_{\text{noul}})$.
+   - Scores two single-token labels (`A` = true, `B` = false, or `Yes` / `No`) at temperature $T_{\text{noul}}$ and optional two-parameter Platt logit bias $b_{\text{noul}}$ (`NoulLogitBias`, fitted via `DecisionMath.FitPlattScaling`), returning:
+     $$p(\text{true}) = \sigma\left(\frac{(z_{\text{true}} - z_{\text{false}}) - b_{\text{noul}}}{T_{\text{noul}}}\right)$$
    - When `Permutations = 2` is enabled, evaluates `(A=true, B=false)` and `(A=false, B=true)` in the same batch and averages $p(\text{true})$ to cancel first-order label position bias.
 2. **9-Point Fine-Grained Rubric Readout (`RatingTokens1To9`, Simple-Jev v1 Parity for Stock Instruct Models):**
    - Scores digit tokens `'1'` through `'9'` representing truth levels $0.1$ to $0.9$, computes $r = \sum_{i=0}^8 p_i \cdot (i + 1)$, and maps to $[0.01, 0.99]$:
@@ -92,8 +97,8 @@ We evaluated three categories of Qwen models for Cider on Apple Silicon (M5 Max)
 
 | Model | Base Architecture | Params / Active | Weights Size (Q4_K_M / Q8_0) | Architecture Type | Multi-Question KV Prefix Reuse | Best Role in Cider |
 |---|---|---|---|---|---|---|
-| **`Mapika/decider-2b-GGUF`** | `Qwen3.5-2B-Base` (RLCD + 95-task SFT) | 1.9B | 1.3 GB / 2.0 GB | Hybrid + Multi-Slot | Single-pass multi-slot or seq copy | **Primary Ultra-Fast Embedded Model** |
-| **`Mapika/decider-4b-GGUF`** | `Qwen3.5-4B-Base` (RLCD + 95-task SFT) | 4.2B | 2.7 GB / 4.5 GB | Hybrid + Multi-Slot | Single-pass multi-slot or seq copy | **Primary High-Accuracy Embedded Model** |
+| **`Mapika/decider-2b-GGUF`** | `Qwen3.5-2B-Base` (LoRA fine-tune; evaluated on 95-task / 144k-question regression suite) | 1.9B | 1.3 GB / 2.0 GB | Hybrid + Multi-Slot | Single-pass multi-slot or in-process seq state restore | **Primary Ultra-Fast Embedded Model** |
+| **`Mapika/decider-4b-GGUF`** | `Qwen3.5-4B-Base` (LoRA rank 64, lr `1e-4`, 2 epochs; 95-task regression suite) | 4.2B | 2.7 GB / 4.5 GB | Hybrid + Multi-Slot | Single-pass multi-slot or in-process seq state restore | **Primary High-Accuracy Embedded Model** |
 | **`tev1:0.8b` / `Tev1-0.8B`** | `Qwen3.5-0.8B` (Together AI SFT) | 0.8B | ~0.55 GB / 0.9 GB | Hybrid (`qwen35`) | In-process seq state snapshot | **Sub-20ms Micro-Gate / CLI Filter** |
 | **`tev1:4b` / `Tev1-4B`** | `Qwen3.5-4B` (Together AI SFT) | 4.2B | ~2.7 GB / 4.5 GB | Hybrid (`qwen35`) | In-process seq state snapshot | **Ollama Native `/v1/systemone` or Embedded** |
 | **`qwen3:0.6b` / `qwen3:1.7b`** | `Qwen3` Dense Transformer | 0.6B / 1.7B | 0.4 GB / 1.1 GB | Pure GQA Transformer | **Full automatic KV prefix reuse** | **Best Stock Model for Ollama HTTP & Pure-G# Engine** |
@@ -101,6 +106,8 @@ We evaluated three categories of Qwen models for Cider on Apple Silicon (M5 Max)
 | **`qwen3.5:0.8b` / `2b` / `4b`** | `Qwen3.5` Hybrid SSM+Attention | 0.8B / 2B / 4B | 0.5 GB – 2.7 GB | 3:1 Gated DeltaNet + GQA | Requires explicit state checkpointing | **Strong Single-Question Stock Model** |
 | **`qwen3.8:27b` (installed)** | `Qwen3.8` Hybrid (`qwen35`) | 27.3B | 17 GB (Q4_K_M) / 29 GB (Q8_0) | 3:1 SSM + GQA (65 blocks) | In-process state snapshot only | **Local Teacher / Gold-Labeler / Audit Oracle** |
 | **`qwen3-coder:30b` (installed)** | `Qwen3-MoE` (`qwen3moe`) | 30.5B (3B active) | 18 GB (Q4_K_M) | Pure MoE Transformer | **Full automatic KV prefix reuse** | **Fast MoE Local Baseline (`~92ms` prefill)** |
+
+> **Note on `decider` Training vs. RLCD & Base Architecture:** RLCD is TypeSafe's training methodology for Jev, not `Mapika/decider`. Per the `decider-4b` and `decider-2b-GGUF` model cards, `decider` uses a supervised LoRA stage (rank 64, learning rate `1e-4`, 2 epochs, ~110 minutes on 4B), and the "95 tasks" figure refers to the 95-task regression benchmark (144,226 questions across 67 in-task and 28 held-out tasks). In addition, both `Tev1` and `decider` are fine-tunes of hybrid `Qwen3.5` (which loses automatic prefix cache over stateless HTTP); a decision LoRA trained directly on pure-attention `Qwen3-1.7B` or `Qwen3-4B` would combine purpose-tuned decision accuracy with automatic HTTP KV prefix reuse.
 
 ### 3.2 Critical Architectural Finding: Pure-Attention `Qwen3` vs. Hybrid SSM `Qwen3.5`/`Qwen3.8`
 
@@ -112,18 +119,40 @@ During empirical testing on this machine (`Apple M5 Max`, `Ollama 0.40.10`), we 
 2. **Ollama KV Prefix Cache Behavior on Multi-Question Calls:**
    - When querying **pure-attention `Qwen3`** (`qwen3:0.6b`, `qwen3:1.7b`, `qwen3:4b`, `qwen3-coder:30b`) via `/api/generate` (`raw: true`, `num_predict: 1`, `logprobs: true`), consecutive questions sharing the same `System + State` prefix **automatically hit the KV cache** (`prompt_eval_cached_count = 48 / 74 tokens`).
    - When querying **hybrid `Qwen3.5` / `Qwen3.8`** (`qwen3.8:27b`) via Ollama HTTP, changing the question suffix causes **`prompt_eval_cached_count = 0`**! Because `qwen35` interleaves recurrent SSM states (`conv_kernel = 4`, `state_size = 128`) with attention layers (`full_attention_interval = 4`), `llama.cpp`'s automatic prefix matcher cannot rewind a recurrent SSM state to the middle of a sequence unless an explicit sequence checkpoint was saved at the prefix boundary.
-3. **Why Cider's In-Process Engine Wins:**
-   When Cider loads the GGUF model in-process via `libllama`, Cider evaluates the shared `System + State` tokens **once** on `seq_id = 0`, snapshots the exact KV + recurrent SSM state at the prefix boundary (`llama_kv_self_seq_cp(ctx, 0, q)`), and evaluates all $Q$ question suffixes in parallel branches. This restores 100% prefix reuse on both `Qwen3` and `Qwen3.5`/`Qwen3.8` while eliminating HTTP serialization overhead.
+3. **Why Cider's In-Process Engine Wins (Single-Sequence Prefix Rewind vs. Multi-Sequence Batching):**
+   When Cider loads the GGUF model in-process via `libllama` (`LlamaCppBackend`), Cider evaluates the shared `System + State` tokens **once** on `seq_id = 0` (`n_seq_max = 1`), then evaluates each question suffix **one branch per `llama_decode` call** on `seq_id = 0`—truncating suffix KV positions via `llama_memory_seq_rm` on pure-attention models or restoring the saved sequence checkpoint (`llama_state_seq_get_data_ext` / `llama_state_seq_set_data_ext`) on hybrid/recurrent models.
+   Crucially, Cider **never** packs multiple question branches as separate sequences into a single `llama_decode` batch: as documented on the `decider-2b-GGUF` card, multi-sequence batched `llama_decode` in `llama.cpp` shifts readout probabilities depending on sibling prompts in the batch (by up to `0.02` in `BF16` and `0.16` in `Q4_K_M`). Sequential single-sequence suffix evaluation with prefix state restore preserves 100% prefix reuse and exact question independence.
 
-### 3.3 Recommended Model Tiers for Cider
+### 3.3 Recommended Model Tiers, Quantization, & Calibration Temperatures
 
 1. **Default Embedded Production Tier (`2B`–`4B`):**
-   - **First Choice (Purpose-Tuned):** `Mapika/decider-4b-GGUF` (`Q4_K_M`, 2.7 GB) or `Tev1-4B` (`tev1:4b`, 2.7 GB). Purpose-trained for `Choice`, `Score`, and `Noul` single-token letter readouts with calibrated temperatures.
-   - **First Choice (Stock Qwen):** `Qwen3-1.7B-GGUF` or `Qwen3-4B-GGUF` (`qwen3:1.7b` / `qwen3:4b` in Ollama) using Cider's **Prompt Structure v1** (`{"answer": "` assistant prefill) + fitted per-type temperature scaling ($T_{\text{choice}} \approx 1.35$, $T_{\text{noul}} \approx 1.20$, $T_{\text{score}} \approx 1.25$).
-2. **Ultra-Low-Latency Reflex Tier (`0.6B`–`0.8B`):**
-   - `Qwen3-0.6B` (`qwen3:0.6b`, ~400 MB Q4_K_M / ~650 MB Q8_0) or `Tev1-0.8B` (`tev1:0.8b`, ~550 MB). Fits entirely in M5 Max SLC/L2 cache footprint and delivers single-digit to low-double-digit millisecond prefill decisions.
-3. **Local Teacher & Shadow-Eval Oracle Tier (`27B`–`30B`):**
-   - Already installed on this machine: `qwen3.8:27b` (17 GB Q4_K_M) and `qwen3.8:27b-q8_0` (29 GB Q8_0), plus `qwen3-coder:30b` (18 GB MoE). Used offline or in shadow mode to label domain datasets, fit calibration temperatures, and audit small-model decisions.
+   - **First Choice (Purpose-Tuned):** `Mapika/decider-4b-GGUF` or `Tev1-4B` (`tev1:4b`). Purpose-trained for `Choice`, `Score`, and `Noul` single-token readouts.
+   - **First Choice (Stock Qwen):** `Qwen3-1.7B-GGUF` or `Qwen3-4B-GGUF` (`qwen3:1.7b` / `qwen3:4b` in Ollama) using Cider's **Prompt Structure v1** (`{"answer": "` assistant prefill).
+2. **Quantization Guidance (`Q8_0` vs `Q4_K_M`):**
+   - Row-by-row regression testing on `Mapika/decider-2b-GGUF` (95 tasks, 144,226 questions) against `BF16` shows:
+
+     | Quantization | In-Task Acc / ECE | Held-Out Acc / ECE | Same Answer as `BF16` |
+     |---|---|---|---|
+     | **`BF16`** | `0.7906` / `0.0532` | `0.7478` / `0.0902` | `100.00%` |
+     | **`Q8_0`** | `0.7912` / `0.0530` | `0.7481` / `0.0915` | **`99.22%`** |
+     | **`Q4_K_M`** | `0.7873` / `0.0549` | `0.7442` / `0.0907` | **`95.08%`** |
+
+   - Because `Q4_K_M` flips ~5% of answers relative to `BF16` (with larger drift on long state contexts) while `Q8_0` flips < 1%, **`Q8_0` is the recommended default quantization** for embedded deployments (`2.0 GB` for `2B`, `4.5 GB` for `4B`), reserving `Q4_K_M` for memory-constrained environments.
+3. **Temperature Calibration (`DecisionOptions` Defaults vs. Published Fits):**
+   - In code, `DecisionOptions` defaults `ChoiceTemperature`, `ScoreTemperature`, and `NoulTemperature` to **`1.0` (unscaled)**. Temperatures should not be hardcoded across models or domains without an empirical fit (`DecisionMath.FitTemperature` / `DecisionMath.FitPlattScaling`).
+   - Published fits across decision models show substantial variation by model family and task distribution—and binary `Noul` can be *underconfident* ($T < 1$) while multi-way `Choice` / `Score` are *overconfident* ($T > 1$):
+
+     | Source | `Choice` $T$ | `Score` $T$ | `Noul` $T$ |
+     |---|---:|---:|---:|
+     | **Cider `DecisionOptions` runtime default (uncalibrated)** | `1.000` | `1.000` | `1.000` |
+     | **`Mapika/decider-4b` model card (author validation split)** | `2.098` | `3.152` | `2.795` |
+     | **`Mapika/decider-2b-GGUF` model card** | `2.465` | — | — |
+     | **Independent Jev refit on support tickets (Beri shadow eval)** | `3.290` | `3.400` | `0.660` |
+
+4. **Ultra-Low-Latency Reflex Tier (`0.6B`–`0.8B`):**
+   - `Qwen3-0.6B` (`qwen3:0.6b`, ~400 MB `Q4_K_M` / ~650 MB `Q8_0`) or `Tev1-0.8B` (`tev1:0.8b`, ~550 MB `Q4_K_M` / ~900 MB `Q8_0`). Fits entirely in M5 Max SLC/L2 cache footprint and delivers single-digit to low-double-digit millisecond prefill decisions.
+5. **Local Teacher & Shadow-Eval Oracle Tier (`27B`–`30B`):**
+   - Already installed on this machine: `qwen3.8:27b` (17 GB `Q4_K_M`) and `qwen3.8:27b-q8_0` (29 GB `Q8_0`), plus `qwen3-coder:30b` (18 GB MoE). Used offline or in shadow mode to label domain datasets, fit calibration temperatures and label biases, and audit small-model decisions.
 
 ---
 
@@ -246,6 +275,8 @@ Below are the empirical measurements produced by `dotnet run --project bench/Cid
 | **`llamacpp-metal`** | `qwen3:0.6b` | OK | **4/4 (100%)** | 2/4 (50%) | `0.85` vs `0.78` | 1.17 | **33.4 / 36.1 ms** | **66.9 ms** | `662 / 1,617` |
 | **`qwen3-managed`** | `qwen3:0.6b` | OK | 2/4 (50%) | 2/4 (50%) | `0.98` vs `0.98` | 1.50 | **20.9 / 22.0 ms** | **54.3 ms** | `762 / 2,068` |
 
+> **Numeric-Boundary Note:** On stock uncalibrated `qwen3:0.6b`, the 30-day return policy contrast pair (`12 days` vs `45 days`) shifts `P(true)` in the right direction (`0.84` vs `0.76`), but both remain above `0.50` due to positive-label (`A` / `"Yes"`) prior bias and weak arithmetic boundary separation at `0.6B`. Two-parameter Platt scaling (`DecisionMath.FitPlattScaling`), cyclic/reverse permutations (`Permutations = 2`), or a `2B`–`4B` model are recommended whenever decisions depend on numeric thresholds.
+
 ---
 
 ## 6. Battery of Tests: Quality, Speed, and Reliability
@@ -273,14 +304,15 @@ Evaluates real model decisions against pinned gold-label datasets and against th
    - **`Noul` (BoolQ & Receipt/Policy Verification, 200 items):** Target accuracy $\ge 80\%$ for `0.6B/0.8B`, $\ge 85\%$ for `2B/4B`, $\ge 89\%$ for `27B`.
    - **`Choice` (AG News 4-way, Customer Support Triage 6-way, Tool Selection 12-way, and 100-way Stress Test):** Target accuracy $\ge 85\%$ on 4–12 options; verifies graceful scaling up to 255 options.
    - **`Score` (SST-5 Sentiment & 4-Level Ticket Urgency/Severity Rubric, 150 items):** Mean Absolute Error ($\text{MAE}$) $\le 0.35$ rubric levels; Spearman rank correlation $\rho \ge 0.80$.
-2. **Calibration & Uncertainty Metrics (Pre- and Post-Temperature Fitting):**
-   - **Expected Calibration Error ($\text{ECE}$, 10 equal-mass bins):** Must achieve $\text{ECE} \le 0.05$ after fitting per-type temperatures ($T_{\text{choice}}, T_{\text{score}}, T_{\text{noul}}$) on a 50% calibration split.
-   - **Brier Score & Negative Log-Likelihood (NLL):** Tracked per model checkpoint to prevent overconfident wrong answers.
-   - **Selective Abstention / Risk-Coverage Curve (AURC):** Verifies that gating at `confidence >= 0.80` achieves $\ge 94\%$ precision on automated actions.
+2. **Calibration, Label-Prior Debiasing & Ranking Metrics (Pre- and Post-Fitting):**
+   - **Expected Calibration Error ($\text{ECE}$, `DecisionMath.ExpectedCalibrationError`):** Targets $\text{ECE} \le 0.05$ after fitting per-type temperatures ($T_{\text{choice}}, T_{\text{score}}, T_{\text{noul}}$) on a held-out calibration split.
+   - **Two-Parameter Platt & Label-Prior Calibration (`FitPlattScaling`, `EstimateLabelPriorBias`):** Temperature scaling alone cannot remove label-token prior bias (e.g., models favoring `"A"` or `"Yes"`). Cider provides `EstimateLabelPriorBias` + `SoftmaxWithBias` (`ChoiceLabelBiases`, `ScoreLabelBiases`) for $N$-way templates and `FitPlattScaling` (`NoulLogitBias`) for binary judgments.
+   - **Brier Score & Negative Log-Likelihood (`BrierScore`, `NegativeLogLikelihood`):** Tracked per model checkpoint to penalize overconfident wrong answers.
+   - **Error-Detection `AUROC` & Risk-Coverage `AURC` (`ErrorDetectionAuroc`, `RiskCoverageAurc`, `SelectiveAccuracyAtConfidence`):** Because strictly monotone recalibration (such as single-parameter temperature scaling within a single question type) preserves confidence rank order, it **cannot** improve error-detection `AUROC` or the single-type `AURC` risk-coverage curve (`arXiv:2608.05064`). Cider therefore reports `ErrorDetectionAuroc`, `RiskCoverageAurc`, and `SelectiveAccuracyAtConfidence` alongside `ECE` and `BrierScore` for every question type.
 3. **Behavioral Consistency & Bias Invariants:**
-   - **Option-Order Permutation Invariance:** Reversing candidate order (`A..D` vs `D..A`) must flip the winning semantic key on $< 5\%$ of unambiguous items, and enabling `Permutations = 2` must reduce position-bias variance $\Delta p$ below `0.02`.
-   - **Question Independence:** Adding, removing, or reordering sibling questions in a multi-question request must change any question's probability by $< 10^{-5}$ in isolated-branch mode.
-   - **Negation & Boundary Polarity Suite:** 50 paired contrast sets (`"refund allowed within 30 days (purchase 12 days ago)"` vs `"purchase 45 days ago"`, double negations, `"none of the above"` abstention) verifying known System One jaggedness boundaries.
+   - **Option-Order Permutation Invariance (`Permutations = 2` Reversal & `Permutations = N` Cyclic):** Reversing candidate order (`A..D` vs `D..A`) must flip the winning semantic key on $< 5\%$ of unambiguous items. For $N > 2$ choices where middle options also experience slot bias, setting `Permutations = N` rotates candidates through all $N$ cyclic shifts (`AssignChoiceLabelsCyclic`) so every option visits every label token exactly once.
+   - **Question & Batch Decode Independence:** Adding, removing, or reordering sibling questions in a multi-question request must change any question's probability by $< 10^{-5}$, and in-process `LlamaCppBackend` evaluates one branch per `llama_decode` on `seq_id = 0` to eliminate cross-sequence batch decode drift.
+   - **Negation & Numeric-Boundary Polarity Suite:** 50 paired contrast sets (`"refund allowed within 30 days (purchase 12 days ago)"` vs `"purchase 45 days ago"`, tight numeric thresholds, double negations, `"none of the above"` abstention) verifying known System One jaggedness boundaries.
 
 ### 6.3 Battery 3: Speed, Prefix-Cache & Resource Benchmarks (`bench/Cider.Bench --suite perf`)
 
@@ -314,7 +346,7 @@ Evaluates real model decisions against pinned gold-label datasets and against th
    - Zero-dependency HTTP backend speaking Ollama `/api/generate` (`raw: true`, `num_predict: 1`, `top_logprobs`) and `/v1/systemone`.
    - `OllamaBlobResolver` to inspect `~/.ollama/models/manifests/` and resolve local GGUF blob paths automatically.
 3. **Phase 3 — In-Process Native GGUF Engine (`src/Cider.Native`):**
-   - GGUF v3 metadata/tokenizer reader + `@DllImport("llama")` P/Invoke backend with Metal GPU offload, `llama_kv_self_seq_cp` prefix state forking, and direct `float*` logit readout.
+   - GGUF v3 metadata/tokenizer reader + `@DllImport("llama")` P/Invoke backend with Metal GPU offload, single-sequence prefix rewind/state restore (`llama_memory_seq_rm` / `llama_state_seq_get_data_ext`), and direct `float*` logit readout.
    - Optional pure-G# selective LM-head projection (`TensorPrimitives` + `Accelerate`).
 4. **Phase 4 — Evaluation, Calibration CLI & `/v1/systemone` Local Server (`bench/Cider.Bench`, `src/Cider.Server`):**
    - Automated temperature fitting (`cider calibrate`), quality/speed benchmark suite, and drop-in `/v1/systemone` endpoint.
