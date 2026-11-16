@@ -88,9 +88,37 @@ jobs:
           name: nuget-packages
           path: out/bin/Release/nupkgs/*
 
-  publish-verify:
+  server-native-smoke:
     needs: [build]
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: nuget-packages
+          path: ./nupkgs
+
+      - name: Install and smoke-test the bundled server native runtime
+        shell: pwsh
+        run: |
+          $env:NUGET_PACKAGES = Join-Path $env:RUNNER_TEMP "cider-smoke-packages"
+          $package = Get-ChildItem ./nupkgs/Cider.Server.*.nupkg
+          $version = $package.Name -replace '^Cider\.Server\.(.*)\.nupkg$', '$1'
+          '<configuration><packageSources><clear /><add key="local" value="./nupkgs" /></packageSources></configuration>' | Set-Content ./NuGet.Config
+          dotnet tool install Cider.Server --version $version --tool-path ./tool --configfile ./NuGet.Config
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tool/cider-server --self-test --backend llamacpp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  publish-verify:
+    needs: [build, server-native-smoke]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' && needs.server-native-smoke.result == 'success' }}
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.verify.outputs.version }}
