@@ -16,6 +16,11 @@ func Main(args[]string) {
     var selfTest = false
     var enforceModelId = false
     var apiKey string? = nil
+    var gpuLayers = -1
+    var llamaBackend = "auto"
+    var llamaDevice string? = nil
+    var requireGpu = false
+    var listDevices = false
 
     var i = 0
     while i < args.Length {
@@ -45,6 +50,23 @@ func Main(args[]string) {
         } else if arg == "--api-key" && i + 1 < args.Length {
             apiKey = args[i + 1]
             i = i + 2
+        } else if arg == "--gpu-layers" && i + 1 < args.Length {
+            if Int32.TryParse(args[i + 1], out let parsedLayers) {
+                gpuLayers = parsedLayers
+            }
+            i = i + 2
+        } else if arg == "--llama-backend" && i + 1 < args.Length {
+            llamaBackend = args[i + 1].Trim().ToLowerInvariant()
+            i = i + 2
+        } else if arg == "--llama-device" && i + 1 < args.Length {
+            llamaDevice = args[i + 1].Trim()
+            i = i + 2
+        } else if arg == "--require-gpu" {
+            requireGpu = true
+            i = i + 1
+        } else if arg == "--list-devices" {
+            listDevices = true
+            i = i + 1
         } else if arg == "--enforce-model-id" {
             enforceModelId = true
             i = i + 1
@@ -56,19 +78,44 @@ func Main(args[]string) {
         }
     }
 
-    if selfTest && backendKind == "llamacpp" {
+    if listDevices || (selfTest && backendKind == "llamacpp") {
         if !LlamaCppInterop.IsAvailable() {
             Console.Error.WriteLine("libllama native library is not available on this machine")
             Environment.ExitCode = 1
             return
         }
         LlamaCppInterop.EnsureBackendInitialized()
+        Console.Write(LlamaRuntime.Describe())
+        var cpuDevice = false
+        for d in LlamaRuntime.Devices() {
+            if d.Kind == LlamaDeviceKind.Cpu {
+                cpuDevice = true
+            }
+        }
+        if !cpuDevice {
+            Console.Error.WriteLine("no CPU ggml backend was registered from the bundled runtime")
+            Environment.ExitCode = 1
+            return
+        }
+        if listDevices {
+            return
+        }
     }
+
+    let deviceOptions = LlamaDeviceOptions()
+    deviceOptions.Backend = llamaBackend
+    deviceOptions.Device = llamaDevice
+    deviceOptions.GpuLayers = gpuLayers
+    deviceOptions.RequireGpu = requireGpu
 
     let targetModel = if ggufOrModel.Length > 0 {
         ggufOrModel
     } else {
         servedModel
+    }
+    var llamaCpp LlamaCppBackend? = nil
+    if !selfTest && backendKind == "llamacpp" {
+        llamaCpp = LlamaCppBackend(targetModel, nGpuLayers: gpuLayers, device: deviceOptions)
     }
     let backend ILogitBackend = if selfTest || backendKind == "deterministic" {
         let det = DeterministicLogitBackend()
@@ -76,8 +123,8 @@ func Main(args[]string) {
         det.SetQuestionLogits("urg", map[string, float64]{"0": 0.0, "1": 1.1, "2": 2.8})
         det.SetQuestionLogits("refund", map[string, float64]{"true": 2.95, "false": 0.0})
         det
-    } else if backendKind == "llamacpp" {
-        LlamaCppBackend(targetModel, nGpuLayers: -1)
+    } else if let llama = llamaCpp {
+        llama
     } else if backendKind == "managed" {
         Qwen3ManagedBackend.FromModelOrPath(targetModel, allowEmbeddingFastPath: true)
     } else {
@@ -106,6 +153,9 @@ func Main(args[]string) {
         return
     }
 
+    if let llama = llamaCpp {
+        Console.WriteLine("llama.cpp placement: ${llama.Placement.Describe()}")
+    }
     let actualPort = server.Start(port)
     Console.WriteLine(
         "Cider System One Server listening on http://127.0.0.1:$actualPort (model: $servedModel, backend: ${backend.Name()})"

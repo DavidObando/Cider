@@ -13,4 +13,6 @@
     <ProjectReference Include="..\..\src\Cider.Native\Cider.Native.gsproj" />
   </ItemGroup>
 
+  <Import Project="..\..\build\Cider.HostNativeRuntime.targets" />
+
 </Project>

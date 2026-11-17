@@ -22,37 +22,7 @@
     <ProjectReference Include="..\Cider.Native\Cider.Native.gsproj" />
   </ItemGroup>
 
-  <PropertyGroup>
-    <_CiderServerBuildRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</_CiderServerBuildRid>
-    <_CiderServerBuildRid Condition="'$(_CiderServerBuildRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</_CiderServerBuildRid>
-    <_CiderServerBuildRuntimeRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\out\server-build-llama-runtimes'))</_CiderServerBuildRuntimeRoot>
-    <_CiderServerBuildRuntimeDir>$(_CiderServerBuildRuntimeRoot)/$(_CiderServerBuildRid)</_CiderServerBuildRuntimeDir>
-    <_CiderServerSupportedBuildRid>$([System.String]::Copy(';linux-x64;linux-arm64;win-x64;win-arm64;osx-x64;osx-arm64;').Contains(';$(_CiderServerBuildRid);'))</_CiderServerSupportedBuildRid>
-  </PropertyGroup>
-
-  <Target Name="CiderStageServerBuildNativeRuntime"
-          Condition="'$(DesignTimeBuild)' != 'true' and '$(_CiderServerSupportedBuildRid)' == 'true'"
-          Inputs="$(MSBuildThisFileDirectory)..\..\build\stage-llama-runtimes.py"
-          Outputs="$(_CiderServerBuildRuntimeDir)/.staged">
-    <Exec Command="python3 &quot;$(MSBuildThisFileDirectory)..\..\build\stage-llama-runtimes.py&quot; --rid $(_CiderServerBuildRid) --output &quot;$(_CiderServerBuildRuntimeRoot)&quot;" />
-    <Touch Files="$(_CiderServerBuildRuntimeDir)/.staged" AlwaysCreate="true" />
-  </Target>
-
-  <Target Name="CiderIncludeServerBuildNativeRuntime"
-          BeforeTargets="AssignTargetPaths"
-          DependsOnTargets="CiderStageServerBuildNativeRuntime"
-          Condition="'$(DesignTimeBuild)' != 'true' and '$(_CiderServerSupportedBuildRid)' == 'true'">
-    <ItemGroup>
-      <_CiderServerBuildNativeFile Include="$(_CiderServerBuildRuntimeDir)/*"
-                                  Exclude="$(_CiderServerBuildRuntimeDir)/.staged" />
-      <None Include="@(_CiderServerBuildNativeFile)"
-            Link="runtimes/$(_CiderServerBuildRid)/native/%(_CiderServerBuildNativeFile.Filename)%(_CiderServerBuildNativeFile.Extension)"
-            CopyToOutputDirectory="PreserveNewest"
-            CopyToPublishDirectory="PreserveNewest"
-            Pack="false"
-            Visible="false" />
-    </ItemGroup>
-  </Target>
+  <Import Project="..\..\build\Cider.HostNativeRuntime.targets" />
 
   <!-- Pack uses the complete six-RID payload below, not the host-only publish copy. -->
   <Target Name="CiderExcludePublishedNativeRuntimeFromTool" AfterTargets="PackTool">

@@ -7,7 +7,7 @@ import System.IO
 import System.Runtime.InteropServices
 import System.Text
 
-// In-process libllama (Metal/CPU) execution backend that loads GGUF weights once,
+// In-process libllama (CPU, Metal, Vulkan or CUDA) execution backend that loads GGUF weights once,
 // evaluates the shared state prefix once on seq_id=0, reuses/branches prefix KV or
 // recurrent state across question branches, and reads exact vocabulary logits via float*.
 public class LlamaCppBackend : ILogitBackend, IDisposable {
@@ -15,6 +15,7 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
     private let modelPath string
     private let modelName string
     private let gpuLayers int32
+    private let placement LlamaPlacement
     private let contextSize uint32
     private let batchSize uint32
     private var modelPtr nint = IntPtr.Zero
@@ -32,7 +33,8 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         nGpuLayers int32 = -1,
         nCtx uint32 = 8192U,
         nBatch uint32 = 2048U,
-        modelsRoot string? = nil
+        modelsRoot string? = nil,
+        device LlamaDeviceOptions? = nil
     ) {
         if !LlamaCppInterop.IsAvailable() {
             throw InvalidOperationException("libllama native library is not available on this machine")
@@ -48,7 +50,6 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
 
         modelPath = validPath
         modelName = modelOrPath
-        gpuLayers = nGpuLayers
         contextSize = if nCtx > 0U {
             nCtx
         } else {
@@ -62,40 +63,25 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
 
         LlamaCppInterop.EnsureBackendInitialized()
 
-        var mParams = LlamaCppInterop.llama_model_default_params()
-        mParams.n_gpu_layers = nGpuLayers
-
-        let pathPtr = Marshal.StringToCoTaskMemUTF8(validPath)
-        var loadedModel nint = IntPtr.Zero
-        try {
-            loadedModel = LlamaCppInterop.llama_model_load_from_file(pathPtr, mParams)
-        } finally {
-            Marshal.FreeCoTaskMem(pathPtr)
-        }
-
-        if loadedModel == IntPtr.Zero {
-            throw InvalidOperationException("llama_model_load_from_file failed for '$validPath'")
-        }
-        modelPtr = loadedModel
-
         var cParams = LlamaCppInterop.llama_context_default_params()
         cParams.n_ctx = contextSize
         cParams.n_batch = batchSize
         cParams.n_ubatch = batchSize
         cParams.n_seq_max = 1U
         cParams.no_perf = uint8(1)
-        if nGpuLayers == 0 {
-            cParams.offload_kqv = uint8(0)
-            cParams.op_offload = uint8(0)
-        }
 
-        let createdCtx = LlamaCppInterop.llama_init_from_model(loadedModel, cParams)
-        if createdCtx == IntPtr.Zero {
-            LlamaCppInterop.llama_model_free(loadedModel)
-            modelPtr = IntPtr.Zero
-            throw InvalidOperationException("llama_init_from_model failed for '$validPath'")
-        }
+        let options = device ?? LlamaDeviceOptions.Auto(nGpuLayers)
+        let loaded = LlamaLoadedModel.Load(validPath, options, cParams)
+        let loadedModel = loaded.Model
+        let createdCtx = loaded.Context
+        modelPtr = loadedModel
         ctxPtr = createdCtx
+        placement = loaded.Placement
+        gpuLayers = if placement.UsesGpu {
+            options.GpuLayers
+        } else {
+            0
+        }
 
         vocabPtr = LlamaCppInterop.llama_model_get_vocab(loadedModel)
         memPtr = LlamaCppInterop.llama_get_memory(createdCtx)
@@ -116,7 +102,8 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
             nGpuLayers int32 = -1,
             nCtx uint32 = 8192U,
             nBatch uint32 = 2048U,
-            modelsRoot string? = nil
+            modelsRoot string? = nil,
+            device LlamaDeviceOptions? = nil
         ) LlamaCppBackend? {
             if !LlamaCppInterop.IsAvailable() {
                 return nil
@@ -125,7 +112,7 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                 return nil
             }
             try {
-                return LlamaCppBackend(modelOrPath, nGpuLayers, nCtx, nBatch, modelsRoot)
+                return LlamaCppBackend(modelOrPath, nGpuLayers, nCtx, nBatch, modelsRoot, device)
             } catch (Exception) {
                 return nil
             }
@@ -136,26 +123,33 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
     public prop ModelName string -> modelName
     public prop VocabSize int32 -> nVocab
     public prop IsHybridOrRecurrent bool -> isHybridOrRecurrent
+    // GPU layers in effect: the requested count when the model was offloaded, 0 on the CPU.
     public prop NGpuLayers int32 -> gpuLayers
 
-    // True only when layers may be offloaded and a loaded ggml backend exposes a GPU device.
-    private func UsesGpu() bool -> gpuLayers != 0 && LlamaCppInterop.HasGpuDevice()
+    // Devices the model was placed on, and why it fell back to the CPU if it did.
+    public prop Placement LlamaPlacement -> placement
 
-    public prop EngineKind NativeEngineKind -> if UsesGpu() && RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
-        NativeEngineKind.LlamaCppMetal
-    } else {
-        NativeEngineKind.LlamaCppCpu
+    public prop EngineKind NativeEngineKind {
+        get {
+            let label = placement.BackendLabel
+            if label == "cpu" {
+                return NativeEngineKind.LlamaCppCpu
+            }
+            if label == "metal" {
+                return NativeEngineKind.LlamaCppMetal
+            }
+            if label == "vulkan" {
+                return NativeEngineKind.LlamaCppVulkan
+            }
+            if label == "cuda" {
+                return NativeEngineKind.LlamaCppCuda
+            }
+            return NativeEngineKind.LlamaCppGpu
+        }
     }
 
-    public func Name() string {
-        if !UsesGpu() {
-            return "llamacpp-cpu"
-        }
-        if RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
-            return "llamacpp-metal"
-        }
-        return "llamacpp-gpu"
-    }
+    // "llamacpp-cpu", "llamacpp-metal", "llamacpp-vulkan", "llamacpp-cuda", ...
+    public func Name() string -> "llamacpp-${placement.BackendLabel}"
 
     public func (ILogitBackend) Name() string -> Name()
 

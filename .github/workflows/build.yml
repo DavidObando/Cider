@@ -113,8 +113,20 @@ jobs:
           '<configuration><packageSources><clear /><add key="local" value="./nupkgs" /></packageSources></configuration>' | Set-Content ./NuGet.Config
           dotnet tool install Cider.Server --version $version --tool-path ./tool --configfile ./NuGet.Config
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Prints the loaded backends and devices; fails unless the CPU backend registered.
           ./tool/cider-server --self-test --backend llamacpp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # x64 Linux and Windows also ship the Vulkan backend module. Runners have no GPU, so it may not
+          # register; the self-test above shows that llama.cpp still comes up on the CPU.
+          $rid = if ($IsWindows) { 'win-x64' } elseif ($IsLinux) { 'linux-x64' } else { '' }
+          if ($rid -ne '' -and [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'X64') {
+            $module = if ($IsWindows) { 'ggml-vulkan.dll' } else { 'libggml-vulkan.so' }
+            $found = Get-ChildItem -Recurse -File -Force ./tool -Filter $module |
+              Where-Object { $_.FullName.Replace('\', '/') -like "*/runtimes/$rid/native/$module" }
+            if (-not $found) { Write-Error "the installed tool has no runtimes/$rid/native/$module"; exit 1 }
+            ./tool/cider-server --list-devices
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
   publish-verify:
     needs: [build, server-native-smoke]

@@ -6,5 +6,9 @@ import System
 public enum NativeEngineKind {
     ManagedSelectiveHead,
     LlamaCppMetal,
-    LlamaCppCpu
+    LlamaCppCpu,
+    LlamaCppVulkan,
+    LlamaCppCuda,
+    // Another llama.cpp GPU backend (ROCm, SYCL, ...).
+    LlamaCppGpu
 }
