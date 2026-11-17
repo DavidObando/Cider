@@ -117,22 +117,37 @@ public class LlamaPlacement {
     // Devices handed to llama.cpp for offload. Empty means CPU only.
     public let Devices[]LlamaDeviceInfo
     public let FallbackReason string?
+    // True when the ggml device registry cannot be queried (for example a system libllama with
+    // backends linked in): llama.cpp then picks the devices itself, as it did before Cider chose them.
+    public let LlamaChoosesDevices bool
 
     public init(
         requestedBackend string,
         requestedDevice string?,
         requestedGpuLayers int32,
         devices[]LlamaDeviceInfo,
-        fallbackReason string?
+        fallbackReason string?,
+        llamaChoosesDevices bool = false
     ) {
         RequestedBackend = requestedBackend
         RequestedDevice = requestedDevice
         RequestedGpuLayers = requestedGpuLayers
         Devices = devices
         FallbackReason = fallbackReason
+        LlamaChoosesDevices = llamaChoosesDevices
     }
 
-    public prop UsesGpu bool -> Devices.Length > 0 && RequestedGpuLayers != 0
+    public prop UsesGpu bool {
+        get {
+            if RequestedGpuLayers == 0 {
+                return false
+            }
+            if LlamaChoosesDevices {
+                return LlamaCppInterop.llama_supports_gpu_offload() != uint8(0)
+            }
+            return Devices.Length > 0
+        }
+    }
     public prop IsFallback bool -> FallbackReason != nil
 
     // "cpu", "vulkan", "cuda", "metal", ... ("vulkan+cuda" when devices of several backends are used).
@@ -140,6 +155,13 @@ public class LlamaPlacement {
         get {
             if !UsesGpu {
                 return "cpu"
+            }
+            if LlamaChoosesDevices {
+                return if RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
+                    "metal"
+                } else {
+                    "gpu"
+                }
             }
             let labels = List[string]()
             for d in Devices {
@@ -155,7 +177,9 @@ public class LlamaPlacement {
     // One line for logs and banners.
     public func Describe() string {
         let sb = StringBuilder()
-        if UsesGpu {
+        if LlamaChoosesDevices {
+            sb.Append("$BackendLabel (llama.cpp default devices; the ggml device registry is not available)")
+        } else if UsesGpu {
             sb.Append(BackendLabel)
             sb.Append(" on ")
             var first = true
@@ -475,6 +499,10 @@ public shared class LlamaRuntime {
         }
 
         let all = LlamaRuntime.Devices()
+        if all.Length == 0 {
+            // Even a CPU-only runtime lists its CPU device, so the registry is not queryable here.
+            return LlamaPlacement(backend, device, layers, none, nil, true)
+        }
         var reason string? = nil
         let chosen = List[LlamaDeviceInfo]()
 
@@ -563,8 +591,14 @@ public class LlamaLoadedModel {
                     Marshal.WriteIntPtr(devList, i * IntPtr.Size, placement.Devices[i].Handle)
                 }
                 Marshal.WriteIntPtr(devList, n * IntPtr.Size, IntPtr.Zero)
-                mParams.devices = devList
-                if placement.UsesGpu {
+                mParams.devices = if placement.LlamaChoosesDevices {
+                    IntPtr.Zero
+                } else {
+                    devList
+                }
+                if placement.LlamaChoosesDevices {
+                    mParams.n_gpu_layers = placement.RequestedGpuLayers
+                } else if placement.UsesGpu {
                     mParams.n_gpu_layers = placement.RequestedGpuLayers
                 } else {
                     mParams.n_gpu_layers = 0

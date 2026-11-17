@@ -498,7 +498,12 @@ public shared class LlamaCppInterop {
     // True when a loaded ggml backend exposes a GPU device (llama_supports_gpu_offload also counts RPC).
     public func HasGpuDevice() bool {
         EnsureBackendInitialized()
-        for device in LlamaRuntime.Devices() {
+        let devices = LlamaRuntime.Devices()
+        if devices.Length == 0 {
+            // The ggml device registry is not queryable (backends linked into a system libllama).
+            return LlamaCppInterop.llama_supports_gpu_offload() != uint8(0)
+        }
+        for device in devices {
             if device.IsGpu {
                 return true
             }

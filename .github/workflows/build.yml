@@ -121,7 +121,7 @@ jobs:
           $rid = if ($IsWindows) { 'win-x64' } elseif ($IsLinux) { 'linux-x64' } else { '' }
           if ($rid -ne '' -and [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'X64') {
             $module = if ($IsWindows) { 'ggml-vulkan.dll' } else { 'libggml-vulkan.so' }
-            $found = Get-ChildItem -Recurse -File ./tool -Filter $module |
+            $found = Get-ChildItem -Recurse -File -Force ./tool -Filter $module |
               Where-Object { $_.FullName.Replace('\', '/') -like "*/runtimes/$rid/native/$module" }
             if (-not $found) { Write-Error "the installed tool has no runtimes/$rid/native/$module"; exit 1 }
             ./tool/cider-server --list-devices
