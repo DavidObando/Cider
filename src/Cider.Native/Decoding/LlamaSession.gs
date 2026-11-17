@@ -52,6 +52,7 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     private let syncRoot object = Object()
     private let modelPath string
     private let gpuLayers int32
+    private let placement LlamaPlacement
     private let batchSize int32
     private var modelPtr nint = IntPtr.Zero
     private var ctxPtr nint = IntPtr.Zero
@@ -72,7 +73,8 @@ public class LlamaSession : IDecodingEngine, IDisposable {
         nCtx uint32 = 4096U,
         nBatch uint32 = 512U,
         nThreads int32 = 0,
-        modelsRoot string? = nil
+        modelsRoot string? = nil,
+        device LlamaDeviceOptions? = nil
     ) {
         if !LlamaCppInterop.IsAvailable() {
             throw InvalidOperationException("libllama native library is not available on this machine")
@@ -85,7 +87,6 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             )
         }
         modelPath = validPath
-        gpuLayers = nGpuLayers
         batchSize = if nBatch > 0U {
             int32(nBatch)
         } else {
@@ -93,20 +94,6 @@ public class LlamaSession : IDecodingEngine, IDisposable {
         }
 
         LlamaCppInterop.EnsureBackendInitialized()
-
-        var mParams = LlamaCppInterop.llama_model_default_params()
-        mParams.n_gpu_layers = nGpuLayers
-        let pathPtr = Marshal.StringToCoTaskMemUTF8(validPath)
-        var loadedModel nint = IntPtr.Zero
-        try {
-            loadedModel = LlamaCppInterop.llama_model_load_from_file(pathPtr, mParams)
-        } finally {
-            Marshal.FreeCoTaskMem(pathPtr)
-        }
-        if loadedModel == IntPtr.Zero {
-            throw InvalidOperationException("llama_model_load_from_file failed for '$validPath'")
-        }
-        modelPtr = loadedModel
 
         var cParams = LlamaCppInterop.llama_context_default_params()
         cParams.n_ctx = if nCtx > 0U {
@@ -122,17 +109,18 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             cParams.n_threads = nThreads
             cParams.n_threads_batch = nThreads
         }
-        if nGpuLayers == 0 {
-            cParams.offload_kqv = uint8(0)
-            cParams.op_offload = uint8(0)
-        }
-        let createdCtx = LlamaCppInterop.llama_init_from_model(loadedModel, cParams)
-        if createdCtx == IntPtr.Zero {
-            LlamaCppInterop.llama_model_free(loadedModel)
-            modelPtr = IntPtr.Zero
-            throw InvalidOperationException("llama_init_from_model failed for '$validPath'")
-        }
+        let options = device ?? LlamaDeviceOptions.Auto(nGpuLayers)
+        let loaded = LlamaLoadedModel.Load(validPath, options, cParams)
+        let loadedModel = loaded.Model
+        let createdCtx = loaded.Context
+        modelPtr = loadedModel
         ctxPtr = createdCtx
+        placement = loaded.Placement
+        gpuLayers = if placement.UsesGpu {
+            options.GpuLayers
+        } else {
+            0
+        }
         memPtr = LlamaCppInterop.llama_get_memory(createdCtx)
         this.nCtx = int32(LlamaCppInterop.llama_n_ctx(createdCtx))
         vocabulary = LlamaVocabulary(LlamaCppInterop.llama_model_get_vocab(loadedModel))
@@ -151,7 +139,8 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             nCtx uint32 = 4096U,
             nBatch uint32 = 512U,
             nThreads int32 = 0,
-            modelsRoot string? = nil
+            modelsRoot string? = nil,
+            device LlamaDeviceOptions? = nil
         ) LlamaSession? {
             if !LlamaCppInterop.IsAvailable() {
                 return nil
@@ -160,7 +149,7 @@ public class LlamaSession : IDecodingEngine, IDisposable {
                 return nil
             }
             try {
-                return LlamaSession(modelOrPath, nGpuLayers, nCtx, nBatch, nThreads, modelsRoot)
+                return LlamaSession(modelOrPath, nGpuLayers, nCtx, nBatch, nThreads, modelsRoot, device)
             } catch (Exception) {
                 return nil
             }
@@ -172,17 +161,18 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     public prop VocabSize int32 -> nVocab
     public prop ContextSize int32 -> nCtx
     public prop Position int32 -> position
+    // GPU layers in effect: the requested count when the model was offloaded, 0 on the CPU.
     public prop NGpuLayers int32 -> gpuLayers
+
+    // Devices the model was placed on, and why it fell back to the CPU if it did.
+    public prop Placement LlamaPlacement -> placement
 
     // Hybrid and recurrent models cannot truncate their state; rewind them with CaptureState/RestoreState.
     public prop IsHybridOrRecurrent bool -> recurrent
     public prop SupportsTruncation bool -> !recurrent
 
-    public prop BackendName string -> if gpuLayers != 0 && LlamaCppInterop.HasGpuDevice() {
-        "llamacpp-gpu"
-    } else {
-        "llamacpp-cpu"
-    }
+    // "llamacpp-cpu", "llamacpp-metal", "llamacpp-vulkan", "llamacpp-cuda", ...
+    public prop BackendName string -> "llamacpp-${placement.BackendLabel}"
 
     public func GetVocabSize() int32 -> nVocab
 

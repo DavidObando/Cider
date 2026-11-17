@@ -1,6 +1,6 @@
 # Cider.Native
 
-**In-process GGUF v3 weight loader, selective $K$-row LM-head engine, and `libllama` Metal/CPU backend for [`Cider.NET`](https://www.nuget.org/packages/Cider.NET/).**
+**In-process GGUF v3 weight loader, selective $K$-row LM-head engine, and `libllama` CPU/GPU (Metal, Vulkan, CUDA) backend for [`Cider.NET`](https://www.nuget.org/packages/Cider.NET/).**
 
 `Cider.Native` runs System One decisions (`Choice`, `Score`, `Noul`) directly in-process from `.gguf` files or local Ollama model blobs (`~/.ollama/models/blobs/`) without requiring an external inference server.
 
@@ -12,7 +12,7 @@ dotnet add package Cider.Native
 
 ## Key Components
 
-- **`LlamaCppBackend`**: Direct `@DllImport("llama")` P/Invoke backend supporting Apple Metal 4 GPU offload (`nGpuLayers = -1`) and CPU execution. Evaluates the shared `System + State` prefix once on `seq_id = 0` and reuses/branches prefix KV and recurrent SSM states (`llama_memory_seq_rm` / `llama_state_seq_get_data_ext`) across all question suffixes.
+- **`LlamaCppBackend`**: Direct `@DllImport("llama")` P/Invoke backend with GPU offload (Metal on Apple silicon, Vulkan on Linux and Windows x64, CUDA when you supply it; see [GPU backends](#gpu-backends)) and CPU execution. Evaluates the shared `System + State` prefix once on `seq_id = 0` and reuses/branches prefix KV and recurrent SSM states (`llama_memory_seq_rm` / `llama_state_seq_get_data_ext`) across all question suffixes.
 - **`SelectiveLmHead`**: Projects the final normalized hidden state $h_{\text{last}} \in \mathbb{R}^d$ **only** against the $K \le 255$ permitted option token rows (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`) rather than all `151,936` vocabulary rows (~`38,000×` output-head speedup).
 - **`GgufFile` & `GgufTokenizer`**: Zero-dependency memory-mapped GGUF v2/v3 parser and byte-level BPE tokenizer with Qwen ChatML special-token support.
 - **`Qwen3ManagedBackend`**: Pure managed G# GGUF execution backend powered by `SelectiveLmHead`.
@@ -60,6 +60,66 @@ let result = gen.Run(session.Tokenize(prompt, false, true), GenerationOptions(),
 })
 Console.WriteLine(result.Text)
 ```
+
+## GPU backends
+
+`Cider.Native.Runtime.<rid>` bundles the official llama.cpp `b12110` release libraries. llama.cpp loads each
+backend module it finds next to `libllama` at startup and skips any whose driver is missing, so one package
+runs on the CPU everywhere and on the GPU where it can:
+
+| RID | Bundled backends |
+| --- | --- |
+| `linux-x64`, `win-x64` | CPU (runtime-selected AVX/AVX2/AVX-512 variants), Vulkan (NVIDIA, AMD and Intel GPUs; needs the GPU driver's Vulkan loader, `libvulkan.so.1` / `vulkan-1.dll`) |
+| `osx-arm64` | CPU, Metal, BLAS (Accelerate) |
+| `osx-x64` | CPU, BLAS (llama.cpp publishes no Metal build for Intel Macs) |
+| `linux-arm64`, `win-arm64` | CPU |
+
+### Choosing a device
+
+`LlamaCppBackend`, `LlamaSession` (and so `TokenGenerator`) take `nGpuLayers` and an optional
+`device: LlamaDeviceOptions`:
+
+```gsharp
+// Default: offload every layer to the best GPU (discrete before integrated; CUDA before Metal/ROCm
+// before Vulkan for the same card), otherwise run on the CPU and say why.
+using let auto = LlamaSession(path, nGpuLayers: -1)
+Console.WriteLine(auto.Placement.Describe())   // "vulkan on Vulkan1 (NVIDIA GeForce RTX 4060 Laptop GPU), gpu layers all"
+
+using let cpu = LlamaSession(path, device: LlamaDeviceOptions.Cpu())
+using let vk = LlamaCppBackend(path, device: LlamaDeviceOptions.Gpu("vulkan"))
+using let one = LlamaSession(path, device: LlamaDeviceOptions.Gpu("Vulkan1", gpuLayers: 20, requireGpu: true))
+```
+
+- `LlamaDeviceOptions.Backend`: `auto`, `cpu`, or a ggml backend name (`vulkan`, `cuda`, `metal`, ...).
+  `Device`: ggml device names, comma-separated (`Vulkan1`, `CUDA0,CUDA1`). `GpuLayers`: `-1` all, `0` none.
+  `RequireGpu`: throw instead of falling back to the CPU.
+- With the defaults, the `CIDER_LLAMA_BACKEND` and `CIDER_LLAMA_DEVICE` environment variables choose instead
+  (for example `CIDER_LLAMA_BACKEND=cpu`).
+- `Placement` (on both classes) reports the devices the model was given and `FallbackReason` when a GPU was
+  requested but the model runs on the CPU (no GPU device, an unknown backend or device, or a GPU load that
+  failed and was retried on the CPU). Cider also writes each fallback reason to stderr once per process
+  (`CIDER_LLAMA_QUIET=1` silences it). `BackendName` / `Name()` report `llamacpp-cpu`, `llamacpp-vulkan`,
+  `llamacpp-cuda` or `llamacpp-metal`.
+- `LlamaRuntime.Devices()`, `RegisteredBackends()`, `BackendLoadErrors()` and `Describe()` show what the
+  process loaded, and why a bundled GPU module did not load. `cider-server --list-devices` prints the same.
+
+### CUDA
+
+CUDA is not bundled: llama.cpp's `ggml-cuda` module is 160-600 MB and needs NVIDIA's cuBLAS (another
+~870 MB), which would exceed NuGet's package size limit and repeat in the `Cider.Server` tool. On NVIDIA
+GPUs the bundled Vulkan backend works without the CUDA toolkit. To use CUDA, take the module and runtime
+from the **same llama.cpp release** (`b12110`; modules from other builds, such as Ollama's, fail with
+undefined symbols) and point `GGML_BACKEND_PATH` at the module:
+
+- Linux x64: from `llama-b12110-bin-ubuntu-cuda-12.8-x64.tar.gz` take `libggml-cuda.so`; from
+  `cudart-llama-b12110-bin-ubuntu-cuda-12.8-x64.tar.gz` (or an installed CUDA 12 toolkit) put
+  `libcudart.so.12`, `libcublas.so.12` and `libcublasLt.so.12` on `LD_LIBRARY_PATH`. Then
+  `GGML_BACKEND_PATH=/path/to/libggml-cuda.so`.
+- Windows x64: from `llama-b12110-bin-win-cuda-13.4-x64.zip` (or `-cuda-12.4-`) take `ggml-cuda.dll`, and
+  from the matching `cudart-llama-bin-win-cuda-*-x64.zip` put the `cudart64_*.dll`, `cublas64_*.dll` and
+  `cublasLt64_*.dll` files on `PATH`. Then `GGML_BACKEND_PATH=C:\path\to\ggml-cuda.dll`.
+
+The CUDA and Vulkan devices of one card are then both listed; `auto` prefers CUDA.
 
 ## License
 

@@ -8,6 +8,7 @@ import System.Diagnostics
 // Measures the generation APIs in Cider.Native: per-token sampling overhead, snapshot/rollback cost
 // (seq_rm truncation vs state copy) at several sequence lengths, and end-to-end generation.
 // Run: dotnet run --project bench/Cider.Bench -c Release -- --decoding <model.gguf> [--gpu-layers N]
+//      [--llama-backend auto|cpu|vulkan|cuda|metal] [--llama-device Vulkan1]
 public shared class DecodingBench {
     private func Us(ticks int64) float64 -> float64(ticks) * 1000000.0 / float64(Stopwatch.Frequency)
 
@@ -51,13 +52,15 @@ public shared class DecodingBench {
         return list.GetRange(0, count).ToArray()
     }
 
-    public func Run(modelPath string, gpuLayers int32) {
+    public func Run(modelPath string, device LlamaDeviceOptions) {
         Console.WriteLine("## Decoding APIs (sampler, grammar, snapshot/rollback, generation)")
         Console.WriteLine()
-        using let session = LlamaSession(modelPath, nGpuLayers: gpuLayers, nCtx: 2048U, nBatch: 512U)
+        using let session = LlamaSession(modelPath, nGpuLayers: device.GpuLayers, nCtx: 2048U, nBatch: 512U, device: device)
         Console.WriteLine(
-            "- Model: `${System.IO.Path.GetFileName(modelPath)}`, vocab ${session.VocabSize}, n_ctx ${session.ContextSize}, backend `${session.BackendName}`, gpu layers $gpuLayers, cores ${Environment.ProcessorCount}"
+            "- Model: `${System.IO.Path.GetFileName(modelPath)}`, vocab ${session.VocabSize}, n_ctx ${session.ContextSize}, backend `${session.BackendName}`, gpu layers ${device.GpuLayers}, cores ${Environment.ProcessorCount}"
         )
+        Console.WriteLine("- Placement: ${session.Placement.Describe()}")
+        Console.WriteLine("- Native runtime: `${LlamaRuntime.NativeDirectory()}`")
         Console.WriteLine()
 
         // --- 1. Per-token sampling overhead on real logits -------------------------------------

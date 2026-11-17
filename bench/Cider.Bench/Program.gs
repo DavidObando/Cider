@@ -140,6 +140,8 @@ func Main(args[]string) {
     var runAllModels = false
     var decodingModel = ""
     var decodingGpuLayers = 0
+    var decodingBackend = "auto"
+    var decodingDevice string? = nil
 
     for i in 0 ... args.Length {
         let arg = args[i]
@@ -147,6 +149,10 @@ func Main(args[]string) {
             decodingModel = args[i + 1]
         } else if arg == "--gpu-layers" && i + 1 < args.Length {
             decodingGpuLayers = Int32.Parse(args[i + 1])
+        } else if arg == "--llama-backend" && i + 1 < args.Length {
+            decodingBackend = args[i + 1]
+        } else if arg == "--llama-device" && i + 1 < args.Length {
+            decodingDevice = args[i + 1]
         } else if arg == "--skip-live" || arg == "--micro-only" {
             skipLive = true
         } else if arg == "--native" {
@@ -157,7 +163,11 @@ func Main(args[]string) {
     }
 
     if decodingModel.Length > 0 {
-        DecodingBench.Run(decodingModel, decodingGpuLayers)
+        let device = LlamaDeviceOptions()
+        device.Backend = decodingBackend
+        device.Device = decodingDevice
+        device.GpuLayers = decodingGpuLayers
+        DecodingBench.Run(decodingModel, device)
         return
     }
 
