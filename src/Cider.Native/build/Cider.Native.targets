@@ -12,4 +12,14 @@
           Visible="false" />
   </ItemGroup>
 
+  <!-- NuGet evaluates restore before package props are imported, so the PackageDownload in
+       Cider.Native.props is only seen by a later restore, if at all. Say so instead of failing at run time
+       with "libllama native library is not available". -->
+  <Target Name="CiderWarnMissingNativeRuntime"
+          BeforeTargets="Build"
+          Condition=" '$(_CiderRuntimePackWanted)' == 'true' and '$(DesignTimeBuild)' != 'true' and ('$(_CiderRuntimeNativeDir)' == '' or !Exists('$(_CiderRuntimeNativeDir)')) ">
+    <Warning Code="CIDER001"
+             Text="The native llama.cpp runtime package Cider.Native.Runtime.$(_CiderEffectiveRid) $(CiderNativeVersion) was not restored, so libllama will not be found at run time. Add &lt;PackageReference Include=&quot;Cider.Native.Runtime.$(_CiderEffectiveRid)&quot; Version=&quot;$(CiderNativeVersion)&quot; /&gt; (one per RID you deploy to) to this project, or set CiderUseBundledLlamaRuntime=false if you supply libllama yourself (CIDER_LLAMA_LIB)." />
+  </Target>
+
 </Project>

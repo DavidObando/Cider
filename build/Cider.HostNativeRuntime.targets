@@ -1,0 +1,38 @@
+<Project>
+
+  <!-- Stages the official llama.cpp runtime for the build host's RID (or $(RuntimeIdentifier)) and copies
+       it to runtimes/<rid>/native/ in the build and publish output, so an in-repo executable (Cider.Server,
+       Cider.Bench) loads the runtime this commit pins instead of an older restored package. -->
+  <PropertyGroup>
+    <_CiderHostRuntimeRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</_CiderHostRuntimeRid>
+    <_CiderHostRuntimeRid Condition="'$(_CiderHostRuntimeRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</_CiderHostRuntimeRid>
+    <_CiderHostRuntimeRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\out\host-llama-runtimes\$(MSBuildProjectName)'))</_CiderHostRuntimeRoot>
+    <_CiderHostRuntimeDir>$(_CiderHostRuntimeRoot)/$(_CiderHostRuntimeRid)</_CiderHostRuntimeDir>
+    <_CiderHostRuntimeSupportedRid>$([System.String]::Copy(';linux-x64;linux-arm64;win-x64;win-arm64;osx-x64;osx-arm64;').Contains(';$(_CiderHostRuntimeRid);'))</_CiderHostRuntimeSupportedRid>
+  </PropertyGroup>
+
+  <Target Name="CiderStageHostNativeRuntime"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(_CiderHostRuntimeSupportedRid)' == 'true'"
+          Inputs="$(MSBuildThisFileDirectory)stage-llama-runtimes.py"
+          Outputs="$(_CiderHostRuntimeDir)/.staged">
+    <Exec Command="python3 &quot;$(MSBuildThisFileDirectory)stage-llama-runtimes.py&quot; --rid $(_CiderHostRuntimeRid) --output &quot;$(_CiderHostRuntimeRoot)&quot;" />
+    <Touch Files="$(_CiderHostRuntimeDir)/.staged" AlwaysCreate="true" />
+  </Target>
+
+  <Target Name="CiderIncludeHostNativeRuntime"
+          BeforeTargets="AssignTargetPaths"
+          DependsOnTargets="CiderStageHostNativeRuntime"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(_CiderHostRuntimeSupportedRid)' == 'true'">
+    <ItemGroup>
+      <_CiderHostNativeFile Include="$(_CiderHostRuntimeDir)/*"
+                            Exclude="$(_CiderHostRuntimeDir)/.staged" />
+      <None Include="@(_CiderHostNativeFile)"
+            Link="runtimes/$(_CiderHostRuntimeRid)/native/%(_CiderHostNativeFile.Filename)%(_CiderHostNativeFile.Extension)"
+            CopyToOutputDirectory="PreserveNewest"
+            CopyToPublishDirectory="PreserveNewest"
+            Pack="false"
+            Visible="false" />
+    </ItemGroup>
+  </Target>
+
+</Project>

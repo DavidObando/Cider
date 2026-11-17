@@ -11,6 +11,7 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -29,6 +30,18 @@ RUNTIME_PACKAGES = tuple(f"Cider.Native.Runtime.{rid}" for rid in RIDS)
 SDK_PACKAGES = ("Cider.NET", "Cider.Native", "Cider.Server")
 PACKAGES = (*RUNTIME_PACKAGES, *SDK_PACKAGES)
 SYMBOL_PACKAGES = ("Cider.NET", "Cider.Native", "Cider.Server")
+
+
+def load_required_runtime_files() -> dict[str, tuple[str, ...]]:
+    """The per-RID file list stage-llama-runtimes.py enforces, so verify and staging cannot drift."""
+    path = Path(__file__).with_name("stage-llama-runtimes.py")
+    spec = importlib.util.spec_from_file_location("stage_llama_runtimes", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.REQUIRED_FILES
+
+
+REQUIRED_RUNTIME_FILES = load_required_runtime_files()
 NUGET_SOURCE = "https://api.nuget.org/v3/index.json"
 FLAT_CONTAINER = "https://api.nuget.org/v3-flatcontainer"
 
@@ -126,6 +139,9 @@ def check_package_metadata(nupkg: Path, package_id: str, version: str) -> list[s
         native_entries = [e for e in entries if e.startswith(prefix) and not e.endswith("/")]
         if not native_entries:
             errors.append(f"{nupkg.name}: contains no native libraries under {prefix}")
+        for required in REQUIRED_RUNTIME_FILES.get(rid, ()):
+            if prefix + required not in entries:
+                errors.append(f"{nupkg.name}: missing {prefix}{required}")
 
     if package_id == "Cider.Server":
         for rid in RIDS:
@@ -137,6 +153,9 @@ def check_package_metadata(nupkg: Path, package_id: str, version: str) -> list[s
             prefix = f"tools/net10.0/any/runtimes/{rid}/native/"
             if prefix + runtime_file not in entries:
                 errors.append(f"{nupkg.name}: missing bundled native runtime {prefix}{runtime_file}")
+            for required in REQUIRED_RUNTIME_FILES.get(rid, ()):
+                if prefix + required not in entries:
+                    errors.append(f"{nupkg.name}: missing bundled native runtime {prefix}{required}")
 
     return errors
 
