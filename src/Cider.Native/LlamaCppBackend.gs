@@ -100,8 +100,8 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         vocabPtr = LlamaCppInterop.llama_model_get_vocab(loadedModel)
         memPtr = LlamaCppInterop.llama_get_memory(createdCtx)
         nVocab = LlamaCppInterop.llama_vocab_n_tokens(vocabPtr)
-        isHybridOrRecurrent = LlamaCppInterop.llama_model_is_hybrid(loadedModel) ||
-            LlamaCppInterop.llama_model_is_recurrent(loadedModel)
+        isHybridOrRecurrent = LlamaCppInterop.llama_model_is_hybrid(loadedModel) != uint8(0) ||
+            LlamaCppInterop.llama_model_is_recurrent(loadedModel) != uint8(0)
 
         if nVocab > 0 {
             vocabLogits = [nVocab]float32
@@ -162,67 +162,7 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
     // Tokenizes UTF-8 text into model vocabulary token IDs using llama_tokenize.
     public func Tokenize(text string, addSpecial bool = false, parseSpecial bool = true)[]int32 {
         EnsureNotDisposed()
-        if text.Length == 0 && !addSpecial {
-            return []int32{}
-        }
-
-        let utf8Bytes = Encoding.UTF8.GetBytes(text)
-        let byteLen = utf8Bytes.Length
-        let allocBytes = if byteLen > 0 {
-            byteLen
-        } else {
-            1
-        }
-        let textPtr = Marshal.AllocHGlobal(allocBytes)
-
-        try {
-            if byteLen > 0 {
-                Marshal.Copy(utf8Bytes, 0, textPtr, byteLen)
-            } else {
-                Marshal.WriteByte(textPtr, 0, uint8(0))
-            }
-
-            var maxTokens = byteLen + 16
-            var tokensPtr = Marshal.AllocHGlobal(maxTokens * 4)
-            try {
-                var n = LlamaCppInterop.llama_tokenize(
-                    vocabPtr,
-                    textPtr,
-                    byteLen,
-                    tokensPtr,
-                    maxTokens,
-                    addSpecial,
-                    parseSpecial
-                )
-
-                if n < 0 && n != Int32.MinValue {
-                    maxTokens = -n
-                    Marshal.FreeHGlobal(tokensPtr)
-                    tokensPtr = Marshal.AllocHGlobal(maxTokens * 4)
-                    n = LlamaCppInterop.llama_tokenize(
-                        vocabPtr,
-                        textPtr,
-                        byteLen,
-                        tokensPtr,
-                        maxTokens,
-                        addSpecial,
-                        parseSpecial
-                    )
-                }
-
-                if n <= 0 {
-                    return []int32{}
-                }
-
-                let result = [n]int32
-                Marshal.Copy(tokensPtr, result, 0, n)
-                return result
-            } finally {
-                Marshal.FreeHGlobal(tokensPtr)
-            }
-        } finally {
-            Marshal.FreeHGlobal(textPtr)
-        }
+        return LlamaVocabulary(vocabPtr).Tokenize(text, addSpecial, parseSpecial)
     }
 
     // Resolves a single-token option label (e.g. "A", "B", "0", "1") to its vocabulary token ID.
@@ -327,7 +267,7 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                     if b > 0 {
                         if !isHybridOrRecurrent {
                             let rmOk = if memPtr != IntPtr.Zero {
-                                LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, prefixLen, -1)
+                                LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, prefixLen, -1) != uint8(0)
                             } else {
                                 false
                             }

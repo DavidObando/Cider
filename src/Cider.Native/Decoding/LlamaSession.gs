@@ -1,0 +1,373 @@
+package Cider.Native
+
+import Cider
+import System
+import System.IO
+import System.Runtime.InteropServices
+
+// A host copy of one sequence's KV/recurrent state at a position.
+public class SequenceState {
+    public let Position int32
+    public let Data[]uint8
+
+    public init(position int32, data[]uint8) {
+        Position = position
+        Data = data
+    }
+
+    public prop SizeBytes int64 -> int64(Data.Length)
+}
+
+// What a token generator needs from a model: evaluate tokens, expose the next-token logits, rewind
+// the sequence, and render token bytes. LlamaSession implements it over libllama.
+public interface IDecodingEngine {
+    func GetVocabSize() int32;
+
+    // Number of tokens held in the sequence (the next token is evaluated at this position).
+    func GetPosition() int32;
+
+    // Logits for the token after the last evaluated one. Valid until the next Evaluate or rewind.
+    func GetLogits()[]float32;
+
+    // Appends tokens to the sequence and computes the logits after the last one.
+    func Evaluate(tokens[]int32);
+
+    // Drops positions [position, end). Returns false when the model cannot truncate (recurrent state).
+    func TruncateTo(position int32) bool;
+
+    func CaptureState() SequenceState;
+
+    func RestoreState(state SequenceState);
+
+    func TokenBytes(token int32)[]uint8;
+
+    func IsEndOfGeneration(token int32) bool;
+}
+
+// One libllama model + context driving a single sequence (seq_id 0) for token-by-token generation.
+// Unlike LlamaCppBackend (single-pass scoring), a session keeps its KV cache between calls and
+// supports rewinding it, either by truncation (llama_memory_seq_rm, pure-attention models) or by a
+// host copy of the sequence state (llama_state_seq_get/set_data, any model).
+public class LlamaSession : IDecodingEngine, IDisposable {
+    private let syncRoot object = Object()
+    private let modelPath string
+    private let gpuLayers int32
+    private let batchSize int32
+    private var modelPtr nint = IntPtr.Zero
+    private var ctxPtr nint = IntPtr.Zero
+    private var memPtr nint = IntPtr.Zero
+    private var batch LlamaBatch
+    private let vocabulary LlamaVocabulary
+    private let nVocab int32
+    private let nCtx int32
+    private let recurrent bool
+    private let logits[]float32
+    private var position int32 = 0
+    private var logitsValid bool = false
+    private var disposed bool = false
+
+    public init(
+        modelOrPath string,
+        nGpuLayers int32 = -1,
+        nCtx uint32 = 4096U,
+        nBatch uint32 = 512U,
+        nThreads int32 = 0,
+        modelsRoot string? = nil
+    ) {
+        if !LlamaCppInterop.IsAvailable() {
+            throw InvalidOperationException("libllama native library is not available on this machine")
+        }
+        let resolved = OllamaBlobResolver.TryResolveGgufPath(modelOrPath, modelsRoot)
+        guard let validPath = resolved else {
+            throw FileNotFoundException(
+                "Could not resolve GGUF file or Ollama model blob for '$modelOrPath'",
+                modelOrPath
+            )
+        }
+        modelPath = validPath
+        gpuLayers = nGpuLayers
+        batchSize = if nBatch > 0U {
+            int32(nBatch)
+        } else {
+            512
+        }
+
+        LlamaCppInterop.EnsureBackendInitialized()
+
+        var mParams = LlamaCppInterop.llama_model_default_params()
+        mParams.n_gpu_layers = nGpuLayers
+        let pathPtr = Marshal.StringToCoTaskMemUTF8(validPath)
+        var loadedModel nint = IntPtr.Zero
+        try {
+            loadedModel = LlamaCppInterop.llama_model_load_from_file(pathPtr, mParams)
+        } finally {
+            Marshal.FreeCoTaskMem(pathPtr)
+        }
+        if loadedModel == IntPtr.Zero {
+            throw InvalidOperationException("llama_model_load_from_file failed for '$validPath'")
+        }
+        modelPtr = loadedModel
+
+        var cParams = LlamaCppInterop.llama_context_default_params()
+        cParams.n_ctx = if nCtx > 0U {
+            nCtx
+        } else {
+            4096U
+        }
+        cParams.n_batch = uint32(batchSize)
+        cParams.n_ubatch = uint32(batchSize)
+        cParams.n_seq_max = 1U
+        cParams.no_perf = uint8(1)
+        if nThreads > 0 {
+            cParams.n_threads = nThreads
+            cParams.n_threads_batch = nThreads
+        }
+        if nGpuLayers == 0 {
+            cParams.offload_kqv = uint8(0)
+            cParams.op_offload = uint8(0)
+        }
+        let createdCtx = LlamaCppInterop.llama_init_from_model(loadedModel, cParams)
+        if createdCtx == IntPtr.Zero {
+            LlamaCppInterop.llama_model_free(loadedModel)
+            modelPtr = IntPtr.Zero
+            throw InvalidOperationException("llama_init_from_model failed for '$validPath'")
+        }
+        ctxPtr = createdCtx
+        memPtr = LlamaCppInterop.llama_get_memory(createdCtx)
+        this.nCtx = int32(LlamaCppInterop.llama_n_ctx(createdCtx))
+        vocabulary = LlamaVocabulary(LlamaCppInterop.llama_model_get_vocab(loadedModel))
+        nVocab = vocabulary.Count
+        recurrent = LlamaCppInterop.llama_model_is_hybrid(loadedModel) != uint8(0) ||
+            LlamaCppInterop.llama_model_is_recurrent(loadedModel) != uint8(0)
+        logits = [nVocab]float32
+        batch = LlamaCppInterop.llama_batch_init(batchSize, 0, 1)
+    }
+
+    shared {
+        // Returns nil instead of throwing when libllama or the model is unavailable.
+        public func TryCreate(
+            modelOrPath string,
+            nGpuLayers int32 = -1,
+            nCtx uint32 = 4096U,
+            nBatch uint32 = 512U,
+            nThreads int32 = 0,
+            modelsRoot string? = nil
+        ) LlamaSession? {
+            if !LlamaCppInterop.IsAvailable() {
+                return nil
+            }
+            if OllamaBlobResolver.TryResolveGgufPath(modelOrPath, modelsRoot) == nil {
+                return nil
+            }
+            try {
+                return LlamaSession(modelOrPath, nGpuLayers, nCtx, nBatch, nThreads, modelsRoot)
+            } catch (Exception) {
+                return nil
+            }
+        }
+    }
+
+    public prop ModelPath string -> modelPath
+    public prop Vocabulary LlamaVocabulary -> vocabulary
+    public prop VocabSize int32 -> nVocab
+    public prop ContextSize int32 -> nCtx
+    public prop Position int32 -> position
+    public prop NGpuLayers int32 -> gpuLayers
+
+    // Hybrid and recurrent models cannot truncate their state; rewind them with CaptureState/RestoreState.
+    public prop IsHybridOrRecurrent bool -> recurrent
+    public prop SupportsTruncation bool -> !recurrent
+
+    public prop BackendName string -> if gpuLayers != 0 && LlamaCppInterop.HasGpuDevice() {
+        "llamacpp-gpu"
+    } else {
+        "llamacpp-cpu"
+    }
+
+    public func GetVocabSize() int32 -> nVocab
+
+    public func GetPosition() int32 -> position
+
+    public func GetLogits()[]float32 {
+        if !logitsValid {
+            throw InvalidOperationException(
+                "No logits: evaluate at least one token after creating or rewinding the session"
+            )
+        }
+        return logits
+    }
+
+    public prop HasLogits bool -> logitsValid
+
+    public func Tokenize(text string, addSpecial bool = false, parseSpecial bool = true)[]int32 ->
+    vocabulary.Tokenize(text, addSpecial, parseSpecial)
+
+    public func TokenToPiece(token int32, special bool = false)[]uint8 -> vocabulary.TokenToPiece(token, special)
+
+    public func Detokenize(tokens[]int32, removeSpecial bool = false, unparseSpecial bool = false) string ->
+    vocabulary.Detokenize(tokens, removeSpecial, unparseSpecial)
+
+    public func TokenBytes(token int32)[]uint8 -> vocabulary.TokenToPiece(token, false)
+
+    public func IsEndOfGeneration(token int32) bool -> vocabulary.IsEndOfGeneration(token)
+
+    // Creates a sampler bound to this session's vocabulary (needed for grammars).
+    public func CreateSampler(options SamplingOptions) LlamaSampler -> LlamaSampler(options, nVocab, vocabulary.Handle)
+
+    public func Evaluate(tokens[]int32) {
+        lock syncRoot {
+            EnsureNotDisposed()
+            let total = tokens.Length
+            if total == 0 {
+                return
+            }
+            if position + total > nCtx {
+                throw InvalidOperationException("Context overflow: ${position + total} tokens exceed n_ctx=$nCtx")
+            }
+            var offset = 0
+            while offset < total {
+                let chunkLen = Math.Min(total - offset, batchSize)
+                let isFinal = offset + chunkLen == total
+                batch.n_tokens = chunkLen
+                for i in 0 ... chunkLen {
+                    Marshal.WriteInt32(batch.token, i * 4, tokens[offset + i])
+                    Marshal.WriteInt32(batch.pos, i * 4, position + offset + i)
+                    Marshal.WriteInt32(batch.n_seq_id, i * 4, 1)
+                    Marshal.WriteInt32(Marshal.ReadIntPtr(batch.seq_id, i * IntPtr.Size), 0, 0)
+                    Marshal.WriteByte(
+                        batch.logits,
+                        i,
+                        if isFinal && i == chunkLen - 1 {
+                            uint8(1)
+                        } else {
+                            uint8(0)
+                        }
+                    )
+                }
+                let status = LlamaCppInterop.llama_decode(ctxPtr, batch)
+                if status != 0 {
+                    logitsValid = false
+                    throw InvalidOperationException("llama_decode failed with code $status at pos ${position + offset}")
+                }
+                offset = offset + chunkLen
+            }
+            position = position + total
+            let ptr = LlamaCppInterop.llama_get_logits_ith(ctxPtr, -1)
+            if ptr == IntPtr.Zero {
+                logitsValid = false
+                throw InvalidOperationException("llama_get_logits_ith returned null")
+            }
+            Marshal.Copy(ptr, logits, 0, nVocab)
+            logitsValid = true
+        }
+    }
+
+    // Drops positions [newPosition, end) with llama_memory_seq_rm. O(1) in the number of kept tokens.
+    public func TruncateTo(newPosition int32) bool {
+        lock syncRoot {
+            EnsureNotDisposed()
+            if newPosition < 0 || newPosition > position {
+                throw ArgumentOutOfRangeException("newPosition", "must be in [0, $position]")
+            }
+            if newPosition == position {
+                return true
+            }
+            if LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, newPosition, -1) == uint8(0) {
+                return false
+            }
+            position = newPosition
+            logitsValid = false
+            return true
+        }
+    }
+
+    // Copies the whole sequence state (KV cache or recurrent state) to host memory.
+    public func CaptureState() SequenceState {
+        lock syncRoot {
+            EnsureNotDisposed()
+            let flags = LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
+            let size = LlamaCppInterop.llama_state_seq_get_size_ext(ctxPtr, 0, flags)
+            let data = GC.AllocateUninitializedArray[uint8](int32(size), pinned: true)
+            if size > nuint(0) {
+                let written = LlamaCppInterop.llama_state_seq_get_data_ext(
+                    ctxPtr,
+                    Marshal.UnsafeAddrOfPinnedArrayElement(data, 0),
+                    size,
+                    0,
+                    flags
+                )
+                if written != size {
+                    throw InvalidOperationException("llama_state_seq_get_data_ext wrote $written of $size bytes")
+                }
+            }
+            return SequenceState(position, data)
+        }
+    }
+
+    public func RestoreState(state SequenceState) {
+        lock syncRoot {
+            EnsureNotDisposed()
+            LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, -1, -1)
+            position = 0
+            logitsValid = false
+            if state.Data.Length == 0 {
+                return
+            }
+            let handle = GCHandle.Alloc(state.Data, GCHandleType.Pinned)
+            try {
+                let read = LlamaCppInterop.llama_state_seq_set_data_ext(
+                    ctxPtr,
+                    handle.AddrOfPinnedObject(),
+                    nuint(state.Data.Length),
+                    0,
+                    LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
+                )
+                if read == nuint(0) {
+                    throw InvalidOperationException("llama_state_seq_set_data_ext rejected the state")
+                }
+            } finally {
+                handle.Free()
+            }
+            position = state.Position
+        }
+    }
+
+    // Empties the sequence.
+    public func Clear() {
+        lock syncRoot {
+            EnsureNotDisposed()
+            LlamaCppInterop.llama_memory_clear(memPtr, false)
+            position = 0
+            logitsValid = false
+        }
+    }
+
+    private func EnsureNotDisposed() {
+        if disposed {
+            throw ObjectDisposedException("LlamaSession")
+        }
+    }
+
+    public func (IDisposable) Dispose() {
+        Dispose()
+    }
+
+    public func Dispose() {
+        lock syncRoot {
+            if disposed {
+                return
+            }
+            disposed = true
+            LlamaCppInterop.llama_batch_free(batch)
+            if ctxPtr != IntPtr.Zero {
+                LlamaCppInterop.llama_free(ctxPtr)
+                ctxPtr = IntPtr.Zero
+            }
+            if modelPtr != IntPtr.Zero {
+                LlamaCppInterop.llama_model_free(modelPtr)
+                modelPtr = IntPtr.Zero
+            }
+            memPtr = IntPtr.Zero
+        }
+    }
+}

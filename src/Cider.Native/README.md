@@ -16,6 +16,11 @@ dotnet add package Cider.Native
 - **`SelectiveLmHead`**: Projects the final normalized hidden state $h_{\text{last}} \in \mathbb{R}^d$ **only** against the $K \le 255$ permitted option token rows (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`) rather than all `151,936` vocabulary rows (~`38,000×` output-head speedup).
 - **`GgufFile` & `GgufTokenizer`**: Zero-dependency memory-mapped GGUF v2/v3 parser and byte-level BPE tokenizer with Qwen ChatML special-token support.
 - **`Qwen3ManagedBackend`**: Pure managed G# GGUF execution backend powered by `SelectiveLmHead`.
+- **`LlamaSession` / `LlamaSampler` / `TokenGenerator`**: In-process token generation for constrained and checked decoding:
+  - llama.cpp sampler chains (greedy, temperature, top-k, top-p, min-p, seed), GBNF grammars and a `TokenMask` (allow, deny, bias) applied before sampling.
+  - Tokenize and detokenize, with partial-UTF-8-safe streaming (`Utf8PieceDecoder`).
+  - KV snapshot and rollback (`seq_rm` truncation or a state copy).
+  - A streaming loop whose per-step callback can stop, roll back to a checkpoint, or change the mask.
 
 ## Quick Start (G#)
 
@@ -35,6 +40,25 @@ let pRefund = client.DecideNoul(
     "Is this purchase eligible for a return?"
 )
 Console.WriteLine("P(eligible) = $pRefund")
+```
+
+## Generation Quick Start (G#)
+
+```gsharp
+using let session = LlamaSession("/models/qwen3-0.6b.gguf", nGpuLayers: -1)
+using let sampler = session.CreateSampler(
+    SamplingOptions.Greedy().WithGrammar("root ::= \"let \" [a-z]+ \" = \" [0-9]+ \"\\n\"")
+)
+let gen = TokenGenerator(session, sampler)
+var lineStart GenerationCheckpoint? = nil
+let result = gen.Run(session.Tokenize(prompt, false, true), GenerationOptions(), step -> {
+    if step.TextDelta.Contains("\n") {
+        // Statement boundary: check the prefix, then keep it (checkpoint) or roll back and ban.
+        lineStart = step.Generator.Checkpoint()
+    }
+    StepAction.Continue
+})
+Console.WriteLine(result.Text)
 ```
 
 ## License
