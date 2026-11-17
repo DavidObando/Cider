@@ -86,6 +86,32 @@ public struct LlamaBatch {
     public var logits nint
 }
 
+// Sequential C struct matching struct llama_token_data in llama.h (0.9.0, 12 bytes).
+@StructLayout(LayoutKind.Sequential)
+public struct LlamaTokenData {
+    public var id int32
+    public var logit float32
+    public var p float32
+}
+
+// Sequential C struct matching struct llama_token_data_array in llama.h (0.9.0, 64-bit, 32 bytes).
+@StructLayout(LayoutKind.Sequential)
+public struct LlamaTokenDataArray {
+    public var data nint
+    public var size nuint
+    public var selected int64
+    public var sorted uint8
+    public var _pad0 uint8
+    public var _pad1 uint16
+    public var _pad2 uint32
+}
+
+// Sequential C struct matching struct llama_sampler_chain_params in llama.h (0.9.0, 1 byte).
+@StructLayout(LayoutKind.Sequential)
+public struct LlamaSamplerChainParams {
+    public var no_perf uint8
+}
+
 // Low-level P/Invoke bindings to libllama (llama.cpp 0.9.0) with automatic macOS Homebrew dylib resolution.
 public shared class LlamaCppInterop {
     public const LLAMA_TOKEN_NULL int32 = -1
@@ -94,6 +120,7 @@ public shared class LlamaCppInterop {
     public const LLAMA_STATE_SEQ_FLAGS_NONE uint32 = 0U
     public const LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY uint32 = 1U
     public const LLAMA_STATE_SEQ_FLAGS_ON_DEVICE uint32 = 2U
+    public const LLAMA_DEFAULT_SEED uint32 = 0xFFFFFFFFU
 
     private let syncLock object = Object()
     private var cachedHandle nint = IntPtr.Zero
@@ -384,6 +411,10 @@ public shared class LlamaCppInterop {
         }
     }
 
+    // C bool returns are declared as uint8 (compare with 0): G# 0.5.698 does not emit
+    // `@return: MarshalAs(UnmanagedType.U1)`, so a bool return would be marshalled as a 4-byte
+    // Win32 BOOL and read garbage from the upper bytes of the return register.
+
     @DllImport("ggml", CallingConvention: CallingConvention.Cdecl)
     public func ggml_backend_load_all();
 
@@ -414,9 +445,9 @@ public shared class LlamaCppInterop {
                 i = i + 1
             }
         } catch (DllNotFoundException) {
-            return LlamaCppInterop.llama_supports_gpu_offload()
+            return LlamaCppInterop.llama_supports_gpu_offload() != uint8(0)
         } catch (EntryPointNotFoundException) {
-            return LlamaCppInterop.llama_supports_gpu_offload()
+            return LlamaCppInterop.llama_supports_gpu_offload() != uint8(0)
         }
         return false
     }
@@ -428,12 +459,10 @@ public shared class LlamaCppInterop {
     public func llama_backend_free();
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
-    @return: MarshalAs(UnmanagedType.U1)
-    public func llama_supports_mmap() bool;
+    public func llama_supports_mmap() uint8;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
-    @return: MarshalAs(UnmanagedType.U1)
-    public func llama_supports_gpu_offload() bool;
+    public func llama_supports_gpu_offload() uint8;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_model_default_params() LlamaModelParams;
@@ -460,12 +489,10 @@ public shared class LlamaCppInterop {
     public func llama_vocab_n_tokens(vocab nint) int32;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
-    @return: MarshalAs(UnmanagedType.U1)
-    public func llama_model_is_recurrent(model nint) bool;
+    public func llama_model_is_recurrent(model nint) uint8;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
-    @return: MarshalAs(UnmanagedType.U1)
-    public func llama_model_is_hybrid(model nint) bool;
+    public func llama_model_is_hybrid(model nint) uint8;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_tokenize(
@@ -485,8 +512,7 @@ public shared class LlamaCppInterop {
     public func llama_memory_clear(mem nint, @MarshalAs(UnmanagedType.U1) data bool);
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
-    @return: MarshalAs(UnmanagedType.U1)
-    public func llama_memory_seq_rm(mem nint, seqId int32, p0 int32, p1 int32) bool;
+    public func llama_memory_seq_rm(mem nint, seqId int32, p0 int32, p1 int32) uint8;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_memory_seq_cp(mem nint, seqIdSrc int32, seqIdDst int32, p0 int32, p1 int32);
@@ -531,16 +557,14 @@ public shared class LlamaCppInterop {
     public func llama_batch_ext_add_token(batch nint, seqId int32, tokenId int32) int32;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
-    @return: MarshalAs(UnmanagedType.U1)
-    public func llama_batch_ext_set_pos(batch nint, idx int32, ref pos int32) bool;
+    public func llama_batch_ext_set_pos(batch nint, idx int32, ref pos int32) uint8;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
-    @return: MarshalAs(UnmanagedType.U1)
     public func llama_batch_ext_set_output_logits(
         batch nint,
         idx int32,
         @MarshalAs(UnmanagedType.U1) value bool
-    ) bool;
+    ) uint8;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_process(ctx nint, processType int32, batch nint) int32;
@@ -550,4 +574,108 @@ public shared class LlamaCppInterop {
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_get_logits(ctx nint) nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_n_ctx(ctx nint) uint32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_memory_seq_pos_min(mem nint, seqId int32) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_memory_seq_pos_max(mem nint, seqId int32) int32;
+
+    // Vocabulary and detokenization.
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_vocab_is_eog(vocab nint, token int32) uint8;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_vocab_is_control(vocab nint, token int32) uint8;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_vocab_bos(vocab nint) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_vocab_eos(vocab nint) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_token_to_piece(
+        vocab nint,
+        token int32,
+        buf nint,
+        length int32,
+        lstrip int32,
+        @MarshalAs(UnmanagedType.U1) special bool
+    ) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_detokenize(
+        vocab nint,
+        tokens nint,
+        nTokens int32,
+        text nint,
+        textLenMax int32,
+        @MarshalAs(UnmanagedType.U1) removeSpecial bool,
+        @MarshalAs(UnmanagedType.U1) unparseSpecial bool
+    ) int32;
+
+    // Sampler API (llama_sampler / llama_sampler_chain).
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_chain_default_params() LlamaSamplerChainParams;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_chain_init(chainParams LlamaSamplerChainParams) nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_chain_add(chain nint, smpl nint);
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_chain_n(chain nint) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_chain_get(chain nint, i int32) nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_name(smpl nint) nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_accept(smpl nint, token int32);
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_apply(smpl nint, ref curP LlamaTokenDataArray);
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_reset(smpl nint);
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_clone(smpl nint) nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_free(smpl nint);
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_get_seed(smpl nint) uint32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_init_greedy() nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_init_dist(seed uint32) nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_init_top_k(k int32) nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_init_top_p(p float32, minKeep nuint) nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_init_min_p(p float32, minKeep nuint) nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_init_temp(t float32) nint;
+
+    // Returns NULL when the GBNF text fails to parse.
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_sampler_init_grammar(vocab nint, grammarStr nint, grammarRoot nint) nint;
 }

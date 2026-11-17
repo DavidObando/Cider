@@ -138,16 +138,27 @@ func Main(args[]string) {
     var skipLive = false
     var forceNative = false
     var runAllModels = false
+    var decodingModel = ""
+    var decodingGpuLayers = 0
 
     for i in 0 ... args.Length {
         let arg = args[i]
-        if arg == "--skip-live" || arg == "--micro-only" {
+        if arg == "--decoding" && i + 1 < args.Length {
+            decodingModel = args[i + 1]
+        } else if arg == "--gpu-layers" && i + 1 < args.Length {
+            decodingGpuLayers = Int32.Parse(args[i + 1])
+        } else if arg == "--skip-live" || arg == "--micro-only" {
             skipLive = true
         } else if arg == "--native" {
             forceNative = true
         } else if arg == "--all-models" {
             runAllModels = true
         }
+    }
+
+    if decodingModel.Length > 0 {
+        DecodingBench.Run(decodingModel, decodingGpuLayers)
+        return
     }
 
     Console.WriteLine("# Cider Benchmark & Calibration Harness")

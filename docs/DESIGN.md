@@ -27,7 +27,7 @@ Structured or Unstructured State  +  Named Typed Questions (Choice | Score | Nou
 
 ### Core Engineering Principles
 
-1. **No Autoregressive Generation:** Every question is answered by reading the logits at the single token position immediately following an assistant prefill boundary (`{"answer": "` or model-specific slot). Zero tokens are decoded after the label position.
+1. **No Autoregressive Generation:** Every question is answered by reading the logits at the single token position immediately following an assistant prefill boundary (`{"answer": "` or model-specific slot). Zero tokens are decoded after the label position. (This applies to the decision primitives. `Cider.Native` also ships a separate token-generation layer for constrained and checked decoding; see §8.)
 2. **Low-Level, Zero-Daemon Portability First:** Cider is designed to run in-process by loading `.gguf` weights directly (including resolving existing local Ollama blobs from `~/.ollama/models/` without requiring `ollama serve`), while also supporting HTTP backends (Ollama `/api/generate`, vLLM/SGLang `/v1/chat/completions`, and TypeSafe `/v1/systemone`).
 3. **Pragmatic Off-the-Shelf Leverage:** We use battle-tested components where they provide clear leverage (`libllama` / `llama.cpp` C ABI via G# `@DllImport` for Metal/CUDA/SIMD quantized kernels, `.NET 10` `System.Numerics.Tensors.TensorPrimitives`, `System.Text.Json.Utf8JsonWriter`, and `Microsoft.ML.Tokenizers` or an embedded GGUF BPE table), while keeping the prompt planner, KV/SSM state branching, selective logit readout, calibration math, and wire protocol 100% in low-level G#.
 4. **Deterministic Host Control Flow:** Cider never executes tools or loops on its own. It returns strongly typed probability distributions and calibrated confidence metrics so G# / C# / F# application code owns all thresholds, branching, retries, and fallbacks.
@@ -350,3 +350,49 @@ Evaluates real model decisions against pinned gold-label datasets and against th
    - Optional pure-G# selective LM-head projection (`TensorPrimitives` + `Accelerate`).
 4. **Phase 4 — Evaluation, Calibration CLI & `/v1/systemone` Local Server (`bench/Cider.Bench`, `src/Cider.Server`):**
    - Automated temperature fitting (`cider calibrate`), quality/speed benchmark suite, and drop-in `/v1/systemone` endpoint.
+
+---
+
+## 8. Generation APIs for Constrained and Checked Decoding (`Cider.Native`)
+
+The decision primitives never generate. Callers that do need token-by-token generation with
+control over every step (grammar-constrained decoding, logit masking, and "seal-and-bind"
+generation that pauses at statement boundaries, checks the prefix with a compiler, and rolls back)
+use a separate layer in `Cider.Native`. It does not change `LlamaCppBackend` or the decision path.
+
+| Type | Role |
+|---|---|
+| `LlamaSession` | One model and context driving `seq_id 0`. `Evaluate(tokens)`, `GetLogits()`, `TruncateTo(pos)` (`llama_memory_seq_rm`), `CaptureState()` / `RestoreState()` (`llama_state_seq_get/set_data_ext`), `Clear()`. Implements `IDecodingEngine`. |
+| `LlamaVocabulary` | `Tokenize`, `TokenToPiece` (raw bytes), `Detokenize`, `IsEndOfGeneration`, `IsControl`, `AllPieces()` (every token's bytes, for building masks). |
+| `Utf8PieceDecoder` | Turns piece bytes into text, holding back incomplete multi-byte characters. Invalid bytes become U+FFFD. |
+| `SamplingOptions` | Greedy (`Temperature <= 0`) or top-k → top-p → min-p → temperature → `dist(seed)`; optional GBNF `Grammar`. |
+| `LlamaSampler` | `ITokenSampler` over llama.cpp's sampler chain. Each step fills a pinned `llama_token_data` array from the logits, applies the `TokenMask` while filling, then the grammar sampler, then the selection chain. |
+| `TokenMask` | Allow list, deny list, sparse biases and a dense bias vector, applied before any sampler (including the grammar). |
+| `TokenGenerator` | Streaming loop with a per-step callback that can stop, take checkpoints, roll back to a checkpoint, and change the mask. |
+
+**Design decisions.**
+
+1. *Sampling goes through `llama_sampler_apply`, not `llama_sampler_sample`.* The header documents
+   `llama_sampler_sample` as "fill a `llama_token_data_array` from the logits, apply, accept". Doing the
+   fill in G# is where the mask goes, with no native callbacks.
+2. *The grammar sampler is separate from the selection chain.* A checkpoint clones the grammar
+   (`llama_sampler_clone`) so rollback restores it with the KV cache. The RNG is not rolled back, so a
+   retry after rollback draws a fresh sample. `Accept` refuses tokens the grammar rejects, because
+   llama.cpp would otherwise throw across the C ABI.
+3. *Grammar fast path (default on).* As in llama.cpp's `common_sampler`, the generator samples
+   unconstrained first and runs the full-vocabulary grammar pass only when the grammar rejects that token.
+   This is exact for greedy decoding.
+4. *Lazy evaluation.* A sampled token is evaluated at the start of the next step, not straight away.
+   A rollback decided in the callback never pays to decode the rejected token. A checkpoint is
+   (KV position, pending token, output length, UTF-8 state, grammar clone), and restoring it is
+   `seq_rm` plus one decode of the pending token, which the next step needed anyway.
+5. *Snapshot strategies.* `Truncate` (`llama_memory_seq_rm`) costs O(1) host time, independent of
+   length, but needs a pure-attention model. `StateCopy` copies the whole sequence state to the host
+   (about 0.1 MiB per token for Qwen3-0.6B at F16 KV). It works for hybrid and recurrent models but
+   its cost grows with length. `Auto` picks `Truncate` when the model allows it.
+6. *Termination.* Greedy decoding replays the same tokens after a rollback unless something changes.
+   A seal-and-bind caller should deny the token that started the rejected statement, or change the
+   mask. `GenerationOptions.MaxSteps` and `MaxRollbacks` bound the work either way.
+
+Measurements: `dotnet run --project bench/Cider.Bench -c Release -- --decoding <model.gguf> [--gpu-layers N]`.
+Model-gated tests: set `CIDER_TEST_MODEL=<path to a GGUF>`.
