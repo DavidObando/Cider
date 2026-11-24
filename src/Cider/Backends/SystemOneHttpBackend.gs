@@ -12,21 +12,47 @@ import System.Text.Json
 import System.Threading
 import System.Threading.Tasks
 
+// Configuration options for SystemOneHttpBackend.
+// When ExplicitConfiguration is true, EndpointUrl must be explicitly supplied (no default remote endpoint),
+// no environment variables are read, and an explicit model must be provided on either DefaultModel or each request.
+public class SystemOneHttpBackendOptions {
+    public var EndpointUrl string? = nil
+    public var DefaultModel string? = nil
+    public var ApiKey string? = nil
+    public var TimeoutSeconds int32 = 60
+    public var MaxRetries int32 = 2
+    public var RetryBaseDelayMs int32 = 50
+    public var ExplicitConfiguration bool = false
+    public var Logger ICiderLogger? = nil
+}
+
 // HTTP client and ILogitBackend adapter for Jev-compatible POST /v1/systemone endpoints
 // (TypeSafe API, Ollama /v1/systemone, OpenRouter Decisions, or remote Cider.Server instances).
 public class SystemOneHttpBackend : ILogitBackend {
+    public const DefaultRemoteEndpointUrl string = "https://api.typesafe.ai/v1/systemone"
+
     private let httpClient HttpClient
     public var EndpointUrl string = "https://api.typesafe.ai/v1/systemone"
+    public var DefaultModel string? = nil
     public var ApiKey string? = nil
     public var MaxRetries int32 = 2
     public var RetryBaseDelayMs int32 = 50
+    public var ExplicitConfiguration bool = false
+    public var Logger ICiderLogger? = nil
 
     public init(
-        endpointUrl string = "https://api.typesafe.ai/v1/systemone",
+        endpointUrl string? = nil,
         apiKey string? = nil,
         timeoutSeconds int32 = 60,
-        maxRetries int32 = 2
+        maxRetries int32 = 2,
+        explicitConfiguration bool = false,
+        defaultModel string? = nil,
+        logger ICiderLogger? = nil
     ) {
+        ExplicitConfiguration = explicitConfiguration
+        Logger = logger
+        DefaultModel = NormalizeOptionalModel(defaultModel)
+        let resolvedEndpoint = SystemOneHttpBackend.ResolveConfiguredEndpoint(endpointUrl, explicitConfiguration)
         let client = HttpClient()
         let timeoutSec = if timeoutSeconds > 0 {
             timeoutSeconds
@@ -35,7 +61,7 @@ public class SystemOneHttpBackend : ILogitBackend {
         }
         client.Timeout = TimeSpan.FromSeconds(float64(timeoutSec))
         httpClient = client
-        EndpointUrl = SystemOneHttpBackend.ResolveEndpointUrl(endpointUrl)
+        EndpointUrl = resolvedEndpoint
         ApiKey = apiKey
         MaxRetries = if maxRetries >= 0 {
             maxRetries
@@ -46,18 +72,111 @@ public class SystemOneHttpBackend : ILogitBackend {
 
     public init(
         client HttpClient,
-        endpointUrl string = "https://api.typesafe.ai/v1/systemone",
+        endpointUrl string? = nil,
         apiKey string? = nil,
-        maxRetries int32 = 2
+        maxRetries int32 = 2,
+        explicitConfiguration bool = false,
+        defaultModel string? = nil,
+        logger ICiderLogger? = nil
     ) {
+        ExplicitConfiguration = explicitConfiguration
+        Logger = logger
+        DefaultModel = NormalizeOptionalModel(defaultModel)
         httpClient = client
-        EndpointUrl = SystemOneHttpBackend.ResolveEndpointUrl(endpointUrl)
+        EndpointUrl = SystemOneHttpBackend.ResolveConfiguredEndpoint(endpointUrl, explicitConfiguration)
         ApiKey = apiKey
         MaxRetries = if maxRetries >= 0 {
             maxRetries
         } else {
             0
         }
+    }
+
+    public init(options SystemOneHttpBackendOptions) {
+        ExplicitConfiguration = options.ExplicitConfiguration
+        Logger = options.Logger
+        DefaultModel = NormalizeOptionalModel(options.DefaultModel)
+        let resolvedEndpoint = SystemOneHttpBackend.ResolveConfiguredEndpoint(
+            options.EndpointUrl,
+            options.ExplicitConfiguration
+        )
+        let client = HttpClient()
+        let timeoutSec = if options.TimeoutSeconds > 0 {
+            options.TimeoutSeconds
+        } else {
+            60
+        }
+        client.Timeout = TimeSpan.FromSeconds(float64(timeoutSec))
+        httpClient = client
+        EndpointUrl = resolvedEndpoint
+        ApiKey = options.ApiKey
+        MaxRetries = if options.MaxRetries >= 0 {
+            options.MaxRetries
+        } else {
+            0
+        }
+        RetryBaseDelayMs = if options.RetryBaseDelayMs > 0 {
+            options.RetryBaseDelayMs
+        } else {
+            50
+        }
+    }
+
+    public init(client HttpClient, options SystemOneHttpBackendOptions) {
+        ExplicitConfiguration = options.ExplicitConfiguration
+        Logger = options.Logger
+        DefaultModel = NormalizeOptionalModel(options.DefaultModel)
+        httpClient = client
+        EndpointUrl = SystemOneHttpBackend.ResolveConfiguredEndpoint(options.EndpointUrl, options.ExplicitConfiguration)
+        ApiKey = options.ApiKey
+        MaxRetries = if options.MaxRetries >= 0 {
+            options.MaxRetries
+        } else {
+            0
+        }
+        RetryBaseDelayMs = if options.RetryBaseDelayMs > 0 {
+            options.RetryBaseDelayMs
+        } else {
+            50
+        }
+    }
+
+    private func NormalizeOptionalModel(model string?) string? {
+        if let m = model {
+            let trimmed = m.Trim()
+            if trimmed.Length > 0 {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    private func PrepareRequestForExecution(request DecisionRequest) DecisionRequest {
+        if !ExplicitConfiguration {
+            return request
+        }
+        if request.HasExplicitModel && !string.IsNullOrWhiteSpace(request.Model) {
+            return request
+        }
+        if let explicitDefault = DefaultModel && !string.IsNullOrWhiteSpace(explicitDefault) {
+            let copy = DecisionRequest()
+            copy.Model = explicitDefault
+            copy.State = request.State
+            copy.Questions = request.Questions
+            copy.Options = request.Options
+            return copy
+        }
+        CiderLogger.SafeLog(
+            Logger,
+            CiderLogLevel.Error,
+            "Cider.SystemOneHttpBackend",
+            "Rejected decision request: explicit configuration requires an explicit model"
+        )
+        throw DecisionValidationException(
+            400,
+            "model",
+            "Explicit configuration requires an explicit model on DecisionRequest or SystemOneHttpBackend.DefaultModel; default 'jev-latest' is disabled."
+        )
     }
 
     public func Name() string -> "systemone-http"
@@ -86,11 +205,12 @@ public class SystemOneHttpBackend : ILogitBackend {
         cancellationToken CancellationToken
     ) DecisionResponse {
         cancellationToken.ThrowIfCancellationRequested()
-        PromptPlanner.ValidateRequest(request)
-        let requestJson = SystemOneHttpBackend.SerializeSystemOneRequest(request)
-        let url = SystemOneHttpBackend.ResolveEndpointUrl(EndpointUrl)
+        let effectiveRequest = PrepareRequestForExecution(request)
+        PromptPlanner.ValidateRequest(effectiveRequest)
+        let requestJson = SystemOneHttpBackend.SerializeSystemOneRequest(effectiveRequest)
+        let url = SystemOneHttpBackend.ResolveConfiguredEndpoint(EndpointUrl, ExplicitConfiguration)
         let maxAttempts = Math.Max(1, MaxRetries + 1)
-        let callDeadline = ResolveAbsoluteDeadline(request.Options, effectiveDeadline)
+        let callDeadline = ResolveAbsoluteDeadline(effectiveRequest.Options, effectiveDeadline)
 
         var deadlineTimer DeadlineTimer? = nil
         var linkedCts CancellationTokenSource? = nil
@@ -152,14 +272,32 @@ public class SystemOneHttpBackend : ILogitBackend {
 
                     if SystemOneHttpBackend.IsRetryableStatusCode(statusCode) && attempt + 1 < maxAttempts {
                         let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
+                        CiderLogger.SafeLog(
+                            Logger,
+                            CiderLogLevel.Warning,
+                            "Cider.SystemOneHttpBackend",
+                            "HTTP $statusCode from $url on attempt ${attempt + 1}/$maxAttempts; retrying after ${delayMs}ms"
+                        )
                         WaitRetryBackoff(delayMs, callDeadline, effectiveToken)
                     } else if statusCode == 400 || statusCode == 422 {
+                        CiderLogger.SafeLog(
+                            Logger,
+                            CiderLogLevel.Error,
+                            "Cider.SystemOneHttpBackend",
+                            "Upstream validation error ($statusCode) from $url"
+                        )
                         throw DecisionValidationException(
                             statusCode,
                             "request",
                             "SystemOne upstream validation error ($statusCode): $respText"
                         )
                     } else {
+                        CiderLogger.SafeLog(
+                            Logger,
+                            CiderLogLevel.Error,
+                            "Cider.SystemOneHttpBackend",
+                            "HTTP $statusCode from $url after attempt ${attempt + 1}/$maxAttempts"
+                        )
                         throw HttpRequestException("SystemOne HTTP endpoint returned status $statusCode: $respText")
                     }
                 }
@@ -184,11 +322,12 @@ public class SystemOneHttpBackend : ILogitBackend {
         cancellationToken CancellationToken
     ) DecisionResponse {
         cancellationToken.ThrowIfCancellationRequested()
-        PromptPlanner.ValidateRequest(request)
-        let requestJson = SystemOneHttpBackend.SerializeSystemOneRequest(request)
-        let url = SystemOneHttpBackend.ResolveEndpointUrl(EndpointUrl)
+        let effectiveRequest = PrepareRequestForExecution(request)
+        PromptPlanner.ValidateRequest(effectiveRequest)
+        let requestJson = SystemOneHttpBackend.SerializeSystemOneRequest(effectiveRequest)
+        let url = SystemOneHttpBackend.ResolveConfiguredEndpoint(EndpointUrl, ExplicitConfiguration)
         let maxAttempts = Math.Max(1, MaxRetries + 1)
-        let callDeadline = ResolveAbsoluteDeadline(request.Options, effectiveDeadline)
+        let callDeadline = ResolveAbsoluteDeadline(effectiveRequest.Options, effectiveDeadline)
 
         var deadlineTimer DeadlineTimer? = nil
         var linkedCts CancellationTokenSource? = nil
@@ -248,14 +387,32 @@ public class SystemOneHttpBackend : ILogitBackend {
 
                     if SystemOneHttpBackend.IsRetryableStatusCode(statusCode) && attempt + 1 < maxAttempts {
                         let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
+                        CiderLogger.SafeLog(
+                            Logger,
+                            CiderLogLevel.Warning,
+                            "Cider.SystemOneHttpBackend",
+                            "HTTP $statusCode from $url on attempt ${attempt + 1}/$maxAttempts; retrying after ${delayMs}ms"
+                        )
                         await WaitRetryBackoffAsync(delayMs, callDeadline, effectiveToken).ConfigureAwait(false)
                     } else if statusCode == 400 || statusCode == 422 {
+                        CiderLogger.SafeLog(
+                            Logger,
+                            CiderLogLevel.Error,
+                            "Cider.SystemOneHttpBackend",
+                            "Upstream validation error ($statusCode) from $url"
+                        )
                         throw DecisionValidationException(
                             statusCode,
                             "request",
                             "SystemOne upstream validation error ($statusCode): $respText"
                         )
                     } else {
+                        CiderLogger.SafeLog(
+                            Logger,
+                            CiderLogLevel.Error,
+                            "Cider.SystemOneHttpBackend",
+                            "HTTP $statusCode from $url after attempt ${attempt + 1}/$maxAttempts"
+                        )
                         throw HttpRequestException("SystemOne HTTP endpoint returned status $statusCode: $respText")
                     }
                 }
@@ -684,14 +841,33 @@ public class SystemOneHttpBackend : ILogitBackend {
             socketPath string,
             apiKey string? = nil,
             timeoutSeconds int32 = 60,
-            maxRetries int32 = 2
+            maxRetries int32 = 2,
+            explicitConfiguration bool = false,
+            defaultModel string? = nil,
+            logger ICiderLogger? = nil
         ) SystemOneHttpBackend {
+            if explicitConfiguration && !OperatingSystem.IsWindows() {
+                if string.IsNullOrWhiteSpace(socketPath) || !Path.IsPathFullyQualified(socketPath) {
+                    throw ArgumentException(
+                        "Explicit configuration requires an absolute Unix domain socket path.",
+                        "socketPath"
+                    )
+                }
+            }
             let client = if OperatingSystem.IsWindows() {
                 CreateNamedPipeHttpClient(socketPath, timeoutSeconds)
             } else {
                 CreateUnixSocketHttpClient(socketPath, timeoutSeconds)
             }
-            return SystemOneHttpBackend(client, "http://localhost/v1/systemone", apiKey, maxRetries)
+            return SystemOneHttpBackend(
+                client,
+                "http://localhost/v1/systemone",
+                apiKey,
+                maxRetries,
+                explicitConfiguration,
+                defaultModel,
+                logger
+            )
         }
 
         private async func ConnectUnixSocketStreamAsync(fullPath string, ct CancellationToken) Stream {
@@ -838,6 +1014,32 @@ public class SystemOneHttpBackend : ILogitBackend {
             } catch (JsonException) {
                 return nil, nil
             }
+        }
+
+        public func ResolveConfiguredEndpoint(endpointUrl string?, explicitConfiguration bool) string {
+            if explicitConfiguration {
+                guard let raw = endpointUrl && !string.IsNullOrWhiteSpace(raw) else {
+                    throw ArgumentException(
+                        "Explicit configuration requires an explicit endpoint URL; default remote endpoint '${DefaultRemoteEndpointUrl}' is disabled.",
+                        "endpointUrl"
+                    )
+                }
+                let trimmed = raw.Trim()
+                if !Uri.TryCreate(trimmed, UriKind.Absolute, out let parsedUri) ||
+                    (parsedUri.Scheme != "http" && parsedUri.Scheme != "https") {
+                    throw ArgumentException(
+                        "Explicit configuration requires an absolute http:// or https:// endpoint URL (got '$trimmed').",
+                        "endpointUrl"
+                    )
+                }
+                return ResolveEndpointUrl(trimmed)
+            }
+            let effective = if let raw = endpointUrl && !string.IsNullOrWhiteSpace(raw) {
+                raw.Trim()
+            } else {
+                DefaultRemoteEndpointUrl
+            }
+            return ResolveEndpointUrl(effective)
         }
 
         public func ResolveEndpointUrl(baseOrFullUrl string) string {

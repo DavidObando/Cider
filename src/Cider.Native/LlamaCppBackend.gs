@@ -37,6 +37,7 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
     private var lastPrefixTokensEvaluated int32 = 0
     private var lastPrefixTokensReused int32 = 0
     private var disposed bool = false
+    private var logRegistration LlamaLogRegistration? = nil
     private var nativeDecodeAbortCount int32 = 0
     private var lastNativeDecodeStatus int32 = 0
     private var globalPollObserver(() -> void)? = nil
@@ -101,7 +102,9 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
         enableCrossRequestPrefixCache bool = true,
         maxConcurrency int32 = 1,
         threads int32 = 0,
-        threadsBatch int32 = 0
+        threadsBatch int32 = 0,
+        explicitConfiguration bool = false,
+        logger ICiderLogger? = nil
     ) {
         if maxConcurrency < 1 {
             throw ArgumentOutOfRangeException("maxConcurrency", maxConcurrency, "maxConcurrency must be at least 1")
@@ -112,16 +115,46 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
         if threadsBatch < 0 {
             throw ArgumentOutOfRangeException("threadsBatch", threadsBatch, "threadsBatch must be >= 0")
         }
-        if !LlamaCppInterop.IsAvailable() {
-            throw InvalidOperationException("libllama native library is not available on this machine")
+
+        let isExplicit = explicitConfiguration || (device?.ExplicitConfiguration ?? false)
+        let effectiveLogger = logger ?? device?.Logger
+        let options = if let dev = device {
+            dev.CloneWith(isExplicit, effectiveLogger)
+        } else {
+            let o = LlamaDeviceOptions.Auto(nGpuLayers)
+            o.ExplicitConfiguration = isExplicit
+            o.Logger = effectiveLogger
+            o
         }
 
-        let resolved = OllamaBlobResolver.TryResolveGgufPath(modelOrPath, modelsRoot)
-        guard let validPath = resolved else {
-            throw FileNotFoundException(
-                "Could not resolve GGUF file or Ollama model blob for '$modelOrPath'",
-                modelOrPath
-            )
+        let validPath = if isExplicit {
+            if let mr = modelsRoot && mr.Length > 0 {
+                throw ArgumentException(
+                    "modelsRoot cannot be specified when ExplicitConfiguration is enabled; pass an absolute GGUF file path directly.",
+                    "modelsRoot"
+                )
+            }
+            OllamaBlobResolver.ResolveExplicitGgufPath(modelOrPath)
+        } else {
+            let resolved = OllamaBlobResolver.TryResolveGgufPath(modelOrPath, modelsRoot)
+            guard let foundPath = resolved else {
+                throw FileNotFoundException(
+                    "Could not resolve GGUF file or Ollama model blob for '$modelOrPath'",
+                    modelOrPath
+                )
+            }
+            foundPath
+        }
+
+        let scopeReg = if effectiveLogger != nil || isExplicit {
+            LlamaLogDispatcher.RegisterScope(effectiveLogger, isExplicit)
+        } else {
+            nil
+        }
+
+        if !LlamaCppInterop.IsAvailable(isExplicit, options.NativeLibraryPath) {
+            scopeReg?.Dispose()
+            throw InvalidOperationException("libllama native library is not available on this machine")
         }
 
         modelPath = validPath
@@ -147,7 +180,17 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             requestedBatch
         }
 
-        LlamaCppInterop.EnsureBackendInitialized()
+        try {
+            LlamaCppInterop.EnsureBackendInitialized(
+                isExplicit,
+                options.NativeLibraryPath,
+                options.ExtraBackendPaths,
+                isExplicit || effectiveLogger != nil
+            )
+        } catch (Exception) {
+            scopeReg?.Dispose()
+            rethrow
+        }
 
         let baseContextParams = LlamaCppInterop.llama_context_default_params()
         let abortControls = [maxConcurrency]SlotAbortControl
@@ -174,10 +217,10 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             for s in 0 ... allocatedAbortControls {
                 abortControls[s].FreeNative()
             }
+            scopeReg?.Dispose()
             rethrow
         }
 
-        let options = device ?? LlamaDeviceOptions.Auto(nGpuLayers)
         var loaded LlamaLoadedModel
         try {
             loaded = LlamaLoadedModel.LoadPool(validPath, options, contextParamsPerSlot)
@@ -185,6 +228,7 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             for s in 0 ... maxConcurrency {
                 abortControls[s].FreeNative()
             }
+            scopeReg?.Dispose()
             rethrow
         }
 
@@ -224,6 +268,7 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             }
             actualContextSize = int32(Math.Min(minResolvedCtx, uint32(Int32.MaxValue)))
             contextPool = ContextSlotPool[LlamaContextSlot](slots)
+            logRegistration = scopeReg
         } catch (Exception) {
             for s in 0 ... createdContexts.Length {
                 let ctx = createdContexts[s]
@@ -242,6 +287,7 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             for s in 0 ... maxConcurrency {
                 abortControls[s].FreeNative()
             }
+            scopeReg?.Dispose()
             rethrow
         }
     }
@@ -411,16 +457,28 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             enableCrossRequestPrefixCache bool = true,
             maxConcurrency int32 = 1,
             threads int32 = 0,
-            threadsBatch int32 = 0
+            threadsBatch int32 = 0,
+            explicitConfiguration bool = false,
+            logger ICiderLogger? = nil
         ) LlamaCppBackend? {
             if maxConcurrency < 1 || threads < 0 || threadsBatch < 0 {
                 return nil
             }
-            if !LlamaCppInterop.IsAvailable() {
+            let isExplicit = explicitConfiguration || (device?.ExplicitConfiguration ?? false)
+            if !LlamaCppInterop.IsAvailable(isExplicit, device?.NativeLibraryPath) {
                 return nil
             }
-            if OllamaBlobResolver.TryResolveGgufPath(modelOrPath, modelsRoot) == nil {
-                return nil
+            if isExplicit {
+                if let mr = modelsRoot && mr.Length > 0 {
+                    return nil
+                }
+                if OllamaBlobResolver.TryResolveExplicitGgufPath(modelOrPath) == nil {
+                    return nil
+                }
+            } else {
+                if OllamaBlobResolver.TryResolveGgufPath(modelOrPath, modelsRoot) == nil {
+                    return nil
+                }
             }
             try {
                 return LlamaCppBackend(
@@ -433,7 +491,9 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
                     enableCrossRequestPrefixCache,
                     maxConcurrency,
                     threads,
-                    threadsBatch
+                    threadsBatch,
+                    explicitConfiguration,
+                    logger
                 )
             } catch (Exception) {
                 return nil
@@ -1380,6 +1440,8 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
                     if LlamaCppBackend.pollObservers.IsEmpty {
                         Volatile.Write(ref LlamaCppBackend.hasNativePollObserver, 0)
                     }
+                    logRegistration?.Dispose()
+                    logRegistration = nil
                 } finally {
                     vocabLock.ExitWriteLock()
                 }

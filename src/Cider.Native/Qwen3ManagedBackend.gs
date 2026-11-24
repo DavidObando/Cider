@@ -65,19 +65,33 @@ public class Qwen3ManagedBackend : ILogitBackend, ITokenCountingBackend, IDispos
         public func FromFile(
             modelOrPath string,
             vocabSampleStride int32 = 64,
-            allowEmbeddingFastPath bool = false
+            allowEmbeddingFastPath bool = false,
+            explicitConfiguration bool = false,
+            logger ICiderLogger? = nil
         ) Qwen3ManagedBackend {
-            let resolved = OllamaBlobResolver.TryResolveGgufPath(modelOrPath) ?? modelOrPath
+            let resolved = if explicitConfiguration {
+                OllamaBlobResolver.ResolveExplicitGgufPath(modelOrPath)
+            } else {
+                OllamaBlobResolver.TryResolveGgufPath(modelOrPath) ?? modelOrPath
+            }
             let gguf = GgufFile.FromFile(resolved, false)
+            CiderLogger.SafeLog(
+                logger,
+                CiderLogLevel.Info,
+                "Cider.Native.Qwen3ManagedBackend",
+                "Loaded managed GGUF model '$resolved'"
+            )
             return Qwen3ManagedBackend(gguf, true, vocabSampleStride, allowEmbeddingFastPath)
         }
 
         public func FromModelOrPath(
             modelOrPath string,
             allowEmbeddingFastPath bool = false,
-            vocabSampleStride int32 = 64
+            vocabSampleStride int32 = 64,
+            explicitConfiguration bool = false,
+            logger ICiderLogger? = nil
         ) Qwen3ManagedBackend {
-            return FromFile(modelOrPath, vocabSampleStride, allowEmbeddingFastPath)
+            return FromFile(modelOrPath, vocabSampleStride, allowEmbeddingFastPath, explicitConfiguration, logger)
         }
 
         public func FromGguf(
@@ -97,12 +111,27 @@ public class Qwen3ManagedBackend : ILogitBackend, ITokenCountingBackend, IDispos
         InitializeFromGguf(parsed, true, 64, allowEmbeddingFastPath)
     }
 
-    public init(modelOrPath string, allowEmbeddingFastPath bool = false) {
-        let resolved = OllamaBlobResolver.TryResolveGgufPath(modelOrPath) ?? modelOrPath
+    public init(
+        modelOrPath string,
+        allowEmbeddingFastPath bool = false,
+        explicitConfiguration bool = false,
+        logger ICiderLogger? = nil
+    ) {
+        let resolved = if explicitConfiguration {
+            OllamaBlobResolver.ResolveExplicitGgufPath(modelOrPath)
+        } else {
+            OllamaBlobResolver.TryResolveGgufPath(modelOrPath) ?? modelOrPath
+        }
         let parsed = GgufFile.FromFile(resolved, false)
         ggufFile = parsed
         tokenizer = GgufTokenizer(parsed)
         InitializeFromGguf(parsed, true, 64, allowEmbeddingFastPath)
+        CiderLogger.SafeLog(
+            logger,
+            CiderLogLevel.Info,
+            "Cider.Native.Qwen3ManagedBackend",
+            "Loaded managed GGUF model '$resolved'"
+        )
     }
 
     public init(

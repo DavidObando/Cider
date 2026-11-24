@@ -1,0 +1,594 @@
+package Cider.Tests
+
+import Cider
+import Cider.Native
+import Cider.Server
+import System
+import System.Collections.Generic
+import System.IO
+import System.Net
+import System.Net.Http
+import System.Text
+import System.Threading
+import System.Threading.Tasks
+import Xunit
+
+@CollectionDefinition("LlamaRuntimeProcessState", DisableParallelization: true)
+public class LlamaRuntimeProcessStateCollection { }
+
+internal class RecordingCiderLogger : ICiderLogger {
+    private let syncLock object = Object()
+    private let entries List[CiderLogEntry] = List[CiderLogEntry]()
+
+    public func Log(level CiderLogLevel, category string, message string) {
+        lock syncLock {
+            entries.Add(CiderLogEntry(level, category, message))
+        }
+    }
+
+    public func Snapshot()[]CiderLogEntry {
+        lock syncLock {
+            return entries.ToArray()
+        }
+    }
+
+    public prop Count int32 {
+        get {
+            lock syncLock {
+                return entries.Count
+            }
+        }
+    }
+}
+
+internal class StaticSequenceHttpHandler(responses[]HttpResponseMessage) : HttpMessageHandler {
+    private var idx int32 = 0
+    public let CapturedRequests List[string] = List[string]()
+
+    protected override func Send(request HttpRequestMessage, cancellationToken CancellationToken) HttpResponseMessage {
+        let body = if let content = request.Content {
+            content.ReadAsStringAsync(cancellationToken).GetAwaiter().GetResult()
+        } else {
+            ""
+        }
+        CapturedRequests.Add(body)
+        let current = Math.Min(idx, responses.Length - 1)
+        idx = idx + 1
+        return responses[current]
+    }
+
+    protected override func SendAsync(request HttpRequestMessage, cancellationToken CancellationToken) Task[
+        HttpResponseMessage
+    ] {
+        return Task.FromResult(Send(request, cancellationToken))
+    }
+}
+
+@Collection("LlamaRuntimeProcessState")
+public class ExplicitConfigAndLoggingTests {
+    shared {
+        private func MakeFakeOllamaRoot() string {
+            let root = Path.Combine(
+                AppContext.BaseDirectory,
+                "explicit-config-test-ollama-" + Guid.NewGuid().ToString("N")
+            )
+            let manifestDir = Path.Combine(root, "manifests", "registry.ollama.ai", "library", "qwen3")
+            let blobsDir = Path.Combine(root, "blobs")
+            Directory.CreateDirectory(manifestDir)
+            Directory.CreateDirectory(blobsDir)
+            let digestHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            let blobPath = Path.Combine(blobsDir, "sha256-$digestHex")
+            File.WriteAllBytes(blobPath, []uint8{0x47, 0x47, 0x55, 0x46})
+            let manifestJson = `{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:` +
+                digestHex +
+                `"}]}`
+            File.WriteAllText(Path.Combine(manifestDir, "0.6b"), manifestJson)
+            return root
+        }
+
+        private func WithAmbientEnvAndCapturedStderr(ollamaRoot string, action(StringWriter) -> void) {
+            let keys = []string{
+                "CIDER_LLAMA_BACKEND",
+                "CIDER_LLAMA_DEVICE",
+                "CIDER_LLAMA_QUIET",
+                "CIDER_LLAMA_LIB",
+                "GGML_BACKEND_PATH",
+                "CIDER_API_KEY",
+                "OLLAMA_MODELS"
+            }
+            let saved = [keys.Length]string?
+            for i in 0 ... keys.Length {
+                saved[i] = Environment.GetEnvironmentVariable(keys[i])
+            }
+            let prevErr = Console.Error
+            let prevLogger = LlamaRuntime.Logger
+            using let sw = StringWriter()
+
+            try {
+                Environment.SetEnvironmentVariable("CIDER_LLAMA_BACKEND", "nosuchbackend")
+                Environment.SetEnvironmentVariable("CIDER_LLAMA_DEVICE", "NoSuchDevice99")
+                Environment.SetEnvironmentVariable("CIDER_LLAMA_QUIET", "0")
+                Environment.SetEnvironmentVariable("CIDER_LLAMA_LIB", "/nonexistent/libllama.so")
+                Environment.SetEnvironmentVariable("GGML_BACKEND_PATH", "/nonexistent/libggml-fake.so")
+                Environment.SetEnvironmentVariable("CIDER_API_KEY", "ambient-secret-token")
+                Environment.SetEnvironmentVariable("OLLAMA_MODELS", ollamaRoot)
+                Console.SetError(sw)
+                LlamaRuntime.SetLogger(nil)
+                action(sw)
+            } finally {
+                LlamaRuntime.SetLogger(prevLogger)
+                Console.SetError(prevErr)
+                for i in 0 ... keys.Length {
+                    Environment.SetEnvironmentVariable(keys[i], saved[i])
+                }
+            }
+        }
+
+        private func SyntheticCpuOnlyDevices()[]LlamaDeviceInfo -> []LlamaDeviceInfo{
+            LlamaDeviceInfo("CPU", "Host CPU", "CPU", LlamaDeviceKind.Cpu, 0L, 0L, nint(1))
+        }
+
+        private func SyntheticCpuAndVulkanDevices()[]LlamaDeviceInfo -> []LlamaDeviceInfo{
+            LlamaDeviceInfo("CPU", "Host CPU", "CPU", LlamaDeviceKind.Cpu, 0L, 0L, nint(1)),
+            LlamaDeviceInfo(
+                "Vulkan0",
+                "Test Vulkan GPU",
+                "Vulkan",
+                LlamaDeviceKind.Gpu,
+                8L * 1024L * 1024L * 1024L,
+                8L * 1024L * 1024L * 1024L,
+                nint(2)
+            )
+        }
+    }
+
+    @Fact
+    public func ExplicitMode_IgnoresAllAmbientEnvVars_AndNeverWritesToStderr() {
+        let fakeOllamaRoot = ExplicitConfigAndLoggingTests.MakeFakeOllamaRoot()
+        try {
+            ExplicitConfigAndLoggingTests.WithAmbientEnvAndCapturedStderr(
+                fakeOllamaRoot,
+                stderrCapture -> {
+                    let logger = RecordingCiderLogger()
+
+                    // 1. LlamaDeviceOptions explicit CPU ignores CIDER_LLAMA_BACKEND / CIDER_LLAMA_DEVICE.
+                    let cpuOpts = LlamaDeviceOptions.ExplicitCpu(logger)
+                    let cpuPlacement = LlamaRuntime.SelectCore(
+                        cpuOpts,
+                        ExplicitConfigAndLoggingTests.SyntheticCpuAndVulkanDevices(),
+                        nil
+                    )
+                    Assert.False(cpuPlacement.UsesGpu)
+                    Assert.False(cpuPlacement.IsFallback)
+                    Assert.Equal("cpu", cpuPlacement.BackendLabel)
+
+                    // 2. LlamaDeviceOptions explicit Auto selects Vulkan0 despite CIDER_LLAMA_DEVICE=NoSuchDevice99.
+                    let autoOpts = LlamaDeviceOptions.Auto(-1)
+                    autoOpts.ExplicitConfiguration = true
+                    autoOpts.Logger = logger
+                    let gpuPlacement = LlamaRuntime.SelectCore(
+                        autoOpts,
+                        ExplicitConfigAndLoggingTests.SyntheticCpuAndVulkanDevices(),
+                        nil
+                    )
+                    Assert.True(gpuPlacement.UsesGpu)
+                    Assert.False(gpuPlacement.IsFallback)
+                    Assert.Equal("vulkan", gpuPlacement.BackendLabel)
+                    Assert.Equal("Vulkan0", gpuPlacement.Devices[0].Name)
+
+                    // 3. Explicit mode NEVER falls back silently from GPU to CPU; throws and logs to hook only.
+                    let ex = Assert.Throws[InvalidOperationException](
+                        () -> LlamaRuntime.SelectCore(
+                            autoOpts,
+                            ExplicitConfigAndLoggingTests.SyntheticCpuOnlyDevices(),
+                            nil
+                        )
+                    )
+                    Assert.Contains("Explicit configuration disables silent GPU-to-CPU fallback", ex.Message)
+
+                    let namedGpuOpts = LlamaDeviceOptions.ExplicitGpu("vulkan", -1, logger)
+                    Assert.Throws[InvalidOperationException](
+                        () -> LlamaRuntime.SelectCore(
+                            namedGpuOpts,
+                            ExplicitConfigAndLoggingTests.SyntheticCpuOnlyDevices(),
+                            nil
+                        )
+                    )
+
+                    let entries = logger.Snapshot()
+                    Assert.True(entries.Length >= 2)
+                    Assert.Equal(CiderLogLevel.Error, entries[0].Level)
+                    Assert.Equal("Cider.Native", entries[0].Category)
+
+                    // 4. Non-explicit mode DOES observe ambient CIDER_LLAMA_BACKEND/DEVICE (proving the env vars were active).
+                    let legacyOpts = LlamaDeviceOptions.Auto(-1)
+                    legacyOpts.Logger = logger
+                    let legacyPlacement = LlamaRuntime.SelectCore(
+                        legacyOpts,
+                        ExplicitConfigAndLoggingTests.SyntheticCpuAndVulkanDevices(),
+                        nil
+                    )
+                    Assert.False(legacyPlacement.UsesGpu)
+                    Assert.True(legacyPlacement.IsFallback)
+                    Assert.Contains("NoSuchDevice99", legacyPlacement.FallbackReason!!)
+
+                    // 5. Explicit mode with no logger also writes ZERO output to Console.Error.
+                    let silentExplicitOpts = LlamaDeviceOptions.Auto(-1)
+                    silentExplicitOpts.ExplicitConfiguration = true
+                    Assert.Throws[InvalidOperationException](
+                        () -> LlamaRuntime.SelectCore(
+                            silentExplicitOpts,
+                            ExplicitConfigAndLoggingTests.SyntheticCpuOnlyDevices(),
+                            nil
+                        )
+                    )
+
+                    // 6. ServerCliOptions with --explicit-config ignores CIDER_API_KEY env var.
+                    let cliExplicit = ServerCliOptions.Parse(
+                        []string{"--explicit-config", "--backend", "deterministic", "--model", "explicit-model"}
+                    )
+                    Assert.Null(cliExplicit.ResolveApiKey())
+
+                    // Contrast: without --explicit-config, CIDER_API_KEY is picked up.
+                    let cliLegacy = ServerCliOptions.Parse([]string{"--backend", "deterministic"})
+                    Assert.Equal("ambient-secret-token", cliLegacy.ResolveApiKey())
+
+                    // Zero output reached Console.Error throughout the entire test!
+                    Assert.Equal("", stderrCapture.ToString())
+                }
+            )
+        } finally {
+            if Directory.Exists(fakeOllamaRoot) {
+                Directory.Delete(fakeOllamaRoot, true)
+            }
+        }
+    }
+
+    @Fact
+    public func ExplicitMode_RejectsOllamaTagsAndRelativePaths_AcrossNativeBackends() {
+        let fakeOllamaRoot = ExplicitConfigAndLoggingTests.MakeFakeOllamaRoot()
+        let relativeName = "relative-explicit-test-" + Guid.NewGuid().ToString("N") + ".gguf"
+        let fullTempFile = Path.Combine(Environment.CurrentDirectory, relativeName)
+        File.WriteAllBytes(fullTempFile, []uint8{0x47, 0x47, 0x55, 0x46})
+        try {
+            ExplicitConfigAndLoggingTests.WithAmbientEnvAndCapturedStderr(
+                fakeOllamaRoot,
+                stderrCapture -> {
+                    // Sanity check: non-explicit OllamaBlobResolver resolves the fake tag from OLLAMA_MODELS.
+                    let nonExplicitResolved = OllamaBlobResolver.TryResolveGgufPath("qwen3:0.6b")
+                    Assert.NotNull(nonExplicitResolved)
+
+                    // Explicit path resolver rejects Ollama tags and relative paths, accepts absolute existing file.
+                    Assert.Null(OllamaBlobResolver.TryResolveExplicitGgufPath("qwen3:0.6b"))
+                    Assert.Null(OllamaBlobResolver.TryResolveExplicitGgufPath(relativeName))
+                    Assert.Equal(
+                        Path.GetFullPath(fullTempFile),
+                        OllamaBlobResolver.TryResolveExplicitGgufPath(fullTempFile)
+                    )
+                    Assert.Equal(
+                        Path.GetFullPath(fullTempFile),
+                        OllamaBlobResolver.ResolveExplicitGgufPath(fullTempFile)
+                    )
+
+                    Assert.Throws[ArgumentException](() -> OllamaBlobResolver.ResolveExplicitGgufPath("qwen3:0.6b"))
+                    Assert.Throws[ArgumentException](() -> OllamaBlobResolver.ResolveExplicitGgufPath(relativeName))
+                    Assert.Throws[FileNotFoundException](
+                        () -> OllamaBlobResolver.ResolveExplicitGgufPath(
+                            Path.Combine(fakeOllamaRoot, "does-not-exist.gguf")
+                        )
+                    )
+
+                    // LlamaCppBackend rejects Ollama tag, relative path, and modelsRoot in explicit mode.
+                    Assert.Throws[ArgumentException](() -> LlamaCppBackend("qwen3:0.6b", explicitConfiguration: true))
+                    Assert.Throws[ArgumentException](() -> LlamaCppBackend(relativeName, explicitConfiguration: true))
+                    Assert.Throws[ArgumentException](
+                        () -> LlamaCppBackend(fullTempFile, modelsRoot: fakeOllamaRoot, explicitConfiguration: true)
+                    )
+                    Assert.Null(LlamaCppBackend.TryCreate("qwen3:0.6b", explicitConfiguration: true))
+                    Assert.Null(LlamaCppBackend.TryCreate(relativeName, explicitConfiguration: true))
+
+                    // LlamaSession rejects Ollama tag, relative path, and modelsRoot in explicit mode.
+                    Assert.Throws[ArgumentException](() -> LlamaSession("qwen3:0.6b", explicitConfiguration: true))
+                    Assert.Throws[ArgumentException](() -> LlamaSession(relativeName, explicitConfiguration: true))
+                    Assert.Throws[ArgumentException](
+                        () -> LlamaSession(fullTempFile, modelsRoot: fakeOllamaRoot, explicitConfiguration: true)
+                    )
+                    Assert.Null(LlamaSession.TryCreate("qwen3:0.6b", explicitConfiguration: true))
+                    Assert.Null(LlamaSession.TryCreate(relativeName, explicitConfiguration: true))
+
+                    // Qwen3ManagedBackend rejects Ollama tag and relative path in explicit mode.
+                    Assert.Throws[ArgumentException](
+                        () -> Qwen3ManagedBackend("qwen3:0.6b", explicitConfiguration: true)
+                    )
+                    Assert.Throws[ArgumentException](
+                        () -> Qwen3ManagedBackend.FromFile(relativeName, explicitConfiguration: true)
+                    )
+                    Assert.Throws[ArgumentException](
+                        () -> Qwen3ManagedBackend.FromModelOrPath("qwen3:0.6b", explicitConfiguration: true)
+                    )
+
+                    Assert.Equal("", stderrCapture.ToString())
+                }
+            )
+        } finally {
+            if File.Exists(fullTempFile) {
+                File.Delete(fullTempFile)
+            }
+            if Directory.Exists(fakeOllamaRoot) {
+                Directory.Delete(fakeOllamaRoot, true)
+            }
+        }
+    }
+
+    @Fact
+    public func ExplicitMode_HttpAndOllamaBackends_AndDecisionClient_RejectImplicitDefaults() {
+        let logger = RecordingCiderLogger()
+
+        // 1. SystemOneHttpBackend rejects missing, blank, or relative endpointUrl in explicit mode.
+        Assert.Throws[ArgumentException](() -> SystemOneHttpBackend(explicitConfiguration: true))
+        Assert.Throws[ArgumentException](() -> SystemOneHttpBackend(endpointUrl: "", explicitConfiguration: true))
+        Assert.Throws[ArgumentException](() -> SystemOneHttpBackend(endpointUrl: "   ", explicitConfiguration: true))
+        Assert.Throws[ArgumentException](
+            () -> SystemOneHttpBackend(endpointUrl: "/v1/systemone", explicitConfiguration: true)
+        )
+        let badOpts = SystemOneHttpBackendOptions()
+        badOpts.ExplicitConfiguration = true
+        Assert.Throws[ArgumentException](() -> SystemOneHttpBackend(badOpts))
+
+        // 2. SystemOneHttpBackend rejects implicit default model ("jev-latest" on raw DecisionRequest) unless explicitly set.
+        let okJson = "{\"model\":\"explicit-model\",\"answers\":{\"q\":{\"noul\":0.85,\"confidence\":0.7,\"label_mass\":0.98}}}"
+        using let retryResp = HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+        retryResp.Content = StringContent("{\"error\":\"busy\"}", Encoding.UTF8, "application/json")
+        using let okResp = HttpResponseMessage(HttpStatusCode.OK)
+        okResp.Content = StringContent(okJson, Encoding.UTF8, "application/json")
+        using let handler = StaticSequenceHttpHandler([]HttpResponseMessage{retryResp, okResp})
+        using let httpClient = HttpClient(handler)
+
+        let httpOpts = SystemOneHttpBackendOptions()
+        httpOpts.EndpointUrl = "http://127.0.0.1:18080/v1/systemone"
+        httpOpts.ExplicitConfiguration = true
+        httpOpts.MaxRetries = 1
+        httpOpts.RetryBaseDelayMs = 1
+        httpOpts.Logger = logger
+
+        let httpBackend = SystemOneHttpBackend(httpClient, httpOpts)
+        let implicitModelReq = DecisionRequest()
+        implicitModelReq.State = StateValue.FromText("context")
+        implicitModelReq.Questions = []NamedQuestion{NamedQuestion("q", Question.Noul("Is it true?"))}
+        // Note: implicitModelReq.Model is still default "jev-latest" (never explicitly assigned).
+        Assert.Throws[DecisionValidationException](() -> httpBackend.DecidePassthrough(implicitModelReq))
+
+        // Explicitly setting Model succeeds and routes retry warning to logger!
+        let explicitReq = DecisionRequest.Create(
+            "explicit-model",
+            "context",
+            NamedQuestion("q", Question.Noul("Is it true?"))
+        )
+        let resp = httpBackend.DecidePassthrough(explicitReq)
+        Assert.Equal("explicit-model", resp.Model)
+        Assert.Equal(2, handler.CapturedRequests.Count)
+        Assert.Contains("\"model\":\"explicit-model\"", handler.CapturedRequests[0])
+
+        var sawWarning = false
+        for entry in logger.Snapshot() {
+            if entry.Category == "Cider.SystemOneHttpBackend" && entry.Level == CiderLogLevel.Warning {
+                sawWarning = true
+            }
+        }
+        Assert.True(sawWarning)
+
+        // 3. OllamaRawBackend rejects missing/blank/relative baseUrl in explicit mode.
+        Assert.Throws[ArgumentException](() -> OllamaRawBackend(explicitConfiguration: true))
+        Assert.Throws[ArgumentException](() -> OllamaRawBackend(baseUrl: "", explicitConfiguration: true))
+        Assert.Throws[ArgumentException](
+            () -> OllamaRawBackend(baseUrl: "localhost:11434", explicitConfiguration: true)
+        )
+        let explicitOllama = OllamaRawBackend("http://127.0.0.1:11434", explicitConfiguration: true, logger: logger)
+        let planned = PromptPlanner.Plan(implicitModelReq)
+        Assert.Throws[DecisionValidationException](() -> explicitOllama.ScoreBatch(planned, implicitModelReq))
+
+        // 4. DecisionClient rejects missing defaultModel in explicit mode and rejects implicit request model.
+        let det = DeterministicLogitBackend()
+        Assert.Throws[ArgumentException](() -> DecisionClient(det, explicitConfiguration: true))
+        Assert.Throws[ArgumentException](() -> DecisionClient(det, "", explicitConfiguration: true))
+        let explicitClient = DecisionClient(det, "my-explicit-model", true, logger)
+        Assert.Throws[DecisionValidationException](() -> explicitClient.Decide(implicitModelReq))
+        let detResp = explicitClient.Decide(explicitReq)
+        Assert.Equal("my-explicit-model", explicitClient.DefaultModel)
+        Assert.Equal("cider-deterministic-1.0", detResp.Model)
+        let noulProb = explicitClient.DecideNoul("context", "Is it true?")
+        Assert.True(noulProb >= 0.0 && noulProb <= 1.0)
+    }
+
+    @Fact
+    public func ServerCliOptions_ExplicitConfig_ValidatesRequiredFlagsAndDisablesFallback() {
+        // Missing --backend fails
+        Assert.Throws[ArgumentException](() -> ServerCliOptions.Parse([]string{"--explicit-config"}))
+
+        // Missing --model fails
+        Assert.Throws[ArgumentException](
+            () -> ServerCliOptions.Parse([]string{"--explicit-config", "--backend", "deterministic"})
+        )
+
+        // llamacpp requires explicit absolute --gguf (rejects missing, Ollama tag, and relative path)
+        Assert.Throws[ArgumentException](
+            () -> ServerCliOptions.Parse([]string{"--explicit-config", "--backend", "llamacpp", "--model", "qwen3"})
+        )
+        Assert.Throws[ArgumentException](
+            () -> ServerCliOptions.Parse(
+                []string{"--explicit-config", "--backend", "llamacpp", "--model", "qwen3", "--gguf", "qwen3:0.6b"}
+            )
+        )
+        Assert.Throws[ArgumentException](
+            () -> ServerCliOptions.Parse(
+                []string{"--explicit-config", "--backend", "llamacpp", "--model", "qwen3", "--gguf", "./qwen3.gguf"}
+            )
+        )
+
+        // ollama requires explicit --ollama-url
+        Assert.Throws[ArgumentException](
+            () -> ServerCliOptions.Parse([]string{"--explicit-config", "--backend", "ollama", "--model", "qwen3"})
+        )
+
+        // systemone requires explicit --upstream-url
+        Assert.Throws[ArgumentException](
+            () -> ServerCliOptions.Parse([]string{"--explicit-config", "--backend", "systemone", "--model", "qwen3"})
+        )
+
+        // Valid llamacpp explicit GPU config disables silent CPU fallback (sets RequireGpu = true).
+        let absPath = Path.Combine(AppContext.BaseDirectory, "model.gguf")
+        let gpuCli = ServerCliOptions.Parse(
+            []string{
+                "--explicit-config",
+                "--backend",
+                "llamacpp",
+                "--model",
+                "qwen3",
+                "--gguf",
+                absPath,
+                "--llama-backend",
+                "vulkan"
+            }
+        )
+        Assert.True(gpuCli.ExplicitConfig)
+        Assert.True(gpuCli.RequireGpu)
+        let gpuDevOpts = gpuCli.BuildLlamaDeviceOptions()
+        Assert.True(gpuDevOpts.ExplicitConfiguration)
+        Assert.True(gpuDevOpts.RequireGpu)
+        Assert.Equal("vulkan", gpuDevOpts.Backend)
+
+        // Valid llamacpp explicit CPU config keeps RequireGpu = false while forwarding ExplicitConfiguration = true.
+        let cpuCli = ServerCliOptions.Parse(
+            []string{
+                "--explicit-config",
+                "--backend",
+                "llamacpp",
+                "--model",
+                "qwen3",
+                "--gguf",
+                absPath,
+                "--llama-backend",
+                "cpu"
+            }
+        )
+        Assert.True(cpuCli.ExplicitConfig)
+        Assert.False(cpuCli.RequireGpu)
+        let cpuDevOpts = cpuCli.BuildLlamaDeviceOptions()
+        Assert.True(cpuDevOpts.ExplicitConfiguration)
+        Assert.False(cpuDevOpts.RequireGpu)
+        Assert.Equal("cpu", cpuDevOpts.Backend)
+
+        // Valid ollama and systemone explicit configs succeed.
+        let ollamaCli = ServerCliOptions.Parse(
+            []string{
+                "--explicit-config",
+                "--backend",
+                "ollama",
+                "--model",
+                "qwen3",
+                "--ollama-url",
+                "http://127.0.0.1:11434"
+            }
+        )
+        Assert.True(ollamaCli.ExplicitConfig)
+        Assert.Equal("http://127.0.0.1:11434", ollamaCli.OllamaUrl)
+
+        let upstreamCli = ServerCliOptions.Parse(
+            []string{
+                "--explicit-config",
+                "--backend",
+                "systemone",
+                "--model",
+                "qwen3",
+                "--upstream-url",
+                "http://127.0.0.1:8080/v1/systemone"
+            }
+        )
+        Assert.True(upstreamCli.ExplicitConfig)
+        Assert.Equal("http://127.0.0.1:8080/v1/systemone", upstreamCli.UpstreamUrl)
+    }
+
+    @Fact
+    public func LoggingHook_ReassemblesNativeContinuationLines_AndSwallowsCallbackErrors() {
+        let received = List[CiderLogEntry]()
+        let delegateLogger = DelegateCiderLogger((lvl, cat, msg) -> received.Add(CiderLogEntry(lvl, cat, msg)))
+
+        // Extension helper methods deliver structured entries cleanly.
+        delegateLogger.Trace("TestCat", "t")
+        delegateLogger.Debug("TestCat", "d")
+        delegateLogger.Info("TestCat", "i")
+        delegateLogger.Warning("TestCat", "w")
+        delegateLogger.Error("TestCat", "e")
+        delegateLogger.Log(CiderLogEntry(CiderLogLevel.Info, "TestCat", "entry"))
+        Assert.Equal(6, received.Count)
+        Assert.Equal(CiderLogLevel.Trace, received[0].Level)
+        Assert.Equal(CiderLogLevel.Error, received[4].Level)
+        Assert.Equal("entry", received[5].Message)
+
+        // Native dispatcher reassembles GGML_LOG_LEVEL_CONT chunks without splitting or losing lines.
+        let nativeEntries = List[CiderLogEntry]()
+        let entryLogger = DelegateCiderLogger.FromEntryCallback(entry -> nativeEntries.Add(entry))
+        let prevLogger = LlamaRuntime.Logger
+        let prevErr = Console.Error
+        using let sw = StringWriter()
+        try {
+            Console.SetError(sw)
+            LlamaRuntime.SetLogger(entryLogger)
+
+            LlamaLogDispatcher.HandleNativeLog(LlamaCppInterop.GGML_LOG_LEVEL_INFO, "load_tensors: ")
+            LlamaLogDispatcher.HandleNativeLog(LlamaCppInterop.GGML_LOG_LEVEL_CONT, "offloading 28 layers")
+            LlamaLogDispatcher.HandleNativeLog(LlamaCppInterop.GGML_LOG_LEVEL_CONT, " to CPU\n")
+            LlamaLogDispatcher.HandleNativeLog(LlamaCppInterop.GGML_LOG_LEVEL_WARN, "lineA\nlineB\n")
+            LlamaLogDispatcher.HandleNativeLog(LlamaCppInterop.GGML_LOG_LEVEL_ERROR, "dangling tail")
+            LlamaRuntime.FlushLogs()
+
+            Assert.Equal(4, nativeEntries.Count)
+            Assert.Equal(
+                CiderLogEntry(CiderLogLevel.Info, "llama.cpp", "load_tensors: offloading 28 layers to CPU"),
+                nativeEntries[0]
+            )
+            Assert.Equal(CiderLogEntry(CiderLogLevel.Warning, "llama.cpp", "lineA"), nativeEntries[1])
+            Assert.Equal(CiderLogEntry(CiderLogLevel.Warning, "llama.cpp", "lineB"), nativeEntries[2])
+            Assert.Equal(CiderLogEntry(CiderLogLevel.Error, "llama.cpp", "dangling tail"), nativeEntries[3])
+
+            // Cider.Native Warn routes exclusively to attached logger, never Console.Error.
+            LlamaRuntime.Warn("test warning routed to hook")
+            Assert.Equal(5, nativeEntries.Count)
+            Assert.Equal(CiderLogLevel.Warning, nativeEntries[4].Level)
+            Assert.Equal("Cider.Native", nativeEntries[4].Category)
+            Assert.Equal("test warning routed to hook", nativeEntries[4].Message)
+            Assert.Equal("", sw.ToString())
+
+            // Throwing user callback is swallowed cleanly so it can never cross the C ABI boundary.
+            let throwingLogger = DelegateCiderLogger((_, _, _) -> throw InvalidOperationException("boom"))
+            LlamaRuntime.SetLogger(throwingLogger)
+            LlamaLogDispatcher.HandleNativeLog(LlamaCppInterop.GGML_LOG_LEVEL_INFO, "safe line\n")
+        } finally {
+            LlamaRuntime.SetLogger(prevLogger)
+            Console.SetError(prevErr)
+        }
+    }
+
+    @Fact
+    public func ExplicitBackendDiscovery_IgnoresGgmlBackendPathEnvVar() {
+        if !TestModel.NativeAvailable() {
+            return
+        }
+        let nativeDir = LlamaRuntime.NativeDirectory()
+        if nativeDir.Length == 0 {
+            return
+        }
+        let prev = Environment.GetEnvironmentVariable("GGML_BACKEND_PATH")
+        try {
+            Environment.SetEnvironmentVariable("GGML_BACKEND_PATH", "/nonexistent/libggml-injected.so")
+            let discovered = LlamaCppInterop.DiscoverBestBackendPaths(nativeDir)
+            Assert.True(discovered.Length >= 1)
+            for p in discovered {
+                Assert.DoesNotContain("libggml-injected", p)
+                Assert.True(File.Exists(p))
+            }
+        } finally {
+            Environment.SetEnvironmentVariable("GGML_BACKEND_PATH", prev)
+        }
+    }
+}

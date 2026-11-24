@@ -66,6 +66,7 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     private var position int32 = 0
     private var logitsValid bool = false
     private var disposed bool = false
+    private var logRegistration LlamaLogRegistration? = nil
 
     public init(
         modelOrPath string,
@@ -75,7 +76,9 @@ public class LlamaSession : IDecodingEngine, IDisposable {
         nThreads int32 = 0,
         modelsRoot string? = nil,
         device LlamaDeviceOptions? = nil,
-        threadsBatch int32 = 0
+        threadsBatch int32 = 0,
+        explicitConfiguration bool = false,
+        logger ICiderLogger? = nil
     ) {
         if nThreads < 0 {
             throw ArgumentOutOfRangeException("nThreads", nThreads, "nThreads must be >= 0")
@@ -83,16 +86,48 @@ public class LlamaSession : IDecodingEngine, IDisposable {
         if threadsBatch < 0 {
             throw ArgumentOutOfRangeException("threadsBatch", threadsBatch, "threadsBatch must be >= 0")
         }
-        if !LlamaCppInterop.IsAvailable() {
+
+        let isExplicit = explicitConfiguration || (device?.ExplicitConfiguration ?? false)
+        let effectiveLogger = logger ?? device?.Logger
+        let options = if let dev = device {
+            dev.CloneWith(isExplicit, effectiveLogger)
+        } else {
+            let o = LlamaDeviceOptions.Auto(nGpuLayers)
+            o.ExplicitConfiguration = isExplicit
+            o.Logger = effectiveLogger
+            o
+        }
+
+        let validPath = if isExplicit {
+            if let mr = modelsRoot && mr.Length > 0 {
+                throw ArgumentException(
+                    "modelsRoot cannot be specified when ExplicitConfiguration is enabled; pass an absolute GGUF file path directly.",
+                    "modelsRoot"
+                )
+            }
+            OllamaBlobResolver.ResolveExplicitGgufPath(modelOrPath)
+        } else {
+            let resolved = OllamaBlobResolver.TryResolveGgufPath(modelOrPath, modelsRoot)
+            guard let foundPath = resolved else {
+                throw FileNotFoundException(
+                    "Could not resolve GGUF file or Ollama model blob for '$modelOrPath'",
+                    modelOrPath
+                )
+            }
+            foundPath
+        }
+
+        let scopeReg = if effectiveLogger != nil || isExplicit {
+            LlamaLogDispatcher.RegisterScope(effectiveLogger, isExplicit)
+        } else {
+            nil
+        }
+
+        if !LlamaCppInterop.IsAvailable(isExplicit, options.NativeLibraryPath) {
+            scopeReg?.Dispose()
             throw InvalidOperationException("libllama native library is not available on this machine")
         }
-        let resolved = OllamaBlobResolver.TryResolveGgufPath(modelOrPath, modelsRoot)
-        guard let validPath = resolved else {
-            throw FileNotFoundException(
-                "Could not resolve GGUF file or Ollama model blob for '$modelOrPath'",
-                modelOrPath
-            )
-        }
+
         modelPath = validPath
         batchSize = if nBatch > 0U {
             int32(nBatch)
@@ -100,30 +135,41 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             512
         }
 
-        LlamaCppInterop.EnsureBackendInitialized()
+        var loaded LlamaLoadedModel
+        try {
+            LlamaCppInterop.EnsureBackendInitialized(
+                isExplicit,
+                options.NativeLibraryPath,
+                options.ExtraBackendPaths,
+                isExplicit || effectiveLogger != nil
+            )
 
-        var cParams = LlamaCppInterop.llama_context_default_params()
-        cParams.n_ctx = if nCtx > 0U {
-            nCtx
-        } else {
-            4096U
+            var cParams = LlamaCppInterop.llama_context_default_params()
+            cParams.n_ctx = if nCtx > 0U {
+                nCtx
+            } else {
+                4096U
+            }
+            cParams.n_batch = uint32(batchSize)
+            cParams.n_ubatch = uint32(batchSize)
+            cParams.n_seq_max = 1U
+            cParams.no_perf = uint8(1)
+            let (resolvedThreads, resolvedThreadsBatch) = LlamaCppBackend.ResolveSlotThreads(
+                cParams.n_threads,
+                cParams.n_threads_batch,
+                nThreads,
+                threadsBatch,
+                0,
+                1
+            )
+            cParams.n_threads = resolvedThreads
+            cParams.n_threads_batch = resolvedThreadsBatch
+            loaded = LlamaLoadedModel.Load(validPath, options, cParams)
+        } catch (Exception) {
+            scopeReg?.Dispose()
+            rethrow
         }
-        cParams.n_batch = uint32(batchSize)
-        cParams.n_ubatch = uint32(batchSize)
-        cParams.n_seq_max = 1U
-        cParams.no_perf = uint8(1)
-        let (resolvedThreads, resolvedThreadsBatch) = LlamaCppBackend.ResolveSlotThreads(
-            cParams.n_threads,
-            cParams.n_threads_batch,
-            nThreads,
-            threadsBatch,
-            0,
-            1
-        )
-        cParams.n_threads = resolvedThreads
-        cParams.n_threads_batch = resolvedThreadsBatch
-        let options = device ?? LlamaDeviceOptions.Auto(nGpuLayers)
-        let loaded = LlamaLoadedModel.Load(validPath, options, cParams)
+
         let loadedModel = loaded.Model
         let createdCtx = loaded.Context
         modelPtr = loadedModel
@@ -142,6 +188,7 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             LlamaCppInterop.llama_model_is_recurrent(loadedModel) != uint8(0)
         logits = [nVocab]float32
         batch = LlamaCppInterop.llama_batch_init(batchSize, 0, 1)
+        logRegistration = scopeReg
     }
 
     shared {
@@ -154,19 +201,42 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             nThreads int32 = 0,
             modelsRoot string? = nil,
             device LlamaDeviceOptions? = nil,
-            threadsBatch int32 = 0
+            threadsBatch int32 = 0,
+            explicitConfiguration bool = false,
+            logger ICiderLogger? = nil
         ) LlamaSession? {
             if nThreads < 0 || threadsBatch < 0 {
                 return nil
             }
-            if !LlamaCppInterop.IsAvailable() {
+            let isExplicit = explicitConfiguration || (device?.ExplicitConfiguration ?? false)
+            if !LlamaCppInterop.IsAvailable(isExplicit, device?.NativeLibraryPath) {
                 return nil
             }
-            if OllamaBlobResolver.TryResolveGgufPath(modelOrPath, modelsRoot) == nil {
-                return nil
+            if isExplicit {
+                if let mr = modelsRoot && mr.Length > 0 {
+                    return nil
+                }
+                if OllamaBlobResolver.TryResolveExplicitGgufPath(modelOrPath) == nil {
+                    return nil
+                }
+            } else {
+                if OllamaBlobResolver.TryResolveGgufPath(modelOrPath, modelsRoot) == nil {
+                    return nil
+                }
             }
             try {
-                return LlamaSession(modelOrPath, nGpuLayers, nCtx, nBatch, nThreads, modelsRoot, device, threadsBatch)
+                return LlamaSession(
+                    modelOrPath,
+                    nGpuLayers,
+                    nCtx,
+                    nBatch,
+                    nThreads,
+                    modelsRoot,
+                    device,
+                    threadsBatch,
+                    explicitConfiguration,
+                    logger
+                )
             } catch (Exception) {
                 return nil
             }
@@ -379,6 +449,8 @@ public class LlamaSession : IDecodingEngine, IDisposable {
                 modelPtr = IntPtr.Zero
             }
             memPtr = IntPtr.Zero
+            logRegistration?.Dispose()
+            logRegistration = nil
         }
     }
 }

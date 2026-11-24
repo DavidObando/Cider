@@ -103,6 +103,23 @@ using let one = LlamaSession(path, device: LlamaDeviceOptions.Gpu("Vulkan1", gpu
 - `LlamaRuntime.Devices()`, `RegisteredBackends()`, `BackendLoadErrors()` and `Describe()` show what the
   process loaded, and why a bundled GPU module did not load. `cider-server --list-devices` prints the same.
 
+### Explicit-configuration mode & logging hook
+
+Embedding hosts that forbid ambient environment variables, implicit `~/.ollama/models` discovery, silent GPU-to-CPU fallback, or `stderr` output can enable `ExplicitConfiguration = true` and attach an `ICiderLogger` (`DelegateCiderLogger`):
+
+```gsharp
+let logger = DelegateCiderLogger((level, category, msg) -> Console.WriteLine("[$level] $category: $msg"))
+LlamaRuntime.Initialize(explicitConfiguration: true, logger: logger)
+
+let opts = LlamaDeviceOptions.ExplicitCpu(logger)
+using let backend = LlamaCppBackend("/abs/path/to/model.gguf", device: opts)
+```
+
+- Ignores `CIDER_LLAMA_BACKEND`, `CIDER_LLAMA_DEVICE`, `CIDER_LLAMA_QUIET`, `CIDER_LLAMA_LIB`, `NUGET_PACKAGES`, `GGML_BACKEND_PATH`, and `OLLAMA_MODELS` (use `LlamaDeviceOptions.NativeLibraryPath` / `ExtraBackendPaths` for explicit overrides).
+- Rejects Ollama tags (e.g. `qwen3:0.6b`), relative paths, and `modelsRoot`; requires an explicit absolute file path (`Path.IsPathFullyQualified`).
+- Never falls back silently from GPU to CPU (throws `InvalidOperationException` unless CPU was explicitly requested).
+- Routes native `llama.cpp`/`ggml` logs (`llama_log_set` + `ggml_log_set`, reassembling `GGML_LOG_LEVEL_CONT` lines) and `Cider.Native` diagnostics exclusively through `ICiderLogger`, writing zero output to `stderr`.
+
 ### Thread-count control
 
 `LlamaCppBackend` accepts optional `threads` (`llama.cpp` `n_threads`) and `threadsBatch` (`n_threads_batch`), and

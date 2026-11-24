@@ -64,6 +64,11 @@ per context slot; omitted uses llama.cpp's default or pool-divided budget, and e
 banner), `--state-truncation reject|middle|head|tail` (default `reject`), and `--state-truncation-head-ratio <0..1>`
 (default `0.5`). Pass `--help` / `-h` to print all CLI flags.
 
+Explicit-configuration mode: `--explicit-config` disables all ambient environment variables (`CIDER_API_KEY`,
+`CIDER_LLAMA_*`, `GGML_BACKEND_PATH`, `OLLAMA_MODELS`), requires explicit `--backend`, `--model`, and an explicit
+absolute `--gguf` path (for `llamacpp`/`managed`) or `--ollama-url` / `--upstream-url` (for `ollama`/`systemone`),
+disables silent GPU-to-CPU fallback, and forwards explicit mode to the backend.
+
 ## Endpoints & Wire Contract
 
 - `POST /v1/systemone` and `POST /v1/classifier`: Evaluates `choice`, `score`, and `noul` questions over a shared `state` or `messages` payload.
