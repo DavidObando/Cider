@@ -69,6 +69,16 @@ public class PrefixTokenTracker {
             return i
         }
 
+        // Verifies that native seq_id memory retains the entire contiguous prefix [0 .. expectedLen - 1].
+        // Guards against compact SWA caches or partial evictions where llama_memory_seq_rm succeeds
+        // even though older positions were overwritten (seqPosMin > 0).
+        public func IsContiguousPrefixResident(expectedLen int32, seqPosMin int32, seqPosMax int32) bool {
+            if expectedLen <= 0 {
+                return true
+            }
+            return seqPosMin == 0 && seqPosMax == expectedLen - 1
+        }
+
         public func TokensEqual(a[]int32, b[]int32) bool {
             if a.Length != b.Length {
                 return false

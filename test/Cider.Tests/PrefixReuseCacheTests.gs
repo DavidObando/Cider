@@ -460,6 +460,70 @@ public class PrefixReuseCacheTests {
         Assert.Equal(95, omitBackend.DecidePassthrough(req).Usage.CachedTokens)
         Assert.Equal(95, (await omitBackend.DecidePassthroughAsync(req)).Usage.CachedTokens)
     }
+
+    @Fact
+    public func LlamaCppBackend_EnablesFullSwaStorage_AndVerifiesContiguousResidentPrefixRange() {
+        var baseParams = LlamaContextParams()
+        baseParams.swa_full = uint8(0)
+        let configured = LlamaCppBackend.BuildContextParams(baseParams, 4096U, 512U, nint(123), nint(456))
+        Assert.Equal(4096U, configured.n_ctx)
+        Assert.Equal(512U, configured.n_batch)
+        Assert.Equal(512U, configured.n_ubatch)
+        Assert.Equal(1U, configured.n_seq_max)
+        Assert.Equal(uint8(1), configured.no_perf)
+        Assert.Equal(uint8(1), configured.swa_full)
+        Assert.Equal(nint(123), configured.abort_callback)
+        Assert.Equal(nint(456), configured.abort_callback_data)
+
+        // Contiguous [0 .. expectedLen - 1] is accepted; SWA-evicted ranges (posMin > 0) or mismatched tails are rejected.
+        Assert.True(PrefixTokenTracker.IsContiguousPrefixResident(0, -1, -1))
+        Assert.True(PrefixTokenTracker.IsContiguousPrefixResident(100, 0, 99))
+        Assert.False(PrefixTokenTracker.IsContiguousPrefixResident(100, 12, 99))
+        Assert.False(PrefixTokenTracker.IsContiguousPrefixResident(100, 0, 98))
+        Assert.False(PrefixTokenTracker.IsContiguousPrefixResident(100, -1, -1))
+    }
+
+    @Fact
+    public func ServerCliOptions_DistinguishesExplicitZeroPrefixCacheLimitsFromOmittedDefaults() {
+        // Omitted flags keep negative sentinels and preserve backend defaults (8 entries / 256 MiB).
+        let defaultOpts = ServerCliOptions.Parse([]string{"--backend", "llamacpp"})
+        Assert.True(defaultOpts.EnablePrefixCache)
+        Assert.Equal(-1, defaultOpts.PrefixCacheEntries)
+        Assert.Equal(-1, defaultOpts.PrefixCacheMaxMb)
+        let defaultCache = PrefixStateCache(maxEntries: 8, maxBytes: 256L * 1024L * 1024L)
+        defaultOpts.ApplyPrefixCacheLimits(defaultCache)
+        Assert.Equal(8, defaultCache.MaxEntries)
+        Assert.Equal(256L * 1024L * 1024L, defaultCache.MaxBytes)
+        Assert.True(defaultCache.IsEnabled)
+
+        // Explicit 0 disables hybrid/recurrent snapshot retention while leaving EnablePrefixCache true.
+        let zeroEntriesOpts = ServerCliOptions.Parse([]string{"--prefix-cache-entries", "0"})
+        Assert.True(zeroEntriesOpts.EnablePrefixCache)
+        Assert.Equal(0, zeroEntriesOpts.PrefixCacheEntries)
+        Assert.Equal(-1, zeroEntriesOpts.PrefixCacheMaxMb)
+        let zeroEntriesCache = PrefixStateCache(maxEntries: 8, maxBytes: 256L * 1024L * 1024L)
+        zeroEntriesOpts.ApplyPrefixCacheLimits(zeroEntriesCache)
+        Assert.Equal(0, zeroEntriesCache.MaxEntries)
+        Assert.Equal(256L * 1024L * 1024L, zeroEntriesCache.MaxBytes)
+        Assert.False(zeroEntriesCache.IsEnabled)
+
+        let zeroMbOpts = ServerCliOptions.Parse([]string{"--prefix-cache-max-mb", "0"})
+        Assert.True(zeroMbOpts.EnablePrefixCache)
+        Assert.Equal(-1, zeroMbOpts.PrefixCacheEntries)
+        Assert.Equal(0, zeroMbOpts.PrefixCacheMaxMb)
+        let zeroMbCache = PrefixStateCache(maxEntries: 8, maxBytes: 256L * 1024L * 1024L)
+        zeroMbOpts.ApplyPrefixCacheLimits(zeroMbCache)
+        Assert.Equal(8, zeroMbCache.MaxEntries)
+        Assert.Equal(0L, zeroMbCache.MaxBytes)
+        Assert.False(zeroMbCache.IsEnabled)
+
+        // Explicit positive limits override defaults.
+        let customOpts = ServerCliOptions.Parse([]string{"--prefix-cache-entries", "16", "--prefix-cache-max-mb", "64"})
+        let customCache = PrefixStateCache(maxEntries: 8, maxBytes: 256L * 1024L * 1024L)
+        customOpts.ApplyPrefixCacheLimits(customCache)
+        Assert.Equal(16, customCache.MaxEntries)
+        Assert.Equal(64L * 1024L * 1024L, customCache.MaxBytes)
+    }
 }
 
 internal class StubCachedTokensHttpHandler : HttpMessageHandler {

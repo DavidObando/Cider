@@ -117,14 +117,13 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         Marshal.WriteInt32(abortFlagPtr, 0)
         Interlocked.MemoryBarrier()
 
-        var cParams = LlamaCppInterop.llama_context_default_params()
-        cParams.n_ctx = contextSize
-        cParams.n_batch = batchSize
-        cParams.n_ubatch = batchSize
-        cParams.n_seq_max = 1U
-        cParams.no_perf = uint8(1)
-        cParams.abort_callback = LlamaCppBackend.abortCallbackPtr
-        cParams.abort_callback_data = abortFlagPtr
+        let cParams = LlamaCppBackend.BuildContextParams(
+            LlamaCppInterop.llama_context_default_params(),
+            contextSize,
+            batchSize,
+            LlamaCppBackend.abortCallbackPtr,
+            abortFlagPtr
+        )
 
         let options = device ?? LlamaDeviceOptions.Auto(nGpuLayers)
         var loaded LlamaLoadedModel
@@ -196,6 +195,28 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         }
 
         public func IsAvailable() bool -> LlamaCppInterop.IsAvailable()
+
+        // Configures llama_context_params for single-sequence prefix reuse, enabling full-size SWA
+        // storage (swa_full = 1) so sliding-window attention layers never overwrite older prefix cells
+        // across llama_memory_seq_rm rewinds.
+        internal func BuildContextParams(
+            baseParams LlamaContextParams,
+            contextSize uint32,
+            batchSize uint32,
+            abortCallback nint,
+            abortFlagPtr nint
+        ) LlamaContextParams {
+            var cParams = baseParams
+            cParams.n_ctx = contextSize
+            cParams.n_batch = batchSize
+            cParams.n_ubatch = batchSize
+            cParams.n_seq_max = 1U
+            cParams.no_perf = uint8(1)
+            cParams.swa_full = uint8(1)
+            cParams.abort_callback = abortCallback
+            cParams.abort_callback_data = abortFlagPtr
+            return cParams
+        }
 
         public func TryCreate(
             modelOrPath string,
@@ -476,12 +497,17 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                         } else {
                             false
                         }
-                        if !rmOk {
+                        if !rmOk || !HasContiguousPrefixInMemory(effectiveLcp) {
                             if memPtr != IntPtr.Zero {
                                 LlamaCppInterop.llama_memory_clear(memPtr, false)
                             }
                             effectiveLcp = 0
                         }
+                    } else if effectiveLcp > 0 && !HasContiguousPrefixInMemory(effectiveLcp) {
+                        if memPtr != IntPtr.Zero {
+                            LlamaCppInterop.llama_memory_clear(memPtr, false)
+                        }
+                        effectiveLcp = 0
                     }
 
                     let deltaCount = prefixLen - effectiveLcp
@@ -615,7 +641,8 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                             prefixLen
                         }
                         let rmOk = if memPtr != IntPtr.Zero {
-                            LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, rewindPos, -1) != uint8(0)
+                            LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, rewindPos, -1) != uint8(0) &&
+                                HasContiguousPrefixInMemory(rewindPos)
                         } else {
                             false
                         }
@@ -739,24 +766,24 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                 branchResults[b] = branchRes
             }
 
-            // Retain exact shared prefix KV state in seq_id=0 for the next request (pure-attention models).
+            // Retain exact shared prefix KV state in seq_id=0 for the next request (pure-attention models),
+            // verifying that the full contiguous prefix [0 .. prefixLen - 1] remains resident in memory.
             if !isHybridOrRecurrent && reuseAcrossRequests && prefixLen > 0 {
-                if lastBranchSuffixLen > 0 {
-                    let rmOk = if memPtr != IntPtr.Zero {
-                        LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, prefixLen, -1) != uint8(0)
-                    } else {
-                        false
-                    }
-                    if rmOk {
-                        prefixTracker.SetResidentTokens(prefixTokens)
-                    } else {
-                        prefixTracker.Reset()
-                        if memPtr != IntPtr.Zero {
-                            LlamaCppInterop.llama_memory_clear(memPtr, false)
-                        }
-                    }
+                let retained = if lastBranchSuffixLen > 0 {
+                    memPtr != IntPtr.Zero && LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, prefixLen, -1) != uint8(
+                        0
+                    ) &&
+                        HasContiguousPrefixInMemory(prefixLen)
                 } else {
+                    HasContiguousPrefixInMemory(prefixLen)
+                }
+                if retained {
                     prefixTracker.SetResidentTokens(prefixTokens)
+                } else {
+                    prefixTracker.Reset()
+                    if memPtr != IntPtr.Zero {
+                        LlamaCppInterop.llama_memory_clear(memPtr, false)
+                    }
                 }
             } else {
                 prefixTracker.Reset()
@@ -791,6 +818,18 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                 WriteAbortFlag(0)
             }
         }
+    }
+
+    private func HasContiguousPrefixInMemory(expectedLen int32) bool {
+        if expectedLen <= 0 {
+            return true
+        }
+        if memPtr == IntPtr.Zero {
+            return false
+        }
+        let posMin = LlamaCppInterop.llama_memory_seq_pos_min(memPtr, 0)
+        let posMax = LlamaCppInterop.llama_memory_seq_pos_max(memPtr, 0)
+        return PrefixTokenTracker.IsContiguousPrefixResident(expectedLen, posMin, posMax)
     }
 
     private func TryCaptureSequenceStateBytes(branchCount int32, reuseAcrossRequests bool)[]?uint8 {
