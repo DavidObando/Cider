@@ -564,12 +564,15 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                 }
                 cancellationToken.ThrowIfCancellationRequested()
 
-                if prefixLen > 0 && !exactCacheHit && (branchCount > 1 || reuseAcrossRequests) {
-                    let captured = TryCaptureSequenceStateBytes()
+                if prefixLen > 0 && !exactCacheHit && prefixStateCache.ShouldAttemptCapture(
+                    branchCount,
+                    reuseAcrossRequests
+                ) {
+                    let captured = TryCaptureSequenceStateBytes(branchCount, reuseAcrossRequests)
                     cancellationToken.ThrowIfCancellationRequested()
                     if let snap = captured && snap.Length > 0 {
                         prefixSnapshotBytes = snap
-                        if reuseAcrossRequests {
+                        if reuseAcrossRequests && prefixStateCache.CanAccept(int64(snap.Length)) {
                             prefixStateCache.Put(prefixTokens, snap)
                         }
                     }
@@ -790,13 +793,17 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         }
     }
 
-    private func TryCaptureSequenceStateBytes()[]?uint8 {
+    private func TryCaptureSequenceStateBytes(branchCount int32, reuseAcrossRequests bool)[]?uint8 {
         if ctxPtr == IntPtr.Zero {
             return nil
         }
         let flags = LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
         let reqSize = LlamaCppInterop.llama_state_seq_get_size_ext(ctxPtr, 0, flags)
-        if reqSize == nuint(0) || reqSize > nuint(Int32.MaxValue) {
+        if reqSize == nuint(0) || reqSize > nuint(Int32.MaxValue) || !prefixStateCache.ShouldCopySnapshot(
+            branchCount,
+            reuseAcrossRequests,
+            int64(reqSize)
+        ) {
             return nil
         }
         let data = GC.AllocateUninitializedArray[uint8](int32(reqSize), pinned: false)

@@ -5,6 +5,9 @@ import Cider.Native
 import Cider.Server
 import System
 import System.Collections.Generic
+import System.Net
+import System.Net.Http
+import System.Text
 import System.Threading
 import System.Threading.Tasks
 import Xunit
@@ -388,6 +391,103 @@ public class PrefixReuseCacheTests {
         } finally {
             server.Stop()
         }
+    }
+
+    @Fact
+    public func PrefixStateCache_SkipsSingleBranchCaptureWhenDisabledOrOversized_WhileKeepingMultiBranchCheckpoints() {
+        let disabledByEntries = PrefixStateCache(maxEntries: 0, maxBytes: 4096L)
+        Assert.False(disabledByEntries.IsEnabled)
+        Assert.False(disabledByEntries.ShouldAttemptCapture(1, true))
+        Assert.False(disabledByEntries.ShouldCopySnapshot(1, true, 128L))
+        // Multi-branch still captures a temporary checkpoint for intra-request branch restore.
+        Assert.True(disabledByEntries.ShouldAttemptCapture(2, true))
+        Assert.True(disabledByEntries.ShouldCopySnapshot(2, true, 128L))
+        Assert.False(disabledByEntries.CanAccept(128L))
+
+        let disabledByBytes = PrefixStateCache(maxEntries: 4, maxBytes: 0L)
+        Assert.False(disabledByBytes.IsEnabled)
+        Assert.False(disabledByBytes.ShouldAttemptCapture(1, true))
+        Assert.False(disabledByBytes.ShouldCopySnapshot(1, true, 128L))
+        Assert.True(disabledByBytes.ShouldAttemptCapture(3, false))
+        Assert.True(disabledByBytes.ShouldCopySnapshot(3, false, 128L))
+
+        let bounded = PrefixStateCache(maxEntries: 4, maxBytes: 1024L)
+        Assert.True(bounded.IsEnabled)
+        // Single-branch with reuse disabled skips capture completely.
+        Assert.False(bounded.ShouldAttemptCapture(1, false))
+        Assert.False(bounded.ShouldCopySnapshot(1, false, 512L))
+        // Single-branch with reuse enabled checks snapshot size against MaxBytes before allocation/copy.
+        Assert.True(bounded.ShouldAttemptCapture(1, true))
+        Assert.True(bounded.ShouldCopySnapshot(1, true, 1024L))
+        Assert.False(bounded.ShouldCopySnapshot(1, true, 1025L))
+        Assert.False(bounded.ShouldCopySnapshot(1, true, 0L))
+        // Multi-branch retains temporary checkpoint even when snapshot size exceeds PrefixCacheMaxBytes.
+        Assert.True(bounded.ShouldAttemptCapture(2, true))
+        Assert.True(bounded.ShouldCopySnapshot(2, true, 2048L))
+        Assert.False(bounded.CanAccept(2048L))
+    }
+
+    @Fact
+    public async func SystemOneHttpBackend_PreservesExplicitZeroCachedTokensInBody_AndFallsBackToHeaderOnlyWhenOmitted() {
+        let req = DecisionRequest.Create(
+            "jev-latest",
+            "Customer asks for a refund.",
+            NamedQuestion("refund", Question.Noul("Is a refund requested?", "Yes", "No"))
+        )
+
+        let bodyExplicitZero = "{\"model\":\"jev-1.13.0\",\"answers\":{\"refund\":{\"type\":\"noul\",\"noul\":0.9}},\"usage\":{\"input_tokens\":120,\"output_tokens\":0,\"cached_tokens\":0}}"
+        let bodyExplicitPositive = "{\"model\":\"jev-1.13.0\",\"answers\":{\"refund\":{\"type\":\"noul\",\"noul\":0.9}},\"usage\":{\"input_tokens\":120,\"output_tokens\":0,\"cached_tokens\":40}}"
+        let bodyOmitted = "{\"model\":\"jev-1.13.0\",\"answers\":{\"refund\":{\"type\":\"noul\",\"noul\":0.9}},\"usage\":{\"input_tokens\":120,\"output_tokens\":0}}"
+
+        // Explicit cached_tokens: 0 in JSON body must NOT be overwritten by positive x-systemone-cached-tokens header.
+        using let zeroHandler = StubCachedTokensHttpHandler(bodyExplicitZero, "95")
+        using let zeroHttp = HttpClient(zeroHandler)
+        let zeroBackend = SystemOneHttpBackend(zeroHttp, "http://127.0.0.1/v1/systemone", maxRetries: 0)
+        Assert.Equal(0, zeroBackend.DecidePassthrough(req).Usage.CachedTokens)
+        Assert.Equal(0, (await zeroBackend.DecidePassthroughAsync(req)).Usage.CachedTokens)
+
+        // Explicit nonzero cached_tokens in JSON body is preserved over the diagnostic header.
+        using let posHandler = StubCachedTokensHttpHandler(bodyExplicitPositive, "95")
+        using let posHttp = HttpClient(posHandler)
+        let posBackend = SystemOneHttpBackend(posHttp, "http://127.0.0.1/v1/systemone", maxRetries: 0)
+        Assert.Equal(40, posBackend.DecidePassthrough(req).Usage.CachedTokens)
+        Assert.Equal(40, (await posBackend.DecidePassthroughAsync(req)).Usage.CachedTokens)
+
+        // Omitted cached_tokens in JSON body falls back to the x-systemone-cached-tokens header.
+        using let omitHandler = StubCachedTokensHttpHandler(bodyOmitted, "95")
+        using let omitHttp = HttpClient(omitHandler)
+        let omitBackend = SystemOneHttpBackend(omitHttp, "http://127.0.0.1/v1/systemone", maxRetries: 0)
+        Assert.Equal(95, omitBackend.DecidePassthrough(req).Usage.CachedTokens)
+        Assert.Equal(95, (await omitBackend.DecidePassthroughAsync(req)).Usage.CachedTokens)
+    }
+}
+
+internal class StubCachedTokensHttpHandler : HttpMessageHandler {
+    private let responseJson string
+    private let cachedTokensHeader string?
+
+    public init(responseJson string, cachedTokensHeader string?) {
+        this.responseJson = responseJson
+        this.cachedTokensHeader = cachedTokensHeader
+    }
+
+    protected override func Send(request HttpRequestMessage, cancellationToken CancellationToken) HttpResponseMessage {
+        return BuildResponse()
+    }
+
+    protected override func SendAsync(request HttpRequestMessage, cancellationToken CancellationToken) Task[
+        HttpResponseMessage
+    ] {
+        return Task.FromResult[HttpResponseMessage](BuildResponse())
+    }
+
+    private func BuildResponse() HttpResponseMessage {
+        let msg = HttpResponseMessage(HttpStatusCode.OK)
+        msg.Content = StringContent(responseJson, Encoding.UTF8, "application/json")
+        if let hdr = cachedTokensHeader {
+            msg.Headers.TryAddWithoutValidation("x-systemone-cached-tokens", hdr)
+        }
+        return msg
     }
 }
 

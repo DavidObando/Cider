@@ -163,6 +163,32 @@ public class PrefixStateCache {
 
     public prop Count int32 -> lru.Count
     public prop TotalBytes int64 -> totalBytes
+    public prop IsEnabled bool -> maxEntries > 0 && maxBytes > 0L
+
+    // Returns true when a snapshot of snapshotSizeBytes can be stored under current cache limits.
+    public func CanAccept(snapshotSizeBytes int64) bool ->
+    maxEntries > 0 && maxBytes > 0L && snapshotSizeBytes > 0L && snapshotSizeBytes <= maxBytes
+
+    // Returns true when a hybrid/recurrent request should query native snapshot size for capture.
+    // Single-branch requests skip capture entirely when cross-request caching is disabled by flag or limits,
+    // while multi-branch requests still require a temporary checkpoint for intra-request branch restore.
+    public func ShouldAttemptCapture(branchCount int32, reuseAcrossRequests bool) bool {
+        if branchCount > 1 {
+            return true
+        }
+        return reuseAcrossRequests && IsEnabled
+    }
+
+    // Returns true when a queried native snapshot of size snapshotSizeBytes should be allocated and copied.
+    public func ShouldCopySnapshot(branchCount int32, reuseAcrossRequests bool, snapshotSizeBytes int64) bool {
+        if snapshotSizeBytes <= 0L {
+            return false
+        }
+        if branchCount > 1 {
+            return true
+        }
+        return reuseAcrossRequests && CanAccept(snapshotSizeBytes)
+    }
 
     public prop MaxEntries int32 {
         get -> maxEntries

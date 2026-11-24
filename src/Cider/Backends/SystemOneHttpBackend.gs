@@ -130,8 +130,13 @@ public class SystemOneHttpBackend : ILogitBackend {
 
                     if statusCode >= 200 && statusCode < 300 {
                         ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
-                        let parsed = SystemOneHttpBackend.ParseSystemOneResponse(respText, request)
-                        ApplyDiagnosticResponseHeaders(parsed, response)
+                        let (parsed, hasCachedTokensField) = SystemOneHttpBackend.ParseSystemOneResponseWithMetadata(
+                            respText,
+                            request
+                        )
+                        if !hasCachedTokensField {
+                            ApplyDiagnosticResponseHeaders(parsed, response)
+                        }
                         ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                         return parsed
                     }
@@ -217,8 +222,13 @@ public class SystemOneHttpBackend : ILogitBackend {
 
                     if statusCode >= 200 && statusCode < 300 {
                         ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
-                        let parsed = SystemOneHttpBackend.ParseSystemOneResponse(respText, request)
-                        ApplyDiagnosticResponseHeaders(parsed, response)
+                        let (parsed, hasCachedTokensField) = SystemOneHttpBackend.ParseSystemOneResponseWithMetadata(
+                            respText,
+                            request
+                        )
+                        if !hasCachedTokensField {
+                            ApplyDiagnosticResponseHeaders(parsed, response)
+                        }
                         ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                         return parsed
                     }
@@ -255,13 +265,10 @@ public class SystemOneHttpBackend : ILogitBackend {
     }
 
     private func ApplyDiagnosticResponseHeaders(parsed DecisionResponse, response HttpResponseMessage) {
-        if parsed.Usage.CachedTokens == 0 && response.Headers.TryGetValues(
-            "x-systemone-cached-tokens",
-            out let values
-        ) {
+        if response.Headers.TryGetValues("x-systemone-cached-tokens", out let values) {
             for raw in values {
                 if Int32.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out let cached) &&
-                    cached > 0 {
+                    cached >= 0 {
                     parsed.Usage = parsed.Usage with{CachedTokens = cached}
                     break
                 }
@@ -623,6 +630,15 @@ public class SystemOneHttpBackend : ILogitBackend {
 
         // Deserializes a TypeSafe Jev /v1/systemone JSON wire response into a DecisionResponse.
         public func ParseSystemOneResponse(jsonText string, request DecisionRequest) DecisionResponse {
+            let (resp, _) = ParseSystemOneResponseWithMetadata(jsonText, request)
+            return resp
+        }
+
+        // Deserializes a /v1/systemone JSON wire response and reports whether usage.cached_tokens was explicitly present.
+        internal func ParseSystemOneResponseWithMetadata(jsonText string, request DecisionRequest)(
+            response DecisionResponse,
+            hasCachedTokensField bool
+        ) {
             using let doc = JsonDocument.Parse(jsonText)
             let root = doc.RootElement
 
@@ -637,6 +653,7 @@ public class SystemOneHttpBackend : ILogitBackend {
             var inputTokens = 0
             var outputTokens = 0
             var cachedTokens = 0
+            var hasCachedTokensField = false
             if root.TryGetProperty("usage", out let usageElem) && usageElem.ValueKind == JsonValueKind.Object {
                 if usageElem.TryGetProperty("input_tokens", out let inElem) && inElem.TryGetInt32(out let inTok) {
                     inputTokens = inTok
@@ -648,6 +665,7 @@ public class SystemOneHttpBackend : ILogitBackend {
                     out let cacheTok
                 ) {
                     cachedTokens = cacheTok
+                    hasCachedTokensField = true
                 }
             }
 
@@ -711,7 +729,7 @@ public class SystemOneHttpBackend : ILogitBackend {
                 Math.Max(1, namedAnswers.Length),
                 minObservedMass
             )
-            return resp
+            return resp, hasCachedTokensField
         }
 
         private func IsRatingDigit(key string) bool {
