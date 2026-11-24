@@ -8,6 +8,39 @@ import System.Text.Json
 // Resolves local Ollama model names (e.g. "qwen3.8:27b", "qwen3:0.6b") directly to their
 // on-disk GGUF blob files under ~/.ollama/models/blobs/ without requiring the Ollama daemon.
 public shared class OllamaBlobResolver {
+
+    // Repo parts may contain a namespace separator ("namespace/model"); each segment must be safe.
+    private func IsSafeRepoPart(repoPart string) bool {
+        if repoPart.Length == 0 || repoPart.Length > 256 {
+            return false
+        }
+        for segment in repoPart.Split('/') {
+            if segment.Length == 0 || segment == "." || segment == ".." {
+                return false
+            }
+            for ch in segment {
+                let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-'
+                if !ok {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private func IsSafeTag(tag string) bool {
+        if tag.Length == 0 || tag.Length > 128 {
+            return false
+        }
+        for ch in tag {
+            let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-'
+            if !ok {
+                return false
+            }
+        }
+        return true
+    }
+
     public func GetDefaultModelsRoot() string {
         let envModels = Environment.GetEnvironmentVariable("OLLAMA_MODELS")
         if let customRoot = envModels && customRoot.Length > 0 {
@@ -42,6 +75,10 @@ public shared class OllamaBlobResolver {
             if tagPart.Length == 0 {
                 tagPart = "latest"
             }
+        }
+
+        if !IsSafeRepoPart(repoPart) || !IsSafeTag(tagPart) {
+            return nil
         }
 
         var namespaceAndModel = repoPart
