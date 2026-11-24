@@ -287,7 +287,16 @@ public class SystemOneHttpBackend : ILogitBackend {
             return resp
         }
 
-        // Converts a parsed DecisionResponse into a BatchScoreResult with log-probabilities matching branch.Labels.
+    
+    private func IsRatingDigit(key string) bool {
+        if key.Length != 1 {
+            return false
+        }
+        let ch = key[0]
+        return ch >= '1' && ch <= '9'
+    }
+
+    // Converts a parsed DecisionResponse into a BatchScoreResult with log-probabilities matching branch.Labels.
         public func ConvertResponseToBatchScore(response DecisionResponse, batch PlannedPromptBatch) BatchScoreResult {
             let branchCount = batch.Branches.Length
             let branchResults = [branchCount]BranchLogitResult
@@ -317,10 +326,18 @@ public class SystemOneHttpBackend : ILogitBackend {
                                 prob = ans.NoulValue
                             } else if semKey == "false" {
                                 prob = 1.0 - ans.NoulValue
-                            } else if semKey == "9" {
-                                prob = ans.NoulValue
-                            } else if semKey == "1" {
-                                prob = 1.0 - ans.NoulValue
+                            } else if IsRatingDigit(semKey) {
+                                // 9-point rubric: digit i represents truth level i/10.
+                                // Invert the design mapping to recover the expected truth level r,
+                                // then place mass on the digit nearest to r.
+                                let r = ((ans.NoulValue - 0.01) / 0.98 * 0.80 + 0.1) * 10.0
+                                let nearest = Math.Clamp(Math.Round(r), 1.0, 9.0)
+                                let digit = int32(Math.Round(double(semKey[0] - '0')))
+                                prob = if digit == int32(nearest) {
+                                    1.0
+                                } else {
+                                    1e-12
+                                }
                             }
                         }
 
