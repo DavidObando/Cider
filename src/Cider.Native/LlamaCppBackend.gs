@@ -6,12 +6,14 @@ import System.Collections.Generic
 import System.IO
 import System.Runtime.InteropServices
 import System.Text
+import System.Threading
+import System.Threading.Tasks
 
 // In-process libllama (CPU, Metal, Vulkan or CUDA) execution backend that loads GGUF weights once,
 // evaluates the shared state prefix once on seq_id=0, reuses/branches prefix KV or
 // recurrent state across question branches, and reads exact vocabulary logits via float*.
 public class LlamaCppBackend : ILogitBackend, IDisposable {
-    private let syncRoot object = Object()
+    private let gate SemaphoreSlim = SemaphoreSlim(1, 1)
     private let modelPath string
     private let modelName string
     private let gpuLayers int32
@@ -22,6 +24,9 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
     private var ctxPtr nint = IntPtr.Zero
     private var vocabPtr nint = IntPtr.Zero
     private var memPtr nint = IntPtr.Zero
+    private var abortFlagPtr nint = IntPtr.Zero
+    private var activeRequestGen int64 = 0L
+    private var disposeStarted int32 = 0
     private var nVocab int32 = 0
     private var isHybridOrRecurrent bool = false
     private var vocabLogits[]float32 = []float32{}
@@ -63,15 +68,29 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
 
         LlamaCppInterop.EnsureBackendInitialized()
 
+        abortFlagPtr = Marshal.AllocHGlobal(4)
+        Marshal.WriteInt32(abortFlagPtr, 0)
+        Interlocked.MemoryBarrier()
+
         var cParams = LlamaCppInterop.llama_context_default_params()
         cParams.n_ctx = contextSize
         cParams.n_batch = batchSize
         cParams.n_ubatch = batchSize
         cParams.n_seq_max = 1U
         cParams.no_perf = uint8(1)
+        cParams.abort_callback = LlamaCppBackend.abortCallbackPtr
+        cParams.abort_callback_data = abortFlagPtr
 
         let options = device ?? LlamaDeviceOptions.Auto(nGpuLayers)
-        let loaded = LlamaLoadedModel.Load(validPath, options, cParams)
+        var loaded LlamaLoadedModel
+        try {
+            loaded = LlamaLoadedModel.Load(validPath, options, cParams)
+        } catch (Exception) {
+            Marshal.FreeHGlobal(abortFlagPtr)
+            abortFlagPtr = IntPtr.Zero
+            rethrow
+        }
+
         let loadedModel = loaded.Model
         let createdCtx = loaded.Context
         modelPtr = loadedModel
@@ -95,6 +114,29 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
     }
 
     shared {
+        // Process-lifetime callback delegate + native function pointer so the delegate is never GC'd
+        // while any native llama_context or ggml backend holds a pointer to it.
+        private var abortCallbackDelegate LlamaAbortCallback? = nil
+        private var abortCallbackPtr nint = IntPtr.Zero
+
+        init {
+            let cb LlamaAbortCallback = (userData nint) -> LlamaCppBackend.AbortCallbackHandler(userData)
+            abortCallbackDelegate = cb
+            abortCallbackPtr = Marshal.GetFunctionPointerForDelegate(cb)
+        }
+
+        private func AbortCallbackHandler(userData nint) uint8 {
+            if userData == IntPtr.Zero {
+                return uint8(0)
+            }
+            Interlocked.MemoryBarrier()
+            return if Marshal.ReadInt32(userData) != 0 {
+                uint8(1)
+            } else {
+                uint8(0)
+            }
+        }
+
         public func IsAvailable() bool -> LlamaCppInterop.IsAvailable()
 
         public func TryCreate(
@@ -184,28 +226,81 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         return resolvedId
     }
 
-    public func (ILogitBackend) ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
-        return ScoreBatch(batch, request)
+    public func ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
+        return ScoreBatch(batch, request, CancellationToken.None)
     }
 
-    public func ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
-        lock syncRoot {
+    public func ScoreBatch(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken
+    ) BatchScoreResult {
+        cancellationToken.ThrowIfCancellationRequested()
+        EnsureNotDisposed()
+        gate.Wait(cancellationToken)
+        try {
+            return ScoreBatchLocked(batch, request, cancellationToken)
+        } finally {
+            gate.Release()
+        }
+    }
+
+    public async func ScoreBatchAsync(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) BatchScoreResult {
+        cancellationToken.ThrowIfCancellationRequested()
+        EnsureNotDisposed()
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false)
+        try {
+            cancellationToken.ThrowIfCancellationRequested()
             EnsureNotDisposed()
+            return await Task.Run(() -> ScoreBatchLocked(batch, request, cancellationToken)).ConfigureAwait(false)
+        } finally {
+            gate.Release()
+        }
+    }
 
-            let branchCount = batch.Branches.Length
-            let branchResults = [branchCount]BranchLogitResult
-            let versionName = if modelName.Length > 0 {
-                modelName
-            } else {
-                request.Model
-            }
+    private func ScoreBatchLocked(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken
+    ) BatchScoreResult {
+        EnsureNotDisposed()
+        cancellationToken.ThrowIfCancellationRequested()
 
-            if branchCount == 0 {
-                let emptyBatch = BatchScoreResult()
-                emptyBatch.ModelVersion = versionName
-                emptyBatch.BranchResults = branchResults
-                return emptyBatch
+        let branchCount = batch.Branches.Length
+        let branchResults = [branchCount]BranchLogitResult
+        let versionName = if modelName.Length > 0 {
+            modelName
+        } else {
+            request.Model
+        }
+
+        if branchCount == 0 {
+            let emptyBatch = BatchScoreResult()
+            emptyBatch.ModelVersion = versionName
+            emptyBatch.BranchResults = branchResults
+            return emptyBatch
+        }
+
+        let gen = Interlocked.Increment(ref activeRequestGen)
+        WriteAbortFlag(0)
+        var reg CancellationTokenRegistration = default
+        var needsMemoryCleanup = false
+        var prefixStatePtr nint = IntPtr.Zero
+        var prefixStateSize nuint = nuint(0)
+
+        try {
+            if cancellationToken.CanBeCanceled {
+                reg = cancellationToken.Register(() -> {
+                    if Interlocked.Read(in activeRequestGen) == gen {
+                        WriteAbortFlag(1)
+                    }
+                })
             }
+            cancellationToken.ThrowIfCancellationRequested()
 
             if memPtr != IntPtr.Zero {
                 LlamaCppInterop.llama_memory_clear(memPtr, false)
@@ -213,164 +308,191 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
 
             let prefixTokens = Tokenize(batch.SharedPrefix, true, true)
             let prefixLen = prefixTokens.Length
+            cancellationToken.ThrowIfCancellationRequested()
 
             let firstSuffixTokens = Tokenize(batch.Branches[0].QuestionSuffix, false, true)
             let needPrefixLogits = firstSuffixTokens.Length == 0
+            cancellationToken.ThrowIfCancellationRequested()
 
             if prefixLen > 0 {
-                DecodeTokens(prefixTokens, 0, 0, needPrefixLogits)
+                DecodeTokens(prefixTokens, 0, 0, needPrefixLogits, cancellationToken)
             }
+            cancellationToken.ThrowIfCancellationRequested()
 
-            var prefixStatePtr nint = IntPtr.Zero
-            var prefixStateSize nuint = nuint(0)
-
-            try {
-                if branchCount > 1 && isHybridOrRecurrent && prefixLen > 0 {
-                    let reqSize = LlamaCppInterop.llama_state_seq_get_size_ext(
+            if branchCount > 1 && isHybridOrRecurrent && prefixLen > 0 {
+                let reqSize = LlamaCppInterop.llama_state_seq_get_size_ext(
+                    ctxPtr,
+                    0,
+                    LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
+                )
+                cancellationToken.ThrowIfCancellationRequested()
+                if reqSize > nuint(0) {
+                    prefixStatePtr = Marshal.AllocHGlobal(nint(reqSize))
+                    prefixStateSize = LlamaCppInterop.llama_state_seq_get_data_ext(
                         ctxPtr,
+                        prefixStatePtr,
+                        reqSize,
                         0,
                         LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
                     )
-                    if reqSize > nuint(0) {
-                        prefixStatePtr = Marshal.AllocHGlobal(nint(reqSize))
-                        prefixStateSize = LlamaCppInterop.llama_state_seq_get_data_ext(
-                            ctxPtr,
-                            prefixStatePtr,
-                            reqSize,
-                            0,
-                            LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
-                        )
-                    }
+                }
+            }
+
+            var totalInput = 0
+            var totalCached = 0
+
+            // Evaluate one question suffix per llama_decode on seq_id=0 (n_seq_max=1), rewinding
+            // KV memory (pure attention) or restoring the saved sequence checkpoint (hybrid SSM)
+            // after each branch. This guarantees exact question independence and avoids multi-sequence
+            // batch decode probability drift observed in llama.cpp under quantized weights.
+            for b in 0 ... branchCount {
+                cancellationToken.ThrowIfCancellationRequested()
+                let branch = batch.Branches[b]
+                let suffixTokens = if b == 0 {
+                    firstSuffixTokens
+                } else {
+                    Tokenize(branch.QuestionSuffix, false, true)
                 }
 
-                var totalInput = 0
-                var totalCached = 0
-
-                // Evaluate one question suffix per llama_decode on seq_id=0 (n_seq_max=1), rewinding
-                // KV memory (pure attention) or restoring the saved sequence checkpoint (hybrid SSM)
-                // after each branch. This guarantees exact question independence and avoids multi-sequence
-                // batch decode probability drift observed in llama.cpp under quantized weights.
-                for b in 0 ... branchCount {
-                    let branch = batch.Branches[b]
-                    let suffixTokens = if b == 0 {
-                        firstSuffixTokens
-                    } else {
-                        Tokenize(branch.QuestionSuffix, false, true)
-                    }
-
-                    if b > 0 {
-                        if !isHybridOrRecurrent {
-                            let rmOk = if memPtr != IntPtr.Zero {
-                                LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, prefixLen, -1) != uint8(0)
-                            } else {
-                                false
-                            }
-                            if !rmOk {
-                                if memPtr != IntPtr.Zero {
-                                    LlamaCppInterop.llama_memory_clear(memPtr, false)
-                                }
-                                if prefixLen > 0 {
-                                    DecodeTokens(prefixTokens, 0, 0, false)
-                                }
-                            }
-                        } else if prefixStatePtr != IntPtr.Zero && prefixStateSize > nuint(0) {
-                            let restored = LlamaCppInterop.llama_state_seq_set_data_ext(
-                                ctxPtr,
-                                prefixStatePtr,
-                                prefixStateSize,
-                                0,
-                                LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
-                            )
-                            if restored == nuint(0) {
-                                if memPtr != IntPtr.Zero {
-                                    LlamaCppInterop.llama_memory_clear(memPtr, false)
-                                }
-                                if prefixLen > 0 {
-                                    DecodeTokens(prefixTokens, 0, 0, false)
-                                }
-                            }
+                if b > 0 {
+                    if !isHybridOrRecurrent {
+                        let rmOk = if memPtr != IntPtr.Zero {
+                            LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, prefixLen, -1) != uint8(0)
                         } else {
+                            false
+                        }
+                        if !rmOk {
                             if memPtr != IntPtr.Zero {
                                 LlamaCppInterop.llama_memory_clear(memPtr, false)
                             }
                             if prefixLen > 0 {
-                                DecodeTokens(prefixTokens, 0, 0, false)
+                                DecodeTokens(prefixTokens, 0, 0, false, cancellationToken)
                             }
                         }
+                    } else if prefixStatePtr != IntPtr.Zero && prefixStateSize > nuint(0) {
+                        let restored = LlamaCppInterop.llama_state_seq_set_data_ext(
+                            ctxPtr,
+                            prefixStatePtr,
+                            prefixStateSize,
+                            0,
+                            LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
+                        )
+                        if restored == nuint(0) {
+                            if memPtr != IntPtr.Zero {
+                                LlamaCppInterop.llama_memory_clear(memPtr, false)
+                            }
+                            if prefixLen > 0 {
+                                DecodeTokens(prefixTokens, 0, 0, false, cancellationToken)
+                            }
+                        }
+                    } else {
+                        if memPtr != IntPtr.Zero {
+                            LlamaCppInterop.llama_memory_clear(memPtr, false)
+                        }
+                        if prefixLen > 0 {
+                            DecodeTokens(prefixTokens, 0, 0, false, cancellationToken)
+                        }
                     }
+                }
 
-                    if suffixTokens.Length > 0 {
-                        DecodeTokens(suffixTokens, prefixLen, 0, true)
-                    }
+                cancellationToken.ThrowIfCancellationRequested()
+                if suffixTokens.Length > 0 {
+                    DecodeTokens(suffixTokens, prefixLen, 0, true, cancellationToken)
+                }
+                cancellationToken.ThrowIfCancellationRequested()
 
-                    var logitsPtr = LlamaCppInterop.llama_get_logits_ith(ctxPtr, -1)
-                    if logitsPtr == IntPtr.Zero {
-                        logitsPtr = LlamaCppInterop.llama_get_logits(ctxPtr)
-                    }
-                    if logitsPtr == IntPtr.Zero {
-                        throw InvalidOperationException(
-                            "llama_get_logits_ith returned a null pointer for branch '${branch.QuestionId}'"
+                var logitsPtr = LlamaCppInterop.llama_get_logits_ith(ctxPtr, -1)
+                if logitsPtr == IntPtr.Zero {
+                    logitsPtr = LlamaCppInterop.llama_get_logits(ctxPtr)
+                }
+                if logitsPtr == IntPtr.Zero {
+                    throw InvalidOperationException(
+                        "llama_get_logits_ith returned a null pointer for branch '${branch.QuestionId}'"
+                    )
+                }
+
+                Marshal.Copy(logitsPtr, vocabLogits, 0, nVocab)
+
+                let labelCount = branch.Labels.Length
+                let labelLogits = [labelCount]float64
+                let seenTokenIds = HashSet[int32]()
+                for i in 0 ... labelCount {
+                    let tokenId = ResolveLabelTokenId(branch.Labels[i].LabelToken)
+                    if !seenTokenIds.Add(tokenId) {
+                        throw DecisionValidationException(
+                            422,
+                            "labels",
+                            "Duplicate token ID resolved for branch labels"
                         )
                     }
-
-                    Marshal.Copy(logitsPtr, vocabLogits, 0, nVocab)
-
-                    let labelCount = branch.Labels.Length
-                    let labelLogits = [labelCount]float64
-                    let seenTokenIds = HashSet[int32]()
-                    for i in 0 ... labelCount {
-                        let tokenId = ResolveLabelTokenId(branch.Labels[i].LabelToken)
-                        if !seenTokenIds.Add(tokenId) {
-                            throw DecisionValidationException(
-                                422,
-                                "labels",
-                                "Duplicate token ID resolved for branch labels"
-                            )
-                        }
-                        if tokenId >= 0 && tokenId < nVocab {
-                            labelLogits[i] = float64(vocabLogits[tokenId])
-                        } else {
-                            labelLogits[i] = -100.0
-                        }
-                    }
-
-                    let fullVocabLse = ComputeFullVocabLogSumExp(vocabLogits, nVocab)
-                    let observedMass = DecisionMath.ComputeLabelMass(labelLogits, fullVocabLse)
-
-                    let inTokens = prefixLen + suffixTokens.Length
-                    let cachedTokens = if b == 0 {
-                        0
+                    if tokenId >= 0 && tokenId < nVocab {
+                        labelLogits[i] = float64(vocabLogits[tokenId])
                     } else {
-                        prefixLen
+                        labelLogits[i] = -100.0
                     }
-                    totalInput = totalInput + inTokens
-                    totalCached = totalCached + cachedTokens
-
-                    let branchRes = BranchLogitResult()
-                    branchRes.QuestionId = branch.QuestionId
-                    branchRes.PermutationIndex = branch.PermutationIndex
-                    branchRes.LabelLogits = labelLogits
-                    branchRes.ObservedLabelMass = observedMass
-                    branchRes.InputTokens = inTokens
-                    branchRes.CachedTokens = cachedTokens
-                    branchResults[b] = branchRes
                 }
 
-                let batchRes = BatchScoreResult()
-                batchRes.ModelVersion = versionName
-                batchRes.BranchResults = branchResults
-                batchRes.TotalInputTokens = totalInput
-                batchRes.TotalCachedTokens = totalCached
-                return batchRes
-            } finally {
-                if prefixStatePtr != IntPtr.Zero {
-                    Marshal.FreeHGlobal(prefixStatePtr)
+                let fullVocabLse = ComputeFullVocabLogSumExp(vocabLogits, nVocab)
+                let observedMass = DecisionMath.ComputeLabelMass(labelLogits, fullVocabLse)
+
+                let inTokens = prefixLen + suffixTokens.Length
+                let cachedTokens = if b == 0 {
+                    0
+                } else {
+                    prefixLen
                 }
+                totalInput = totalInput + inTokens
+                totalCached = totalCached + cachedTokens
+
+                let branchRes = BranchLogitResult()
+                branchRes.QuestionId = branch.QuestionId
+                branchRes.PermutationIndex = branch.PermutationIndex
+                branchRes.LabelLogits = labelLogits
+                branchRes.ObservedLabelMass = observedMass
+                branchRes.InputTokens = inTokens
+                branchRes.CachedTokens = cachedTokens
+                branchResults[b] = branchRes
+            }
+
+            let batchRes = BatchScoreResult()
+            batchRes.ModelVersion = versionName
+            batchRes.BranchResults = branchResults
+            batchRes.TotalInputTokens = totalInput
+            batchRes.TotalCachedTokens = totalCached
+            return batchRes
+        } catch (Exception) {
+            needsMemoryCleanup = true
+            rethrow
+        } finally {
+            // Invalidate generation before disposing the registration so any concurrent callback becomes a no-op,
+            // then wait for any in-flight callback to drain before clearing the unmanaged abort flag.
+            Interlocked.Increment(ref activeRequestGen)
+            reg.Dispose()
+
+            if prefixStatePtr != IntPtr.Zero {
+                Marshal.FreeHGlobal(prefixStatePtr)
+            }
+
+            if needsMemoryCleanup && !disposed && ctxPtr != IntPtr.Zero {
+                SynchronizeContext()
+                if memPtr != IntPtr.Zero {
+                    LlamaCppInterop.llama_memory_clear(memPtr, true)
+                }
+            }
+
+            if Volatile.Read(in disposeStarted) == 0 && !disposed {
+                WriteAbortFlag(0)
             }
         }
     }
 
-    private func DecodeTokens(tokens[]int32, startPos int32, seqId int32, outputLastLogits bool) {
+    private func DecodeTokens(
+        tokens[]int32,
+        startPos int32,
+        seqId int32,
+        outputLastLogits bool,
+        cancellationToken CancellationToken
+    ) {
         let total = tokens.Length
         if total == 0 {
             return
@@ -383,6 +505,7 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         }
         var offset = 0
         while offset < total {
+            cancellationToken.ThrowIfCancellationRequested()
             let remaining = total - offset
             let chunkLen = if remaining < maxChunk {
                 remaining
@@ -414,6 +537,13 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
 
                 let status = LlamaCppInterop.llama_decode(ctxPtr, nativeBatch)
                 if status != 0 {
+                    if cancellationToken.IsCancellationRequested || ReadAbortFlag() != 0 {
+                        cancellationToken.ThrowIfCancellationRequested()
+                        if Volatile.Read(in disposeStarted) != 0 {
+                            throw ObjectDisposedException("LlamaCppBackend")
+                        }
+                        throw OperationCanceledException("Native llama_decode was aborted")
+                    }
                     throw InvalidOperationException("llama_decode failed with code $status at pos ${startPos + offset}")
                 }
             } finally {
@@ -422,6 +552,32 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
 
             offset = offset + chunkLen
         }
+    }
+
+    private func WriteAbortFlag(value int32) {
+        let ptr = abortFlagPtr
+        if ptr != IntPtr.Zero {
+            Marshal.WriteInt32(ptr, value)
+            Interlocked.MemoryBarrier()
+        }
+    }
+
+    private func ReadAbortFlag() int32 {
+        let ptr = abortFlagPtr
+        if ptr == IntPtr.Zero {
+            return 0
+        }
+        Interlocked.MemoryBarrier()
+        return Marshal.ReadInt32(ptr)
+    }
+
+    private func SynchronizeContext() {
+        if ctxPtr == IntPtr.Zero {
+            return
+        }
+        try {
+            LlamaCppInterop.llama_synchronize(ctxPtr)
+        } catch (EntryPointNotFoundException) { }
     }
 
     private func ComputeFullVocabLogSumExp(logits[]float32, count int32) float64 {
@@ -459,7 +615,7 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
     }
 
     private func EnsureNotDisposed() {
-        if disposed {
+        if disposed || Volatile.Read(in disposeStarted) != 0 {
             throw ObjectDisposedException("LlamaCppBackend")
         }
     }
@@ -469,13 +625,22 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
     }
 
     public func Dispose() {
-        lock syncRoot {
+        if Interlocked.Exchange(ref disposeStarted, 1) != 0 {
+            return
+        }
+        // Abort any in-flight native decode so Dispose does not block indefinitely.
+        WriteAbortFlag(1)
+        gate.Wait()
+        try {
             if disposed {
                 return
             }
             disposed = true
 
             if ctxPtr != IntPtr.Zero {
+                try {
+                    LlamaCppInterop.llama_set_abort_callback(ctxPtr, IntPtr.Zero, IntPtr.Zero)
+                } catch (EntryPointNotFoundException) { }
                 LlamaCppInterop.llama_free(ctxPtr)
                 ctxPtr = IntPtr.Zero
             }
@@ -485,6 +650,12 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
             }
             vocabPtr = IntPtr.Zero
             memPtr = IntPtr.Zero
+            if abortFlagPtr != IntPtr.Zero {
+                Marshal.FreeHGlobal(abortFlagPtr)
+                abortFlagPtr = IntPtr.Zero
+            }
+        } finally {
+            gate.Release()
         }
     }
 }

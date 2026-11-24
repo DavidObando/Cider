@@ -7,6 +7,7 @@ import System.Net.Http
 import System.Text
 import System.Text.Json
 import System.Threading
+import System.Threading.Tasks
 
 // HTTP logit backend that evaluates single-token prefill logprobs via Ollama's POST /api/generate
 // endpoint with raw=true, stream=false, logprobs=true, and num_predict=1.
@@ -45,9 +46,18 @@ public class OllamaRawBackend : ILogitBackend {
         MaxConcurrency = if maxConcurrency > 0 { maxConcurrency } else { 1 }
     }
 
-    public func (ILogitBackend) Name() string -> "ollama-raw"
+    public func Name() string -> "ollama-raw"
 
-    public func (ILogitBackend) ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
+    public func ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
+        return ScoreBatch(batch, request, CancellationToken.None)
+    }
+
+    public func ScoreBatch(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken
+    ) BatchScoreResult {
+        cancellationToken.ThrowIfCancellationRequested()
         let modelName = if request.Model.Length > 0 { request.Model } else { batch.Model }
         let branchCount = batch.Branches.Length
         let results = [branchCount]BranchLogitResult
@@ -60,33 +70,37 @@ public class OllamaRawBackend : ILogitBackend {
         }
 
         // Evaluate branch 0 first to warm Ollama's KV prefix cache on pure-attention Qwen3 models.
-        let (firstResult, firstModel) = EvaluateBranch(batch.Branches[0], modelName)
+        let (firstResult, firstModel) = EvaluateBranch(batch.Branches[0], modelName, cancellationToken)
         results[0] = firstResult
 
         if branchCount > 1 {
             if MaxConcurrency <= 1 {
                 for bIdx in 1 ... branchCount {
-                    let (branchRes, _) = EvaluateBranch(batch.Branches[bIdx], modelName)
+                    cancellationToken.ThrowIfCancellationRequested()
+                    let (branchRes, _) = EvaluateBranch(batch.Branches[bIdx], modelName, cancellationToken)
                     results[bIdx] = branchRes
                 }
             } else {
                 let maxConc = MaxConcurrency
                 var waveStart = 1
                 while waveStart < branchCount {
+                    cancellationToken.ThrowIfCancellationRequested()
                     let waveEnd = Math.Min(waveStart + maxConc, branchCount)
                     if waveEnd - waveStart == 1 {
                         let idx = waveStart
-                        let (branchRes, _) = EvaluateBranch(batch.Branches[idx], modelName)
+                        let (branchRes, _) = EvaluateBranch(batch.Branches[idx], modelName, cancellationToken)
                         results[idx] = branchRes
                     } else {
-                        scope {
-                            for bIdx in waveStart ... waveEnd {
-                                let idx = bIdx
-                                go {
-                                    let (branchRes, _) = EvaluateBranch(batch.Branches[idx], modelName)
-                                    results[idx] = branchRes
-                                }
-                            }
+                        let waveCount = waveEnd - waveStart
+                        let tasks = [waveCount]Task[(BranchLogitResult, string)]
+                        for offset in 0 ... waveCount {
+                            let idx = waveStart + offset
+                            tasks[offset] = Task.Run(() -> EvaluateBranch(batch.Branches[idx], modelName, cancellationToken))
+                        }
+                        Task.WhenAll(tasks).GetAwaiter().GetResult()
+                        for offset in 0 ... waveCount {
+                            let (branchRes, _) = tasks[offset].GetAwaiter().GetResult()
+                            results[waveStart + offset] = branchRes
                         }
                     }
                     waveStart = waveEnd
@@ -109,19 +123,95 @@ public class OllamaRawBackend : ILogitBackend {
         return batchRes
     }
 
-    private func EvaluateBranch(branch PlannedQuestionBranch, modelName string) (result BranchLogitResult, modelVersion string) {
+    public async func ScoreBatchAsync(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) BatchScoreResult {
+        cancellationToken.ThrowIfCancellationRequested()
+        let modelName = if request.Model.Length > 0 { request.Model } else { batch.Model }
+        let branchCount = batch.Branches.Length
+        let results = [branchCount]BranchLogitResult
+
+        if branchCount == 0 {
+            let emptyRes = BatchScoreResult()
+            emptyRes.ModelVersion = modelName
+            emptyRes.BranchResults = results
+            return emptyRes
+        }
+
+        // Evaluate branch 0 first to warm Ollama's KV prefix cache on pure-attention Qwen3 models.
+        let (firstResult, firstModel) = await EvaluateBranchAsync(batch.Branches[0], modelName, cancellationToken).ConfigureAwait(false)
+        results[0] = firstResult
+
+        if branchCount > 1 {
+            if MaxConcurrency <= 1 {
+                for bIdx in 1 ... branchCount {
+                    cancellationToken.ThrowIfCancellationRequested()
+                    let (branchRes, _) = await EvaluateBranchAsync(batch.Branches[bIdx], modelName, cancellationToken).ConfigureAwait(false)
+                    results[bIdx] = branchRes
+                }
+            } else {
+                let maxConc = MaxConcurrency
+                var waveStart = 1
+                while waveStart < branchCount {
+                    cancellationToken.ThrowIfCancellationRequested()
+                    let waveEnd = Math.Min(waveStart + maxConc, branchCount)
+                    if waveEnd - waveStart == 1 {
+                        let idx = waveStart
+                        let (branchRes, _) = await EvaluateBranchAsync(batch.Branches[idx], modelName, cancellationToken).ConfigureAwait(false)
+                        results[idx] = branchRes
+                    } else {
+                        let waveCount = waveEnd - waveStart
+                        let tasks = [waveCount]Task[(BranchLogitResult, string)]
+                        for offset in 0 ... waveCount {
+                            let idx = waveStart + offset
+                            tasks[offset] = EvaluateBranchAsync(batch.Branches[idx], modelName, cancellationToken)
+                        }
+                        let waveResults = await Task.WhenAll(tasks).ConfigureAwait(false)
+                        for offset in 0 ... waveCount {
+                            let (branchRes, _) = waveResults[offset]
+                            results[waveStart + offset] = branchRes
+                        }
+                    }
+                    waveStart = waveEnd
+                }
+            }
+        }
+
+        var totalInput = 0
+        var totalCached = 0
+        for i in 0 ... branchCount {
+            totalInput = totalInput + results[i].InputTokens
+            totalCached = totalCached + results[i].CachedTokens
+        }
+
+        let batchRes = BatchScoreResult()
+        batchRes.ModelVersion = if firstModel.Length > 0 { firstModel } else { modelName }
+        batchRes.BranchResults = results
+        batchRes.TotalInputTokens = totalInput
+        batchRes.TotalCachedTokens = totalCached
+        return batchRes
+    }
+
+    private func EvaluateBranch(
+        branch PlannedQuestionBranch,
+        modelName string,
+        cancellationToken CancellationToken
+    )(result BranchLogitResult, modelVersion string) {
         let url = BaseUrl.TrimEnd('/') + "/api/generate"
         let topK = if TopLogprobs > 0 { TopLogprobs } else { 20 }
         let requestJson = OllamaRawBackend.BuildGenerateRequestJson(modelName, branch.FullPrompt, topK)
         let maxAttempts = Math.Max(1, MaxRetries + 1)
 
         for attempt in 0 ... maxAttempts {
+            cancellationToken.ThrowIfCancellationRequested()
             using let reqMsg = HttpRequestMessage(HttpMethod.Post, url)
             reqMsg.Content = StringContent(requestJson, Encoding.UTF8, "application/json")
 
-            using let response = httpClient.Send(reqMsg)
+            using let response = httpClient.Send(reqMsg, cancellationToken)
             let statusCode = int32(response.StatusCode)
-            using let respStream = response.Content.ReadAsStream()
+            using let respStream = response.Content.ReadAsStream(cancellationToken)
             using let reader = StreamReader(respStream, Encoding.UTF8)
             let respText = reader.ReadToEnd()
 
@@ -132,7 +222,44 @@ public class OllamaRawBackend : ILogitBackend {
             let canRetry = attempt + 1 < maxAttempts && (statusCode == 429 || statusCode == 529 || statusCode == 502 || statusCode == 503 || statusCode == 504)
             if canRetry {
                 let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
-                Thread.Sleep(delayMs)
+                if cancellationToken.WaitHandle.WaitOne(delayMs) {
+                    cancellationToken.ThrowIfCancellationRequested()
+                }
+            } else {
+                throw HttpRequestException("Ollama /api/generate returned HTTP $statusCode: $respText")
+            }
+        }
+
+        throw HttpRequestException("Ollama /api/generate failed after $maxAttempts attempts")
+    }
+
+    private async func EvaluateBranchAsync(
+        branch PlannedQuestionBranch,
+        modelName string,
+        cancellationToken CancellationToken
+    )(result BranchLogitResult, modelVersion string) {
+        let url = BaseUrl.TrimEnd('/') + "/api/generate"
+        let topK = if TopLogprobs > 0 { TopLogprobs } else { 20 }
+        let requestJson = OllamaRawBackend.BuildGenerateRequestJson(modelName, branch.FullPrompt, topK)
+        let maxAttempts = Math.Max(1, MaxRetries + 1)
+
+        for attempt in 0 ... maxAttempts {
+            cancellationToken.ThrowIfCancellationRequested()
+            using let reqMsg = HttpRequestMessage(HttpMethod.Post, url)
+            reqMsg.Content = StringContent(requestJson, Encoding.UTF8, "application/json")
+
+            using let response = await httpClient.SendAsync(reqMsg, cancellationToken).ConfigureAwait(false)
+            let statusCode = int32(response.StatusCode)
+            let respText = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)
+
+            if statusCode >= 200 && statusCode < 300 {
+                return OllamaRawBackend.ParseGenerateResponse(respText, branch)
+            }
+
+            let canRetry = attempt + 1 < maxAttempts && (statusCode == 429 || statusCode == 529 || statusCode == 502 || statusCode == 503 || statusCode == 504)
+            if canRetry {
+                let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
+                await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false)
             } else {
                 throw HttpRequestException("Ollama /api/generate returned HTTP $statusCode: $respText")
             }

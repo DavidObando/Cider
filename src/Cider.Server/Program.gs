@@ -13,6 +13,7 @@ func Main(args[]string) {
     var ollamaUrl = "http://127.0.0.1:11434"
     var ggufOrModel = ""
     var maxInflight = 8
+    var requestTimeoutMs = 0
     var selfTest = false
     var enforceModelId = false
     var apiKey string? = nil
@@ -45,6 +46,11 @@ func Main(args[]string) {
         } else if arg == "--max-inflight" && i + 1 < args.Length {
             if Int32.TryParse(args[i + 1], out let parsedInflight) && parsedInflight > 0 {
                 maxInflight = parsedInflight
+            }
+            i = i + 2
+        } else if arg == "--request-timeout-ms" && i + 1 < args.Length {
+            if Int32.TryParse(args[i + 1], out let parsedTimeoutMs) && parsedTimeoutMs > 0 {
+                requestTimeoutMs = parsedTimeoutMs
             }
             i = i + 2
         } else if arg == "--api-key" && i + 1 < args.Length {
@@ -136,6 +142,9 @@ func Main(args[]string) {
     server.EnforceModelId = enforceModelId
     server.ApiKey = apiKey
     server.MaxInflight = maxInflight
+    if requestTimeoutMs > 0 {
+        server.DefaultRequestTimeout = TimeSpan.FromMilliseconds(float64(requestTimeoutMs))
+    }
 
     if selfTest {
         let sampleRequest = `{"model":"` +

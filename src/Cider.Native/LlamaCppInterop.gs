@@ -112,6 +112,10 @@ public struct LlamaSamplerChainParams {
     public var no_perf uint8
 }
 
+// Native abort callback matching `typedef bool (*ggml_abort_callback)(void * data)` (C bool = 1-byte uint8).
+@UnmanagedFunctionPointer(CallingConvention.Cdecl)
+public delegate LlamaAbortCallback(userData nint) uint8;
+
 // Low-level P/Invoke bindings to libllama (llama.cpp 0.9.0) with automatic macOS Homebrew dylib resolution.
 public shared class LlamaCppInterop {
     public const LLAMA_TOKEN_NULL int32 = -1
@@ -602,6 +606,12 @@ public shared class LlamaCppInterop {
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_decode(ctx nint, batch LlamaBatch) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_set_abort_callback(ctx nint, abortCallback nint, abortCallbackData nint);
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_synchronize(ctx nint);
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_batch_ext_init(ctx nint) nint;

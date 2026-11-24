@@ -2,11 +2,13 @@ package Cider
 
 import System
 import System.Collections.Generic
+import System.Globalization
 import System.IO
 import System.Net.Http
 import System.Text
 import System.Text.Json
 import System.Threading
+import System.Threading.Tasks
 
 // HTTP client and ILogitBackend adapter for Jev-compatible POST /v1/systemone endpoints
 // (TypeSafe API, Ollama /v1/systemone, OpenRouter Decisions, or remote Cider.Server instances).
@@ -44,25 +46,28 @@ public class SystemOneHttpBackend : ILogitBackend {
         MaxRetries = if maxRetries >= 0 { maxRetries } else { 0 }
     }
 
-    public func (ILogitBackend) Name() string -> "systemone-http"
+    public func Name() string -> "systemone-http"
 
     // Executes a direct passthrough call to POST /v1/systemone and parses the wire response.
     public func DecidePassthrough(request DecisionRequest) DecisionResponse {
+        return DecidePassthrough(request, CancellationToken.None)
+    }
+
+    // Executes a direct passthrough call to POST /v1/systemone with cancellation support.
+    public func DecidePassthrough(request DecisionRequest, cancellationToken CancellationToken) DecisionResponse {
+        cancellationToken.ThrowIfCancellationRequested()
         PromptPlanner.ValidateRequest(request)
         let requestJson = SystemOneHttpBackend.SerializeSystemOneRequest(request)
         let url = SystemOneHttpBackend.ResolveEndpointUrl(EndpointUrl)
         let maxAttempts = Math.Max(1, MaxRetries + 1)
 
         for attempt in 0 ... maxAttempts {
-            using let reqMsg = HttpRequestMessage(HttpMethod.Post, url)
-            if let key = ApiKey && key.Length > 0 {
-                reqMsg.Headers.TryAddWithoutValidation("Authorization", "Bearer $key")
-            }
-            reqMsg.Content = StringContent(requestJson, Encoding.UTF8, "application/json")
+            cancellationToken.ThrowIfCancellationRequested()
+            using let reqMsg = BuildHttpRequest(url, requestJson, request.Options)
 
-            using let response = httpClient.Send(reqMsg)
+            using let response = httpClient.Send(reqMsg, cancellationToken)
             let statusCode = int32(response.StatusCode)
-            using let respStream = response.Content.ReadAsStream()
+            using let respStream = response.Content.ReadAsStream(cancellationToken)
             using let reader = StreamReader(respStream, Encoding.UTF8)
             let respText = reader.ReadToEnd()
 
@@ -72,7 +77,9 @@ public class SystemOneHttpBackend : ILogitBackend {
 
             if SystemOneHttpBackend.IsRetryableStatusCode(statusCode) && attempt + 1 < maxAttempts {
                 let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
-                Thread.Sleep(delayMs)
+                if cancellationToken.WaitHandle.WaitOne(delayMs) {
+                    cancellationToken.ThrowIfCancellationRequested()
+                }
             } else if statusCode == 400 || statusCode == 422 {
                 throw DecisionValidationException(statusCode, "request", "SystemOne upstream validation error ($statusCode): $respText")
             } else {
@@ -83,10 +90,94 @@ public class SystemOneHttpBackend : ILogitBackend {
         throw HttpRequestException("SystemOne HTTP request failed after $maxAttempts attempts")
     }
 
+    // Executes an asynchronous passthrough call to POST /v1/systemone with cancellation support.
+    public async func DecidePassthroughAsync(
+        request DecisionRequest,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) DecisionResponse {
+        cancellationToken.ThrowIfCancellationRequested()
+        PromptPlanner.ValidateRequest(request)
+        let requestJson = SystemOneHttpBackend.SerializeSystemOneRequest(request)
+        let url = SystemOneHttpBackend.ResolveEndpointUrl(EndpointUrl)
+        let maxAttempts = Math.Max(1, MaxRetries + 1)
+
+        for attempt in 0 ... maxAttempts {
+            cancellationToken.ThrowIfCancellationRequested()
+            using let reqMsg = BuildHttpRequest(url, requestJson, request.Options)
+
+            using let response = await httpClient.SendAsync(reqMsg, cancellationToken).ConfigureAwait(false)
+            let statusCode = int32(response.StatusCode)
+            let respText = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)
+
+            if statusCode >= 200 && statusCode < 300 {
+                return SystemOneHttpBackend.ParseSystemOneResponse(respText, request)
+            }
+
+            if SystemOneHttpBackend.IsRetryableStatusCode(statusCode) && attempt + 1 < maxAttempts {
+                let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
+                await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false)
+            } else if statusCode == 400 || statusCode == 422 {
+                throw DecisionValidationException(statusCode, "request", "SystemOne upstream validation error ($statusCode): $respText")
+            } else {
+                throw HttpRequestException("SystemOne HTTP endpoint returned status $statusCode: $respText")
+            }
+        }
+
+        throw HttpRequestException("SystemOne HTTP request failed after $maxAttempts attempts")
+    }
+
+    private func BuildHttpRequest(url string, requestJson string, options DecisionOptions) HttpRequestMessage {
+        let reqMsg = HttpRequestMessage(HttpMethod.Post, url)
+        if let key = ApiKey && key.Length > 0 {
+            reqMsg.Headers.TryAddWithoutValidation("Authorization", "Bearer $key")
+        }
+        if let timeoutMs = ComputeHeaderTimeoutMs(options) {
+            reqMsg.Headers.TryAddWithoutValidation("X-SystemOne-Timeout-Ms", timeoutMs.ToString(CultureInfo.InvariantCulture))
+        }
+        reqMsg.Content = StringContent(requestJson, Encoding.UTF8, "application/json")
+        return reqMsg
+    }
+
+    private func ComputeHeaderTimeoutMs(options DecisionOptions) int64? {
+        var minMs int64? = nil
+        if let t = options.Timeout && t != Timeout.InfiniteTimeSpan && t > TimeSpan.Zero {
+            minMs = Math.Max(1L, int64(Math.Ceiling(t.TotalMilliseconds)))
+        }
+        if let d = options.Deadline {
+            let rem = d - DateTimeOffset.UtcNow
+            if rem > TimeSpan.Zero {
+                let remMs = Math.Max(1L, int64(Math.Ceiling(rem.TotalMilliseconds)))
+                if let current = minMs {
+                    minMs = Math.Min(current, remMs)
+                } else {
+                    minMs = remMs
+                }
+            }
+        }
+        return minMs
+    }
+
     // Implements ILogitBackend by calling POST /v1/systemone and converting returned question
     // probabilities into log-probabilities matching each PlannedQuestionBranch's labels.
-    public func (ILogitBackend) ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
-        let response = DecidePassthrough(request)
+    public func ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
+        return ScoreBatch(batch, request, CancellationToken.None)
+    }
+
+    public func ScoreBatch(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken
+    ) BatchScoreResult {
+        let response = DecidePassthrough(request, cancellationToken)
+        return SystemOneHttpBackend.ConvertResponseToBatchScore(response, batch)
+    }
+
+    public async func ScoreBatchAsync(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) BatchScoreResult {
+        let response = await DecidePassthroughAsync(request, cancellationToken).ConfigureAwait(false)
         return SystemOneHttpBackend.ConvertResponseToBatchScore(response, batch)
     }
 

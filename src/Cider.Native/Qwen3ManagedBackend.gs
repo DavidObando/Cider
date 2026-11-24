@@ -3,6 +3,8 @@ package Cider.Native
 import Cider
 import System
 import System.Collections.Generic
+import System.Threading
+import System.Threading.Tasks
 
 // Compact in-memory representation of a single dense Transformer block for pure-managed forward pass.
 public class ManagedTransformerLayer {
@@ -217,6 +219,15 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
 
     // Scores all branches in a PlannedPromptBatch using shared-prefix tokenization and SelectiveLmHead.
     public func ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
+        return ScoreBatch(batch, request, CancellationToken.None)
+    }
+
+    public func ScoreBatch(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken
+    ) BatchScoreResult {
+        cancellationToken.ThrowIfCancellationRequested()
         if layers.Length == 0 && !AllowEmbeddingFastPath {
             throw InvalidOperationException(
                 "Qwen3ManagedBackend embedding fast path is disabled for multi-layer or large-dimension GGUF models (layerCount=$totalLayerCount, embdDim=$embdDim). Pass allowEmbeddingFastPath: true or use LlamaCppBackend."
@@ -238,16 +249,18 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
             []int32{}
         }
         let sharedCount = sharedPrefixTokens.Length
+        cancellationToken.ThrowIfCancellationRequested()
 
         var cachedPrefixEmbeddingSum[]?float32 = nil
         if layers.Length == 0 && AllowEmbeddingFastPath && !UseLastTokenOnly && sharedCount > 0 {
-            cachedPrefixEmbeddingSum = SumTokenEmbeddings(sharedPrefixTokens)
+            cachedPrefixEmbeddingSum = SumTokenEmbeddings(sharedPrefixTokens, cancellationToken)
         }
 
         var totalInputTokens = 0
         var totalCachedTokens = 0
 
         for bIdx in 0 ... branchCount {
+            cancellationToken.ThrowIfCancellationRequested()
             let branch = batch.Branches[bIdx]
             var suffixTokens[]int32 = []int32{}
             var branchTokenCount = 0
@@ -260,7 +273,7 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
                 .Length > 0 {
                 suffixTokens = tokenizer.Encode(branch.QuestionSuffix, true)
                 branchTokenCount = sharedCount + suffixTokens.Length
-                let suffixSum = SumTokenEmbeddings(suffixTokens)
+                let suffixSum = SumTokenEmbeddings(suffixTokens, cancellationToken)
                 let combined = [embdDim]float32
                 for d in 0 ... embdDim {
                     combined[d] = prefixSum[d] + suffixSum[d]
@@ -279,8 +292,10 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
                     tokenizer.Encode(promptText, true)
                 }
                 branchTokenCount = fullTokens.Length
-                normHidden = ComputeNormalizedHiddenState(fullTokens)
+                normHidden = ComputeNormalizedHiddenState(fullTokens, cancellationToken)
             }
+
+            cancellationToken.ThrowIfCancellationRequested()
 
             let labelCount = branch.Labels.Length
             let candidateIds = [labelCount]int32
@@ -348,12 +363,22 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
         return batchResult
     }
 
-    public func (ILogitBackend) ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
-        return ScoreBatch(batch, request)
+    public async func ScoreBatchAsync(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) BatchScoreResult {
+        cancellationToken.ThrowIfCancellationRequested()
+        return await Task.Run(() -> ScoreBatch(batch, request, cancellationToken)).ConfigureAwait(false)
     }
 
     // Computes the final RMSNorm hidden state vector of length embdDim for a token ID sequence.
     public func ComputeNormalizedHiddenState(tokenIds[]int32)[]float32 {
+        return ComputeNormalizedHiddenState(tokenIds, CancellationToken.None)
+    }
+
+    public func ComputeNormalizedHiddenState(tokenIds[]int32, cancellationToken CancellationToken)[]float32 {
+        cancellationToken.ThrowIfCancellationRequested()
         if layers.Length == 0 && !AllowEmbeddingFastPath {
             throw InvalidOperationException(
                 "Qwen3ManagedBackend embedding fast path is disabled for multi-layer or large-dimension GGUF models (layerCount=$totalLayerCount, embdDim=$embdDim). Pass allowEmbeddingFastPath: true or use LlamaCppBackend."
@@ -366,7 +391,7 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
         }
 
         if layers.Length > 0 {
-            let finalState = RunTransformerLayers(tokenIds)
+            let finalState = RunTransformerLayers(tokenIds, cancellationToken)
             return SelectiveLmHead.RmsNorm(finalState, outputNormWeight, rmsEpsilon)
         }
 
@@ -377,7 +402,7 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
             return SelectiveLmHead.RmsNorm(lastEmbd, outputNormWeight, rmsEpsilon)
         }
 
-        let pooled = SumTokenEmbeddings(tokenIds)
+        let pooled = SumTokenEmbeddings(tokenIds, cancellationToken)
         return SelectiveLmHead.RmsNorm(pooled, outputNormWeight, rmsEpsilon)
     }
 
@@ -390,12 +415,13 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
         }
     }
 
-    private func SumTokenEmbeddings(tokenIds[]int32)[]float32 {
+    private func SumTokenEmbeddings(tokenIds[]int32, cancellationToken CancellationToken)[]float32 {
         let sum = [embdDim]float32
         let temp = [embdDim]float32
         let stride = SelectiveLmHead.GetRowByteStride(embdDim, tokenEmbdType)
 
         for i in 0 ... tokenIds.Length {
+            cancellationToken.ThrowIfCancellationRequested()
             let tid = ClampTokenId(tokenIds[i])
             let rowOff = int64(tid) * stride
             if rowOff + stride <= int64(tokenEmbdBytes.Length) {
@@ -408,12 +434,13 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
         return sum
     }
 
-    private func RunTransformerLayers(tokenIds[]int32)[]float32 {
+    private func RunTransformerLayers(tokenIds[]int32, cancellationToken CancellationToken)[]float32 {
         let seqLen = tokenIds.Length
         let states = [seqLen][]float32
         let stride = SelectiveLmHead.GetRowByteStride(embdDim, tokenEmbdType)
 
         for t in 0 ... seqLen {
+            cancellationToken.ThrowIfCancellationRequested()
             let tid = ClampTokenId(tokenIds[t])
             let rowOff = int64(tid) * stride
             states[t] = SelectiveLmHead.DequantizeRowToArray(tokenEmbdBytes, rowOff, embdDim, tokenEmbdType)
@@ -425,9 +452,11 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
         let invSqrtDim = float32(1.0 / Math.Sqrt(float64(embdDim)))
 
         for l in 0 ... layers.Length {
+            cancellationToken.ThrowIfCancellationRequested()
             let layer = layers[l]
 
             for t in 0 ... seqLen {
+                cancellationToken.ThrowIfCancellationRequested()
                 let normed = SelectiveLmHead.RmsNorm(states[t], layer.AttnNorm, rmsEpsilon)
                 qVectors[t] = MatVecMul(layer.AttnQ, layer.AttnQType, embdDim, embdDim, normed)
                 kVectors[t] = MatVecMul(layer.AttnK, layer.AttnKType, embdDim, embdDim, normed)
@@ -436,6 +465,7 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
 
             let nextStates = [seqLen][]float32
             for t in 0 ... seqLen {
+                cancellationToken.ThrowIfCancellationRequested()
                 let scores = [t + 1]float64
                 for s in 0 ... t + 1 {
                     var dot = 0.0F

@@ -12,6 +12,9 @@ import System.Text.Json
 import System.Threading
 import System.Threading.Tasks
 
+// Structured HTTP response returned by async SystemOneServer handlers.
+public data class RawHttpResponse(StatusCode int32, Headers map[string, string], ResponseBody string)
+
 // Lightweight, Jev-compatible HTTP server exposing POST /v1/systemone, POST /v1/classifier,
 // GET /v1/models, and GET /health over loopback HTTP/1.1 or direct in-memory invocation.
 public class SystemOneServer : IDisposable {
@@ -21,6 +24,8 @@ public class SystemOneServer : IDisposable {
     public var ApiKey string? = nil
     public var MaxInflight int32 = 8
     public var MaxRequestBodyBytes int64 = 1048576L
+    // Optional default deadline applied to incoming decision requests when no shorter per-request header is sent.
+    public var DefaultRequestTimeout TimeSpan? = nil
 
     private var currentInflight int32 = 0
     private var listener HttpListener? = nil
@@ -118,6 +123,22 @@ public class SystemOneServer : IDisposable {
         headers map[string, string],
         responseBody string
     ) {
+        return HandleRawRequest(method, path, authHeader, requestBody, CancellationToken.None, nil)
+    }
+
+    // Processes an HTTP request directly in memory with cancellation and optional per-request timeout.
+    public func HandleRawRequest(
+        method string,
+        path string,
+        authHeader string?,
+        requestBody string,
+        cancellationToken CancellationToken,
+        requestTimeout TimeSpan? = nil
+    )(
+        statusCode int32,
+        headers map[string, string],
+        responseBody string
+    ) {
         let headers = map[string, string]{"Content-Type": "application/json"}
 
         // 1. Optional Bearer API key authentication check
@@ -150,13 +171,72 @@ public class SystemOneServer : IDisposable {
                 return 413, headers, "{\"error\":\"Request payload too large\"}"
             }
 
-            return DispatchAdmittedRequest(method, path, requestBody, headers)
+            return DispatchAdmittedRequest(method, path, requestBody, headers, cancellationToken, requestTimeout)
         } finally {
             Interlocked.Decrement(ref currentInflight)
         }
     }
 
-    private func DispatchAdmittedRequest(method string, path string, requestBody string, headers map[string, string])(
+    // Processes an HTTP request directly in memory asynchronously with cancellation and optional timeout.
+    public async func HandleRawRequestAsync(
+        method string,
+        path string,
+        authHeader string? = nil,
+        requestBody string = "",
+        cancellationToken CancellationToken = default(CancellationToken),
+        requestTimeout TimeSpan? = nil
+    ) RawHttpResponse {
+        let headers = map[string, string]{"Content-Type": "application/json"}
+
+        if let requiredKey = ApiKey && requiredKey.Length > 0 {
+            let expectedHeader = "Bearer " + requiredKey
+            let actualHeader = if let ah = authHeader {
+                ah.Trim()
+            } else {
+                ""
+            }
+            if actualHeader != expectedHeader {
+                return RawHttpResponse(401, headers, "{\"error\": \"Unauthorized\"}")
+            }
+        }
+
+        let inflight = Interlocked.Increment(ref currentInflight)
+        try {
+            if inflight > MaxInflight {
+                headers["Retry-After"] = "1"
+                return RawHttpResponse(529, headers, "{\"error\": \"Server overloaded\"}")
+            }
+
+            let maxBytes = if MaxRequestBodyBytes > 0L {
+                MaxRequestBodyBytes
+            } else {
+                1048576L
+            }
+            if int64(Encoding.UTF8.GetByteCount(requestBody)) > maxBytes {
+                return RawHttpResponse(413, headers, "{\"error\":\"Request payload too large\"}")
+            }
+
+            return await DispatchAdmittedRequestAsync(
+                method,
+                path,
+                requestBody,
+                headers,
+                cancellationToken,
+                requestTimeout
+            ).ConfigureAwait(false)
+        } finally {
+            Interlocked.Decrement(ref currentInflight)
+        }
+    }
+
+    private func DispatchAdmittedRequest(
+        method string,
+        path string,
+        requestBody string,
+        headers map[string, string],
+        cancellationToken CancellationToken,
+        requestTimeout TimeSpan?
+    )(
         statusCode int32,
         respHeaders map[string, string],
         responseBody string
@@ -182,13 +262,81 @@ public class SystemOneServer : IDisposable {
             if normMethod != "POST" {
                 return 405, headers, "{\"error\":\"Method not allowed\"}"
             }
-            return HandleDecisionPost(requestBody, headers)
+            return HandleDecisionPost(requestBody, headers, cancellationToken, requestTimeout)
         }
 
         return 404, headers, "{\"error\":\"Not found\"}"
     }
 
-    private func HandleDecisionPost(requestBody string, headers map[string, string])(
+    private async func DispatchAdmittedRequestAsync(
+        method string,
+        path string,
+        requestBody string,
+        headers map[string, string],
+        cancellationToken CancellationToken,
+        requestTimeout TimeSpan?
+    ) RawHttpResponse {
+        let normMethod = NormalizeMethod(method)
+        let normPath = NormalizePath(path)
+
+        if normPath == "/health" {
+            if normMethod != "GET" {
+                return RawHttpResponse(405, headers, "{\"error\":\"Method not allowed\"}")
+            }
+            return RawHttpResponse(200, headers, SystemOneServer.FormatHealthJson(ServedModelId))
+        }
+
+        if normPath == "/v1/models" {
+            if normMethod != "GET" {
+                return RawHttpResponse(405, headers, "{\"error\":\"Method not allowed\"}")
+            }
+            return RawHttpResponse(200, headers, SystemOneServer.FormatModelsJson(ServedModelId))
+        }
+
+        if normPath == "/v1/systemone" || normPath == "/v1/classifier" {
+            if normMethod != "POST" {
+                return RawHttpResponse(405, headers, "{\"error\":\"Method not allowed\"}")
+            }
+            return await HandleDecisionPostAsync(
+                requestBody,
+                headers,
+                cancellationToken,
+                requestTimeout
+            ).ConfigureAwait(false)
+        }
+
+        return RawHttpResponse(404, headers, "{\"error\":\"Not found\"}")
+    }
+
+    private func ApplyEffectiveTimeout(req DecisionRequest, requestTimeout TimeSpan?) {
+        var effective TimeSpan? = req.Options.Timeout
+        if let defTimeout = DefaultRequestTimeout && defTimeout != Timeout.InfiniteTimeSpan {
+            if let cur = effective {
+                if defTimeout < cur {
+                    effective = defTimeout
+                }
+            } else {
+                effective = defTimeout
+            }
+        }
+        if let reqTimeout = requestTimeout && reqTimeout != Timeout.InfiniteTimeSpan {
+            if let cur = effective {
+                if reqTimeout < cur {
+                    effective = reqTimeout
+                }
+            } else {
+                effective = reqTimeout
+            }
+        }
+        req.Options.Timeout = effective
+    }
+
+    private func HandleDecisionPost(
+        requestBody string,
+        headers map[string, string],
+        cancellationToken CancellationToken,
+        requestTimeout TimeSpan?
+    )(
         statusCode int32,
         respHeaders map[string, string],
         responseBody string
@@ -204,8 +352,9 @@ public class SystemOneServer : IDisposable {
         }
 
         let req = decisionReq
+        ApplyEffectiveTimeout(req, requestTimeout)
         try {
-            let decisionResp = Client.Decide(req)
+            let decisionResp = Client.Decide(req, cancellationToken)
             headers["x-systemone-label-mass"] = decisionResp
                 .Usage
                 .MinObservedLabelMass
@@ -223,6 +372,10 @@ public class SystemOneServer : IDisposable {
             }
             let json = SystemOneServer.FormatDecisionResponseJson(decisionResp, effectiveModel)
             return 200, headers, json
+        } catch (ex DecisionDeadlineExceededException) {
+            return 504, headers, "{\"error\":" + CanonicalJson.EscapeString(ex.Message) + ",\"code\":\"deadline_exceeded\"}"
+        } catch (OperationCanceledException) {
+            return 499, headers, "{\"error\":\"Decision cancelled\",\"code\":\"cancelled\"}"
         } catch (ex DecisionValidationException) {
             let status = if ex.StatusCode >= 400 && ex.StatusCode < 600 {
                 ex.StatusCode
@@ -237,11 +390,70 @@ public class SystemOneServer : IDisposable {
         }
     }
 
+    private async func HandleDecisionPostAsync(
+        requestBody string,
+        headers map[string, string],
+        cancellationToken CancellationToken,
+        requestTimeout TimeSpan?
+    ) RawHttpResponse {
+        let (parseStatus, parseErrorJson, decisionReq) = SystemOneServer.TryParseDecisionRequest(
+            requestBody,
+            ServedModelId,
+            EnforceModelId,
+            Client.DefaultOptions
+        )
+        if parseStatus != 200 || decisionReq == nil {
+            return RawHttpResponse(parseStatus, headers, parseErrorJson)
+        }
+
+        let req = decisionReq
+        ApplyEffectiveTimeout(req, requestTimeout)
+        try {
+            let decisionResp = await Client.DecideAsync(req, cancellationToken).ConfigureAwait(false)
+            headers["x-systemone-label-mass"] = decisionResp
+                .Usage
+                .MinObservedLabelMass
+                .ToString("F4", CultureInfo.InvariantCulture)
+            headers["x-systemone-branches"] = decisionResp.Usage.Branches.ToString(CultureInfo.InvariantCulture)
+            headers["x-systemone-cached-tokens"] = decisionResp
+                .Usage
+                .CachedTokens
+                .ToString(CultureInfo.InvariantCulture)
+
+            let effectiveModel = if ServedModelId.Length > 0 {
+                ServedModelId
+            } else {
+                decisionResp.Model
+            }
+            let json = SystemOneServer.FormatDecisionResponseJson(decisionResp, effectiveModel)
+            return RawHttpResponse(200, headers, json)
+        } catch (ex DecisionDeadlineExceededException) {
+            return RawHttpResponse(
+                504,
+                headers,
+                "{\"error\":" + CanonicalJson.EscapeString(ex.Message) + ",\"code\":\"deadline_exceeded\"}"
+            )
+        } catch (OperationCanceledException) {
+            return RawHttpResponse(499, headers, "{\"error\":\"Decision cancelled\",\"code\":\"cancelled\"}")
+        } catch (ex DecisionValidationException) {
+            let status = if ex.StatusCode >= 400 && ex.StatusCode < 600 {
+                ex.StatusCode
+            } else {
+                422
+            }
+            return RawHttpResponse(status, headers, SystemOneServer.FormatValidationExceptionJson(ex))
+        } catch (ex LowLabelMassException) {
+            return RawHttpResponse(502, headers, SystemOneServer.FormatLowLabelMassJson(ex))
+        } catch (ex Exception) {
+            return RawHttpResponse(500, headers, "{\"error\":" + CanonicalJson.EscapeString(ex.Message) + "}")
+        }
+    }
+
     private func RunAcceptLoop(httpListener HttpListener, cancellationToken CancellationToken) {
         while !cancellationToken.IsCancellationRequested && httpListener.IsListening {
             try {
                 let ctx = httpListener.GetContext()
-                Task.Run(() -> ProcessHttpContext(ctx))
+                Task.Run(() -> ProcessHttpContextAsync(ctx, cancellationToken))
             } catch (HttpListenerException) {
                 break
             } catch (ObjectDisposedException) {
@@ -254,7 +466,20 @@ public class SystemOneServer : IDisposable {
         }
     }
 
-    private func ProcessHttpContext(ctx HttpListenerContext) {
+    private func ParseTimeoutHeader(rawHeader string?) TimeSpan? {
+        if let raw = rawHeader && raw.Trim().Length > 0 {
+            if Double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out let ms) &&
+                !Double.IsNaN(ms) && !Double.IsInfinity(ms) {
+                if ms <= 0.0 {
+                    return TimeSpan.Zero
+                }
+                return TimeSpan.FromMilliseconds(ms)
+            }
+        }
+        return nil
+    }
+
+    private async func ProcessHttpContextAsync(ctx HttpListenerContext, serverToken CancellationToken) {
         let inflight = Interlocked.Increment(ref currentInflight)
         try {
             let headers = map[string, string]{"Content-Type": "application/json"}
@@ -273,6 +498,7 @@ public class SystemOneServer : IDisposable {
                 "/"
             }
             let authHeader = req.Headers["Authorization"]
+            let requestTimeout = ParseTimeoutHeader(req.Headers["X-SystemOne-Timeout-Ms"])
 
             if let requiredKey = ApiKey && requiredKey.Length > 0 {
                 let expectedHeader = "Bearer " + requiredKey
@@ -307,8 +533,15 @@ public class SystemOneServer : IDisposable {
                 bodyText = readBody
             }
 
-            let (statusCode, respHeaders, respBody) = DispatchAdmittedRequest(method, rawPath, bodyText, headers)
-            WriteHttpResponse(ctx.Response, statusCode, respHeaders, respBody)
+            let httpResult = await DispatchAdmittedRequestAsync(
+                method,
+                rawPath,
+                bodyText,
+                headers,
+                serverToken,
+                requestTimeout
+            ).ConfigureAwait(false)
+            WriteHttpResponse(ctx.Response, httpResult.StatusCode, httpResult.Headers, httpResult.ResponseBody)
         } catch (Exception) {
             try {
                 ctx.Response.Abort()

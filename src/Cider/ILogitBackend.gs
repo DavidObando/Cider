@@ -1,6 +1,8 @@
 package Cider
 
 import System
+import System.Threading
+import System.Threading.Tasks
 
 // Mapping between a single-token model label (e.g., "A", "B", "0", "1") and the public semantic key.
 public data class LabelBinding(LabelToken string, SemanticKey string, Description string? = nil)
@@ -53,4 +55,24 @@ public interface ILogitBackend {
     func Name() string;
 
     func ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult;
+
+    func ScoreBatch(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken
+    ) BatchScoreResult {
+        cancellationToken.ThrowIfCancellationRequested()
+        return ScoreBatch(batch, request)
+    }
+
+    func ScoreBatchAsync(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) Task[BatchScoreResult] {
+        if cancellationToken.IsCancellationRequested {
+            return Task.FromCanceled[BatchScoreResult](cancellationToken)
+        }
+        return Task.FromResult[BatchScoreResult](ScoreBatch(batch, request, cancellationToken))
+    }
 }

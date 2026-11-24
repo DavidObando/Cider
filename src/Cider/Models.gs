@@ -132,6 +132,10 @@ public class DecisionOptions {
     public var NoulMode NoulScoringMode = NoulScoringMode.BinaryLabels
     public var IncludeRawLogits bool = false
     public var FenceNonce string? = nil
+    // Optional relative timeout budget for a decision. Nil or Timeout.InfiniteTimeSpan means unbounded.
+    public var Timeout TimeSpan? = nil
+    // Optional absolute UTC deadline for a decision. If both Timeout and Deadline are set, the earlier one applies.
+    public var Deadline DateTimeOffset? = nil
 }
 
 // A complete System One decision request.
@@ -234,5 +238,75 @@ public class LowLabelMassException : Exception {
         QuestionId = questionId
         ObservedMass = observedMass
         RequiredMass = requiredMass
+    }
+}
+
+// Thrown when a decision exceeds its configured Timeout or Deadline before completing.
+public class DecisionDeadlineExceededException : TimeoutException {
+    public var Budget TimeSpan? = nil
+    public var Deadline DateTimeOffset? = nil
+
+    public init(
+        message string,
+        budget TimeSpan? = nil,
+        deadline DateTimeOffset? = nil,
+        innerException Exception? = nil
+    )
+    : base(message, innerException) {
+        Budget = budget
+        Deadline = deadline
+    }
+}
+
+// Structured classification for non-throwing DecisionClient evaluation results.
+public enum DecisionStatus {
+    Succeeded,
+    Cancelled,
+    DeadlineExceeded,
+    NoAnswer,
+    Failed
+}
+
+// Outcome returned by TryDecideAsync and TryDecideOutcome that distinguishes caller cancellation
+// and deadline expiration from insufficient label mass (NoAnswer) and other failures.
+public class DecisionOutcome {
+    public let Status DecisionStatus
+    public let Response DecisionResponse?
+    public let Error Exception?
+    public let Elapsed TimeSpan
+
+    public init(
+        status DecisionStatus,
+        response DecisionResponse? = nil,
+        error Exception? = nil,
+        elapsed TimeSpan = default(TimeSpan)
+    ) {
+        Status = status
+        Response = response
+        Error = error
+        Elapsed = elapsed
+    }
+
+    public prop IsSuccess bool -> Status == DecisionStatus.Succeeded && Response != nil
+    public prop IsCancelled bool -> Status == DecisionStatus.Cancelled
+    public prop IsDeadlineExceeded bool -> Status == DecisionStatus.DeadlineExceeded
+    public prop IsNoAnswer bool -> Status == DecisionStatus.NoAnswer
+    public prop IsFailed bool -> Status == DecisionStatus.Failed
+
+    shared {
+        public func Succeeded(response DecisionResponse, elapsed TimeSpan = default(TimeSpan)) DecisionOutcome ->
+        DecisionOutcome(DecisionStatus.Succeeded, response, nil, elapsed)
+
+        public func Cancelled(error Exception? = nil, elapsed TimeSpan = default(TimeSpan)) DecisionOutcome ->
+        DecisionOutcome(DecisionStatus.Cancelled, nil, error, elapsed)
+
+        public func DeadlineExceeded(error Exception? = nil, elapsed TimeSpan = default(TimeSpan)) DecisionOutcome ->
+        DecisionOutcome(DecisionStatus.DeadlineExceeded, nil, error, elapsed)
+
+        public func NoAnswer(error LowLabelMassException, elapsed TimeSpan = default(TimeSpan)) DecisionOutcome ->
+        DecisionOutcome(DecisionStatus.NoAnswer, nil, error, elapsed)
+
+        public func Failed(error Exception, elapsed TimeSpan = default(TimeSpan)) DecisionOutcome ->
+        DecisionOutcome(DecisionStatus.Failed, nil, error, elapsed)
     }
 }
