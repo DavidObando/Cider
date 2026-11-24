@@ -42,7 +42,7 @@ loaded backends and devices. The startup banner prints where the model was place
 - `GET /v1/models`: Returns the served model inventory in OpenAI list format.
 - `GET /health`: Health probe returning `{"status":"ok","model":"..."}`.
 - **Diagnostic Headers**: `x-systemone-label-mass`, `x-systemone-branches`, and `x-systemone-cached-tokens`.
-- **Error Semantics**: Returns Jev 1.13-compatible `400` / `422` validation `detail` arrays, `401` on invalid Bearer token, `502` on low label mass, and `529` (`Retry-After: 1`) when concurrent requests exceed `--max-inflight`.
+- **Error Semantics**: Returns Jev 1.13-compatible `400` / `422` validation `detail` arrays, `401` on invalid Bearer token, `499` on cancelled requests, `502` on low label mass, `504` when a request exceeds `--request-timeout-ms` or the `X-SystemOne-Timeout-Ms` header, and `529` (`Retry-After: 1`) when concurrent requests exceed `--max-inflight`.
 
 ## License
 

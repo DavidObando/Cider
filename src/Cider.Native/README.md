@@ -12,7 +12,7 @@ dotnet add package Cider.Native
 
 ## Key Components
 
-- **`LlamaCppBackend`**: Direct `@DllImport("llama")` P/Invoke backend with GPU offload (Metal on Apple silicon, Vulkan on Linux and Windows x64, CUDA when you supply it; see [GPU backends](#gpu-backends)) and CPU execution. Evaluates the shared `System + State` prefix once on `seq_id = 0` and reuses/branches prefix KV and recurrent SSM states (`llama_memory_seq_rm` / `llama_state_seq_get_data_ext`) across all question suffixes.
+- **`LlamaCppBackend`**: Direct `@DllImport("llama")` P/Invoke backend with GPU offload (Metal on Apple silicon, Vulkan on Linux and Windows x64, CUDA when you supply it; see [GPU backends](#gpu-backends)) and CPU execution. Evaluates the shared `System + State` prefix once on `seq_id = 0`, reuses/branches prefix KV and recurrent SSM states (`llama_memory_seq_rm` / `llama_state_seq_get_data_ext`) across all question suffixes, and wires `llama.cpp`'s native `abort_callback` with cancellable semaphore queuing so cancelled or timed-out decisions abort promptly and free the engine for queued callers.
 - **`SelectiveLmHead`**: Projects the final normalized hidden state $h_{\text{last}} \in \mathbb{R}^d$ **only** against the $K \le 255$ permitted option token rows (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`) rather than all `151,936` vocabulary rows (~`38,000×` output-head speedup).
 - **`GgufFile` & `GgufTokenizer`**: Zero-dependency memory-mapped GGUF v2/v3 parser and byte-level BPE tokenizer with Qwen ChatML special-token support.
 - **`Qwen3ManagedBackend`**: Pure managed G# GGUF execution backend powered by `SelectiveLmHead`.

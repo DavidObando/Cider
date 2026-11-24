@@ -1,6 +1,8 @@
 package Cider
 
 import System
+import System.Threading
+import System.Threading.Tasks
 
 // Mapping between a single-token model label (e.g., "A", "B", "0", "1") and the public semantic key.
 public data class LabelBinding(LabelToken string, SemanticKey string, Description string? = nil)
@@ -26,6 +28,8 @@ public class PlannedPromptBatch {
     public var FenceNonce string = ""
     public var SharedPrefix string = ""
     public var Branches[]PlannedQuestionBranch = []PlannedQuestionBranch{}
+    // Optional per-call effective UTC deadline computed by DecisionClient without mutating request.Options.
+    public var EffectiveDeadline DateTimeOffset? = nil
 }
 
 // Raw logit readout for a single PlannedQuestionBranch returned by an ILogitBackend.
@@ -48,9 +52,40 @@ public class BatchScoreResult {
     public var TotalCachedTokens int32 = 0
 }
 
+internal shared class LogitBackendDefaults {
+    public func ScoreBatchAsync(
+        backend ILogitBackend,
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken
+    ) Task[BatchScoreResult] {
+        if cancellationToken.IsCancellationRequested {
+            return Task.FromCanceled[BatchScoreResult](cancellationToken)
+        }
+        return Task.Run(() -> backend.ScoreBatch(batch, request, cancellationToken))
+    }
+}
+
 // Low-level execution backend contract that evaluates planned prompt branches and returns label logits.
 public interface ILogitBackend {
     func Name() string;
 
     func ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult;
+
+    func ScoreBatch(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken
+    ) BatchScoreResult {
+        cancellationToken.ThrowIfCancellationRequested()
+        return ScoreBatch(batch, request)
+    }
+
+    func ScoreBatchAsync(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) Task[BatchScoreResult] {
+        return LogitBackendDefaults.ScoreBatchAsync(this, batch, request, cancellationToken)
+    }
 }

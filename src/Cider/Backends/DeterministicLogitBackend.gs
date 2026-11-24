@@ -2,6 +2,8 @@ package Cider
 
 import System
 import System.Collections.Generic
+import System.Threading
+import System.Threading.Tasks
 
 // Programmable in-memory ILogitBackend for deterministic unit testing, calibration fitting,
 // permutation-invariance testing, and low-label-mass fault injection.
@@ -17,7 +19,7 @@ public class DeterministicLogitBackend : ILogitBackend {
     private let questionLabelMass map[string, float64] = map[string, float64]{}
     public var LastPlannedBatch PlannedPromptBatch? = nil
 
-    public func (ILogitBackend) Name() string -> "deterministic"
+    public func Name() string -> "deterministic"
 
     public func SetQuestionLogits(questionId string, logitsBySemanticKey map[string, float64]) {
         semanticLogits[questionId] = logitsBySemanticKey
@@ -27,7 +29,16 @@ public class DeterministicLogitBackend : ILogitBackend {
         questionLabelMass[questionId] = labelMass
     }
 
-    public func (ILogitBackend) ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
+    public func ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
+        return ScoreBatch(batch, request, CancellationToken.None)
+    }
+
+    public func ScoreBatch(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken
+    ) BatchScoreResult {
+        cancellationToken.ThrowIfCancellationRequested()
         LastPlannedBatch = batch
         let branchCount = batch.Branches.Length
         let results = [branchCount]BranchLogitResult
@@ -36,6 +47,7 @@ public class DeterministicLogitBackend : ILogitBackend {
         var totalCached = 0
 
         for bIdx in 0 ... branchCount {
+            cancellationToken.ThrowIfCancellationRequested()
             let branch = batch.Branches[bIdx]
             let labelCount = branch.Labels.Length
             let logits = [labelCount]float64
@@ -98,5 +110,16 @@ public class DeterministicLogitBackend : ILogitBackend {
         batchRes.TotalInputTokens = totalInput
         batchRes.TotalCachedTokens = totalCached
         return batchRes
+    }
+
+    public func ScoreBatchAsync(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) Task[BatchScoreResult] {
+        if cancellationToken.IsCancellationRequested {
+            return Task.FromCanceled[BatchScoreResult](cancellationToken)
+        }
+        return Task.FromResult[BatchScoreResult](ScoreBatch(batch, request, cancellationToken))
     }
 }

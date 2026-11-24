@@ -2,6 +2,9 @@ package Cider
 
 import System
 import System.Collections.Generic
+import System.Diagnostics
+import System.Threading
+import System.Threading.Tasks
 
 // High-level orchestrator that validates requests, plans shared-prefix prompt branches,
 // invokes an ILogitBackend, applies temperature calibration & permutation averaging,
@@ -20,9 +23,362 @@ public class DecisionClient {
 
     // Evaluates a DecisionRequest and returns calibrated probabilities and confidences.
     public func Decide(request DecisionRequest) DecisionResponse {
-        let batch = PromptPlanner.Plan(request)
-        let scoreResult = backend.ScoreBatch(batch, request)
+        return DecideCore(request, nil, CancellationToken.None)
+    }
 
+    // Evaluates a DecisionRequest synchronously with cooperative cancellation and optional request deadline.
+    public func Decide(request DecisionRequest, cancellationToken CancellationToken) DecisionResponse {
+        return DecideCore(request, nil, cancellationToken)
+    }
+
+    // Evaluates a DecisionRequest synchronously with an explicit timeout budget and optional cancellation token.
+    public func Decide(
+        request DecisionRequest,
+        timeout TimeSpan,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) DecisionResponse {
+        return DecideCore(request, timeout, cancellationToken)
+    }
+
+    // Evaluates a DecisionRequest asynchronously with cooperative cancellation and optional request deadline.
+    public async func DecideAsync(
+        request DecisionRequest,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) DecisionResponse {
+        return await DecideCoreAsync(request, nil, cancellationToken).ConfigureAwait(false)
+    }
+
+    // Evaluates a DecisionRequest asynchronously with an explicit timeout budget and optional cancellation token.
+    public async func DecideAsync(
+        request DecisionRequest,
+        timeout TimeSpan,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) DecisionResponse {
+        return await DecideCoreAsync(request, timeout, cancellationToken).ConfigureAwait(false)
+    }
+
+    // Fail-closed evaluation: returns nil on any validation, label-mass, cancellation, deadline, or backend error.
+    public func TryDecide(request DecisionRequest) DecisionResponse? {
+        return TryDecideOutcome(request, CancellationToken.None).Response
+    }
+
+    // Non-throwing synchronous evaluation distinguishing Cancelled, DeadlineExceeded, NoAnswer, and Failed.
+    public func TryDecideOutcome(
+        request DecisionRequest,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) DecisionOutcome {
+        return TryDecideOutcomeCore(request, nil, cancellationToken)
+    }
+
+    // Non-throwing synchronous evaluation with an explicit timeout budget.
+    public func TryDecideOutcome(
+        request DecisionRequest,
+        timeout TimeSpan,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) DecisionOutcome {
+        return TryDecideOutcomeCore(request, timeout, cancellationToken)
+    }
+
+    // Non-throwing asynchronous evaluation distinguishing Cancelled, DeadlineExceeded, NoAnswer, and Failed.
+    public async func TryDecideAsync(
+        request DecisionRequest,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) DecisionOutcome {
+        return await TryDecideAsyncCore(request, nil, cancellationToken).ConfigureAwait(false)
+    }
+
+    // Non-throwing asynchronous evaluation with an explicit timeout budget.
+    public async func TryDecideAsync(
+        request DecisionRequest,
+        timeout TimeSpan,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) DecisionOutcome {
+        return await TryDecideAsyncCore(request, timeout, cancellationToken).ConfigureAwait(false)
+    }
+
+    private func TryDecideOutcomeCore(
+        request DecisionRequest,
+        explicitTimeout TimeSpan?,
+        cancellationToken CancellationToken
+    ) DecisionOutcome {
+        let sw = Stopwatch.StartNew()
+        try {
+            let resp = DecideCore(request, explicitTimeout, cancellationToken)
+            return DecisionOutcome.Succeeded(resp, sw.Elapsed)
+        } catch (ex DecisionDeadlineExceededException) {
+            return DecisionOutcome.DeadlineExceeded(ex, sw.Elapsed)
+        } catch (ex TimeoutException) {
+            return DecisionOutcome.DeadlineExceeded(ex, sw.Elapsed)
+        } catch (ex OperationCanceledException) {
+            return DecisionOutcome.Cancelled(ex, sw.Elapsed)
+        } catch (ex LowLabelMassException) {
+            return DecisionOutcome.NoAnswer(ex, sw.Elapsed)
+        } catch (ex Exception) {
+            return DecisionOutcome.Failed(ex, sw.Elapsed)
+        }
+    }
+
+    private async func TryDecideAsyncCore(
+        request DecisionRequest,
+        explicitTimeout TimeSpan?,
+        cancellationToken CancellationToken
+    ) DecisionOutcome {
+        let sw = Stopwatch.StartNew()
+        try {
+            let resp = await DecideCoreAsync(request, explicitTimeout, cancellationToken).ConfigureAwait(false)
+            return DecisionOutcome.Succeeded(resp, sw.Elapsed)
+        } catch (ex DecisionDeadlineExceededException) {
+            return DecisionOutcome.DeadlineExceeded(ex, sw.Elapsed)
+        } catch (ex TimeoutException) {
+            return DecisionOutcome.DeadlineExceeded(ex, sw.Elapsed)
+        } catch (ex OperationCanceledException) {
+            return DecisionOutcome.Cancelled(ex, sw.Elapsed)
+        } catch (ex LowLabelMassException) {
+            return DecisionOutcome.NoAnswer(ex, sw.Elapsed)
+        } catch (ex Exception) {
+            return DecisionOutcome.Failed(ex, sw.Elapsed)
+        }
+    }
+
+    private func DecideCore(
+        request DecisionRequest,
+        explicitTimeout TimeSpan?,
+        cancellationToken CancellationToken
+    ) DecisionResponse {
+        cancellationToken.ThrowIfCancellationRequested()
+
+        let (hasDeadline, remaining, budget, deadline) = ResolveDeadlineBudget(request.Options, explicitTimeout)
+        if hasDeadline && remaining <= TimeSpan.Zero {
+            throw DecisionDeadlineExceededException(
+                FormatDeadlineMessage(budget, deadline, true),
+                budget,
+                deadline
+            )
+        }
+
+        let effectiveDeadline DateTimeOffset? = if hasDeadline {
+            DeadlineTimer.SafeAdd(DateTimeOffset.UtcNow, remaining)
+        } else {
+            nil
+        }
+        var deadlineTimer DeadlineTimer? = nil
+        var linkedCts CancellationTokenSource? = nil
+        var effectiveToken = cancellationToken
+
+        try {
+            if let eff = effectiveDeadline {
+                let dt = DeadlineTimer(eff)
+                deadlineTimer = dt
+                if cancellationToken.CanBeCanceled {
+                    let lCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dt.Token)
+                    linkedCts = lCts
+                    effectiveToken = lCts.Token
+                } else {
+                    effectiveToken = dt.Token
+                }
+            }
+
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
+            let batch = PromptPlanner.Plan(request)
+            batch.EffectiveDeadline = effectiveDeadline
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
+
+            var scoreResult BatchScoreResult
+            try {
+                scoreResult = backend.ScoreBatch(batch, request, effectiveToken)
+            } catch (ex OperationCanceledException) {
+                if cancellationToken.IsCancellationRequested {
+                    throw OperationCanceledException(ex.Message, ex, cancellationToken)
+                }
+                if let dt = deadlineTimer && dt.IsExpired {
+                    throw DecisionDeadlineExceededException(
+                        FormatDeadlineMessage(budget, deadline, false),
+                        budget,
+                        deadline,
+                        ex
+                    )
+                }
+                if ex.InnerException is TimeoutException {
+                    throw DecisionDeadlineExceededException(ex.Message, budget, deadline, ex)
+                }
+                rethrow
+            }
+
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
+            let resp = BuildResponse(batch, request, scoreResult)
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
+            return resp
+        } finally {
+            linkedCts?.Dispose()
+            deadlineTimer?.Dispose()
+        }
+    }
+
+    private async func DecideCoreAsync(
+        request DecisionRequest,
+        explicitTimeout TimeSpan?,
+        cancellationToken CancellationToken
+    ) DecisionResponse {
+        cancellationToken.ThrowIfCancellationRequested()
+
+        let (hasDeadline, remaining, budget, deadline) = ResolveDeadlineBudget(request.Options, explicitTimeout)
+        if hasDeadline && remaining <= TimeSpan.Zero {
+            throw DecisionDeadlineExceededException(
+                FormatDeadlineMessage(budget, deadline, true),
+                budget,
+                deadline
+            )
+        }
+
+        let effectiveDeadline DateTimeOffset? = if hasDeadline {
+            DeadlineTimer.SafeAdd(DateTimeOffset.UtcNow, remaining)
+        } else {
+            nil
+        }
+        var deadlineTimer DeadlineTimer? = nil
+        var linkedCts CancellationTokenSource? = nil
+        var effectiveToken = cancellationToken
+
+        try {
+            if let eff = effectiveDeadline {
+                let dt = DeadlineTimer(eff)
+                deadlineTimer = dt
+                if cancellationToken.CanBeCanceled {
+                    let lCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dt.Token)
+                    linkedCts = lCts
+                    effectiveToken = lCts.Token
+                } else {
+                    effectiveToken = dt.Token
+                }
+            }
+
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
+            let batch = PromptPlanner.Plan(request)
+            batch.EffectiveDeadline = effectiveDeadline
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
+
+            var scoreResult BatchScoreResult
+            try {
+                scoreResult = await backend.ScoreBatchAsync(batch, request, effectiveToken).ConfigureAwait(false)
+            } catch (ex OperationCanceledException) {
+                if cancellationToken.IsCancellationRequested {
+                    throw OperationCanceledException(ex.Message, ex, cancellationToken)
+                }
+                if let dt = deadlineTimer && dt.IsExpired {
+                    throw DecisionDeadlineExceededException(
+                        FormatDeadlineMessage(budget, deadline, false),
+                        budget,
+                        deadline,
+                        ex
+                    )
+                }
+                if ex.InnerException is TimeoutException {
+                    throw DecisionDeadlineExceededException(ex.Message, budget, deadline, ex)
+                }
+                rethrow
+            }
+
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
+            let resp = BuildResponse(batch, request, scoreResult)
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
+            return resp
+        } finally {
+            linkedCts?.Dispose()
+            deadlineTimer?.Dispose()
+        }
+    }
+
+    private func ResolveDeadlineBudget(
+        options DecisionOptions,
+        explicitTimeout TimeSpan?
+    )(
+        hasDeadline bool,
+        remaining TimeSpan,
+        budget TimeSpan?,
+        deadline DateTimeOffset?
+    ) {
+        var hasAny = false
+        var minRem = TimeSpan.MaxValue
+        var chosenBudget TimeSpan? = nil
+        var chosenDeadline DateTimeOffset? = nil
+
+        if let t = explicitTimeout && t != Timeout.InfiniteTimeSpan {
+            hasAny = true
+            if t < minRem {
+                minRem = t
+                chosenBudget = t
+                chosenDeadline = nil
+            }
+        }
+
+        if let optTimeout = options.Timeout && optTimeout != Timeout.InfiniteTimeSpan {
+            hasAny = true
+            if optTimeout < minRem {
+                minRem = optTimeout
+                chosenBudget = optTimeout
+                chosenDeadline = nil
+            }
+        }
+
+        if let optDeadline = options.Deadline {
+            hasAny = true
+            let rem = optDeadline - DateTimeOffset.UtcNow
+            if rem < minRem {
+                minRem = rem
+                chosenBudget = nil
+                chosenDeadline = optDeadline
+            }
+        }
+
+        return hasAny, minRem, chosenBudget, chosenDeadline
+    }
+
+    private func ThrowIfCancelledOrTimedOut(
+        callerToken CancellationToken,
+        deadlineTimer DeadlineTimer?,
+        effectiveDeadline DateTimeOffset?,
+        budget TimeSpan?,
+        deadline DateTimeOffset?
+    ) {
+        if callerToken.IsCancellationRequested {
+            throw OperationCanceledException(callerToken)
+        }
+        if let dt = deadlineTimer && dt.IsExpired {
+            throw DecisionDeadlineExceededException(
+                FormatDeadlineMessage(budget, deadline, false),
+                budget,
+                deadline
+            )
+        }
+        if let eff = effectiveDeadline && DateTimeOffset.UtcNow >= eff {
+            throw DecisionDeadlineExceededException(
+                FormatDeadlineMessage(budget, deadline, false),
+                budget,
+                deadline
+            )
+        }
+    }
+
+    private func FormatDeadlineMessage(budget TimeSpan?, deadline DateTimeOffset?, beforeStart bool) string {
+        let phase = if beforeStart {
+            "before execution started"
+        } else {
+            "during execution"
+        }
+        if let b = budget {
+            return "Decision exceeded timeout budget of ${b.TotalMilliseconds:F1} ms $phase"
+        }
+        if let d = deadline {
+            return "Decision exceeded deadline ${d:O} $phase"
+        }
+        return "Decision deadline exceeded $phase"
+    }
+
+    private func BuildResponse(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        scoreResult BatchScoreResult
+    ) DecisionResponse {
         let qCount = request.Questions.Length
         let namedAnswers = [qCount]NamedAnswer
         let answerMap = map[string, Answer]{}
@@ -103,15 +459,6 @@ public class DecisionClient {
         return resp
     }
 
-    // Fail-closed evaluation: returns nil on any validation, label-mass, or backend error.
-    public func TryDecide(request DecisionRequest) DecisionResponse? {
-        try {
-            return Decide(request)
-        } catch (Exception) {
-            return nil
-        }
-    }
-
     public func DecideChoice(stateText string, instructions string, options ...ChoiceOption) Answer {
         let req = DecisionRequest.Create(
             DefaultModel,
@@ -123,6 +470,22 @@ public class DecisionClient {
         return resp.Answers[0].Result
     }
 
+    public async func DecideChoiceAsync(
+        stateText string,
+        instructions string,
+        cancellationToken CancellationToken,
+        options ...ChoiceOption
+    ) Answer {
+        let req = DecisionRequest.Create(
+            DefaultModel,
+            stateText,
+            NamedQuestion("choice", Question.Choice(instructions, options))
+        )
+        req.Options = DefaultOptions
+        let resp = await DecideAsync(req, cancellationToken).ConfigureAwait(false)
+        return resp.Answers[0].Result
+    }
+
     public func DecideScore(stateText string, instructions string, levels ...string) Answer {
         let req = DecisionRequest.Create(
             DefaultModel,
@@ -131,6 +494,22 @@ public class DecisionClient {
         )
         req.Options = DefaultOptions
         let resp = Decide(req)
+        return resp.Answers[0].Result
+    }
+
+    public async func DecideScoreAsync(
+        stateText string,
+        instructions string,
+        cancellationToken CancellationToken,
+        levels ...string
+    ) Answer {
+        let req = DecisionRequest.Create(
+            DefaultModel,
+            stateText,
+            NamedQuestion("score", Question.Score(instructions, levels))
+        )
+        req.Options = DefaultOptions
+        let resp = await DecideAsync(req, cancellationToken).ConfigureAwait(false)
         return resp.Answers[0].Result
     }
 
@@ -147,6 +526,23 @@ public class DecisionClient {
         )
         req.Options = DefaultOptions
         let resp = Decide(req)
+        return resp.Answers[0].Result.NoulValue
+    }
+
+    public async func DecideNoulAsync(
+        stateText string,
+        instructions string,
+        trueCriterion string? = nil,
+        falseCriterion string? = nil,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) float64 {
+        let req = DecisionRequest.Create(
+            DefaultModel,
+            stateText,
+            NamedQuestion("noul", Question.Noul(instructions, trueCriterion, falseCriterion))
+        )
+        req.Options = DefaultOptions
+        let resp = await DecideAsync(req, cancellationToken).ConfigureAwait(false)
         return resp.Answers[0].Result.NoulValue
     }
 
