@@ -790,4 +790,153 @@ public class ExplicitConfigAndLoggingTests {
             }
         }
     }
+
+    @Fact
+    public func ReentrantLogger_CallingSetLoggerConcurrentlyDuringSyncLock_NeverDeadlocks() {
+        let prevLogger = LlamaRuntime.Logger
+        let prevSuppress = LlamaLogDispatcher.GetGlobalSuppressStderr()
+        try {
+            let received = List[CiderLogEntry]()
+            let secondary = RecordingCiderLogger()
+            var reentrantSetLoggerCompleted = 0
+            let reentrantLogger = DelegateCiderLogger(
+                (lvl, cat, msg) -> {
+                    received.Add(CiderLogEntry(lvl, cat, msg))
+                    // Re-entrantly mutate the global logger (acquires hookReconcileLock -> syncLock).
+                    LlamaRuntime.SetLogger(secondary)
+                    Interlocked.Exchange(ref reentrantSetLoggerCompleted, 1)
+                }
+            )
+
+            LlamaRuntime.SetLogger(reentrantLogger)
+
+            using let insideSyncLock = ManualResetEventSlim(false)
+            using let contenderStarted = ManualResetEventSlim(false)
+
+            // Thread A holds LlamaCppInterop.syncLock (with deferred native log delivery) and emits a
+            // native log entry while Thread B concurrently holds hookReconcileLock waiting for syncLock.
+            let taskA = Task.Run(
+                () -> {
+                    LlamaCppInterop.RunUnderSyncLockWithDeferredLogs(
+                        () -> {
+                            insideSyncLock.Set()
+                            contenderStarted.Wait(TimeSpan.FromSeconds(2))
+                            Thread.Sleep(25)
+                            LlamaLogDispatcher.HandleNativeLog(
+                                LlamaCppInterop.GGML_LOG_LEVEL_INFO,
+                                "deferred native init line\n"
+                            )
+                        }
+                    )
+                }
+            )
+
+            let taskB = Task.Run(
+                () -> {
+                    Assert.True(insideSyncLock.Wait(TimeSpan.FromSeconds(2)))
+                    contenderStarted.Set()
+                    // Acquires hookReconcileLock and calls into LlamaCppInterop.syncLock while taskA holds syncLock.
+                    for i in 0 ... 10 {
+                        LlamaLogDispatcher.ReconcileNativeHook(false)
+                    }
+                }
+            )
+
+            let finished = Task.WhenAll(taskA, taskB).Wait(TimeSpan.FromSeconds(5))
+            Assert.True(finished, "Deadlock detected between syncLock deferred log delivery and hookReconcileLock")
+            Assert.Equal(1, Volatile.Read(in reentrantSetLoggerCompleted))
+            Assert.True(received.Count >= 1)
+            Assert.Equal("deferred native init line", received[0].Message)
+        } finally {
+            LlamaLogDispatcher.SetGlobalSuppressStderr(prevSuppress)
+            LlamaRuntime.SetLogger(prevLogger)
+        }
+    }
+
+    @Fact
+    public func DirectLlamaRuntimeSelect_ExplicitOptions_RegistersAndCleansScopeCleanly() {
+        if !TestModel.NativeAvailable() {
+            return
+        }
+        let prevLogger = LlamaRuntime.Logger
+        let prevSuppress = LlamaLogDispatcher.GetGlobalSuppressStderr()
+        let prevErr = Console.Error
+        using let stderrCapture = StringWriter()
+        try {
+            Console.SetError(stderrCapture)
+            LlamaRuntime.SetLogger(nil)
+            LlamaLogDispatcher.SetGlobalSuppressStderr(false)
+            let beforeCount = LlamaLogDispatcher.ScopedRegistrationCount
+
+            // Explicit CPU select completes cleanly and leaves no leaked scope.
+            let cpuLogger = RecordingCiderLogger()
+            let cpuPlacement = LlamaRuntime.Select(LlamaDeviceOptions.ExplicitCpu(cpuLogger))
+            Assert.False(cpuPlacement.UsesGpu)
+            Assert.False(cpuPlacement.IsFallback)
+            Assert.Equal(beforeCount, LlamaLogDispatcher.ScopedRegistrationCount)
+
+            // Explicit unavailable GPU select keeps its scope alive through Devices() discovery,
+            // delivers the error diagnostic to its logger, writes zero Console.Error, and cleans up.
+            let errLogger = RecordingCiderLogger()
+            let badOpts = LlamaDeviceOptions.ExplicitGpu("nosuchbackend", -1, errLogger)
+            Assert.Throws[InvalidOperationException](() -> LlamaRuntime.Select(badOpts))
+            Assert.Equal(beforeCount, LlamaLogDispatcher.ScopedRegistrationCount)
+            Assert.True(errLogger.Count >= 1)
+            Assert.Equal(CiderLogLevel.Error, errLogger.Snapshot()[0].Level)
+            Assert.Equal("", stderrCapture.ToString())
+        } finally {
+            Console.SetError(prevErr)
+            LlamaLogDispatcher.SetGlobalSuppressStderr(prevSuppress)
+            LlamaRuntime.SetLogger(prevLogger)
+        }
+    }
+
+    @Fact
+    public func ServerCliOptions_ExplicitConfig_RejectsUnknownBackendTypo() {
+        let ex1 = Assert.Throws[ArgumentException](
+            () -> ServerCliOptions.Parse([]string{"--explicit-config", "--backend", "typo", "--model", "my-model"})
+        )
+        Assert.Contains("Unknown --backend 'typo'", ex1.Message)
+
+        let ex2 = Assert.Throws[ArgumentException](
+            () -> ServerCliOptions.Parse([]string{"--explicit-config", "--backend", "olama", "--self-test"})
+        )
+        Assert.Contains("Unknown --backend 'olama'", ex2.Message)
+    }
+
+    @Fact
+    public async func SystemOneHttpBackend_ExplicitDefaultModel_PreservedWhenUpstreamOmitsModel_SyncAndAsync() {
+        let noModelJson = "{\"answers\":{\"q\":{\"noul\":0.82,\"confidence\":0.64,\"label_mass\":0.97}}}"
+        let emptyModelJson = "{\"model\":\"\",\"answers\":{\"q\":{\"noul\":0.75,\"confidence\":0.50,\"label_mass\":0.96}}}"
+        using let resp1 = HttpResponseMessage(HttpStatusCode.OK)
+        resp1.Content = StringContent(noModelJson, Encoding.UTF8, "application/json")
+        using let resp2 = HttpResponseMessage(HttpStatusCode.OK)
+        resp2.Content = StringContent(emptyModelJson, Encoding.UTF8, "application/json")
+        using let handler = StaticSequenceHttpHandler([]HttpResponseMessage{resp1, resp2})
+        using let httpClient = HttpClient(handler)
+
+        let opts = SystemOneHttpBackendOptions()
+        opts.EndpointUrl = "http://127.0.0.1:18080/v1/systemone"
+        opts.DefaultModel = "configured-explicit-model"
+        opts.ExplicitConfiguration = true
+        opts.MaxRetries = 0
+        let backend = SystemOneHttpBackend(httpClient, opts)
+
+        // Raw DecisionRequest has implicit default Model = "jev-latest" (HasExplicitModel == false).
+        let rawReq = DecisionRequest()
+        rawReq.State = StateValue.FromText("context")
+        rawReq.Questions = []NamedQuestion{NamedQuestion("q", Question.Noul("Is it true?"))}
+
+        let syncResp = backend.DecidePassthrough(rawReq)
+        Assert.Equal("configured-explicit-model", syncResp.Model)
+
+        let asyncResp = await backend.DecidePassthroughAsync(rawReq)
+        Assert.Equal("configured-explicit-model", asyncResp.Model)
+
+        Assert.Equal(2, handler.CapturedRequests.Count)
+        Assert.Contains("\"model\":\"configured-explicit-model\"", handler.CapturedRequests[0])
+        Assert.Contains("\"model\":\"configured-explicit-model\"", handler.CapturedRequests[1])
+        Assert.DoesNotContain("jev-latest", handler.CapturedRequests[0])
+        Assert.DoesNotContain("jev-latest", handler.CapturedRequests[1])
+    }
 }

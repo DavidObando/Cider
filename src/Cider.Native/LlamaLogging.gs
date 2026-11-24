@@ -44,6 +44,8 @@ internal shared class LlamaLogDispatcher {
     private let scopedRegistrations List[LlamaLogRegistration] = List[LlamaLogRegistration]()
     private let contBuffer StringBuilder = StringBuilder(256)
     private var contLevel CiderLogLevel = CiderLogLevel.Info
+    private var deferDeliveryDepth int32 = 0
+    private let deferredQueue List[([]ICiderLogger, CiderLogEntry)] = List[([]ICiderLogger, CiderLogEntry)]()
 
     internal prop ScopedRegistrationCount int32 {
         get {
@@ -189,8 +191,39 @@ internal shared class LlamaLogDispatcher {
         return CiderLogLevel.Info
     }
 
+    // Defers user-logger delivery while LlamaCppInterop.syncLock is held so a re-entrant callback
+    // calling SetLogger/RegisterScope/Dispose can never deadlock against hookReconcileLock.
+    internal func BeginDeferNativeDelivery() {
+        lock stateLock {
+            deferDeliveryDepth = deferDeliveryDepth + 1
+        }
+    }
+
+    // Ends a deferred-delivery region (must be called AFTER releasing LlamaCppInterop.syncLock)
+    // and delivers any buffered native log entries outside all locks.
+    internal func EndDeferNativeDeliveryAndFlush() {
+        var toDeliver[]([]ICiderLogger, CiderLogEntry) = []([]ICiderLogger, CiderLogEntry){}
+        lock stateLock {
+            if deferDeliveryDepth > 0 {
+                deferDeliveryDepth = deferDeliveryDepth - 1
+            }
+            if deferDeliveryDepth == 0 && deferredQueue.Count > 0 {
+                toDeliver = deferredQueue.ToArray()
+                deferredQueue.Clear()
+            }
+        }
+        for item in toDeliver {
+            let (targets, entry) = item
+            for sink in targets {
+                CiderLogger.SafeLog(sink, entry.Level, entry.Category, entry.Message)
+            }
+        }
+    }
+
     // Receives raw text chunks from llama_log_set / ggml_log_set, reassembles GGML_LOG_LEVEL_CONT
-    // continuation chunks into complete lines, and forwards outside the lock without throwing.
+    // continuation chunks into complete lines, and forwards outside all locks without throwing.
+    // When native interop holds syncLock (deferDeliveryDepth > 0), queues completed entries for
+    // delivery immediately after syncLock is released.
     public func HandleNativeLog(ggmlLevel int32, text string) {
         if text.Length == 0 {
             return
@@ -222,6 +255,15 @@ internal shared class LlamaLogDispatcher {
                 contLevel = mappedLevel
                 pending = AppendTextAndExtractLinesUnsafe(text, mappedLevel, pending)
             }
+
+            if deferDeliveryDepth > 0 {
+                if let entries = pending {
+                    for entry in entries {
+                        deferredQueue.Add((targets, entry))
+                    }
+                }
+                return
+            }
         }
 
         if let entries = pending {
@@ -247,7 +289,12 @@ internal shared class LlamaLogDispatcher {
             if targets.Length == 0 {
                 return
             }
-            entry = CiderLogEntry(contLevel, "llama.cpp", flushed)
+            let built = CiderLogEntry(contLevel, "llama.cpp", flushed)
+            if deferDeliveryDepth > 0 {
+                deferredQueue.Add((targets, built))
+                return
+            }
+            entry = built
         }
 
         if let e = entry {

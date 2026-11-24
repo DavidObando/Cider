@@ -643,7 +643,17 @@ public shared class LlamaRuntime {
     // to a placement. Throws when RequireGpu or ExplicitConfiguration is set and a requested GPU
     // placement cannot be met; otherwise falls back to the CPU with a diagnostic reason.
     public func Select(options LlamaDeviceOptions?) LlamaPlacement {
-        return SelectCore(options, nil, nil)
+        let o = options ?? LlamaDeviceOptions()
+        let selectScope = if o.ExplicitConfiguration || o.Logger != nil {
+            LlamaLogDispatcher.RegisterScope(o.Logger, o.ExplicitConfiguration)
+        } else {
+            nil
+        }
+        try {
+            return SelectCore(o, nil, nil)
+        } finally {
+            selectScope?.Dispose()
+        }
     }
 
     internal func SelectCore(

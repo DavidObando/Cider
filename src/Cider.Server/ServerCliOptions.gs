@@ -185,10 +185,16 @@ public class ServerCliOptions {
         if !ExplicitConfig || ShowHelp {
             return
         }
+        if BackendExplicitlySet && !ServerCliOptions.IsKnownBackendKind(BackendKind) {
+            throw ArgumentException(
+                "Unknown --backend '$BackendKind' in --explicit-config mode; expected one of: llamacpp, managed, ollama, systemone, http, deterministic.",
+                "backend"
+            )
+        }
         if !SelfTest && !ListDevices {
             if !BackendExplicitlySet {
                 throw ArgumentException(
-                    "--explicit-config requires an explicit --backend (llamacpp, managed, ollama, systemone, or deterministic)."
+                    "--explicit-config requires an explicit --backend (llamacpp, managed, ollama, systemone, http, or deterministic)."
                 )
             }
             if !ModelExplicitlySet || string.IsNullOrWhiteSpace(ServedModel) {
@@ -243,6 +249,15 @@ public class ServerCliOptions {
     }
 
     shared {
+        public func IsKnownBackendKind(backendKind string) bool {
+            return backendKind == "llamacpp" ||
+                backendKind == "managed" ||
+                backendKind == "ollama" ||
+                backendKind == "systemone" ||
+                backendKind == "http" ||
+                backendKind == "deterministic"
+        }
+
         public func Parse(args[]string) ServerCliOptions {
             let opts = ServerCliOptions()
             var i = 0

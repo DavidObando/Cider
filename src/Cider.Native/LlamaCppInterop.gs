@@ -765,13 +765,29 @@ public shared class LlamaCppInterop {
         let handle = TryLoadLlamaLibrary(explicitConfiguration, explicitLibraryPath)
         RequireLoadedHandle(handle, explicitConfiguration, explicitLibraryPath)
         LlamaLogDispatcher.ReconcileNativeHook(suppressStderr || explicitConfiguration)
-        lock syncLock {
-            if !backendInitialized {
-                LoadGgmlBackends(explicitConfiguration)
-                llama_backend_init()
-                backendInitialized = true
+        RunUnderSyncLockWithDeferredLogs(
+            () -> {
+                if !backendInitialized {
+                    LoadGgmlBackends(explicitConfiguration)
+                    llama_backend_init()
+                    backendInitialized = true
+                }
+                LoadExtraGgmlBackends(extraBackendPaths)
             }
-            LoadExtraGgmlBackends(extraBackendPaths)
+        )
+    }
+
+    // Executes native init work under syncLock while deferring user-logger callback delivery until
+    // AFTER syncLock is released, eliminating any ABBA deadlock with hookReconcileLock if a user
+    // logger calls SetLogger/RegisterScope/Dispose re-entrantly.
+    internal func RunUnderSyncLockWithDeferredLogs(work() -> void) {
+        LlamaLogDispatcher.BeginDeferNativeDelivery()
+        try {
+            lock syncLock {
+                work()
+            }
+        } finally {
+            LlamaLogDispatcher.EndDeferNativeDeliveryAndFlush()
         }
     }
 

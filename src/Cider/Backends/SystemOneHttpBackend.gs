@@ -254,7 +254,7 @@ public class SystemOneHttpBackend : ILogitBackend {
                         ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                         let (parsed, hasCachedTokensField) = SystemOneHttpBackend.ParseSystemOneResponseWithMetadata(
                             respText,
-                            request
+                            effectiveRequest
                         )
                         ApplyDiagnosticResponseHeaders(parsed, response, hasCachedTokensField)
                         ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
@@ -264,7 +264,7 @@ public class SystemOneHttpBackend : ILogitBackend {
                     ThrowIfUpstreamStructuredError(
                         statusCode,
                         respText,
-                        request.Options.MinLabelMass,
+                        effectiveRequest.Options.MinLabelMass,
                         callDeadline,
                         cancellationToken
                     )
@@ -369,7 +369,7 @@ public class SystemOneHttpBackend : ILogitBackend {
                         ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                         let (parsed, hasCachedTokensField) = SystemOneHttpBackend.ParseSystemOneResponseWithMetadata(
                             respText,
-                            request
+                            effectiveRequest
                         )
                         ApplyDiagnosticResponseHeaders(parsed, response, hasCachedTokensField)
                         ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
@@ -379,7 +379,7 @@ public class SystemOneHttpBackend : ILogitBackend {
                     ThrowIfUpstreamStructuredError(
                         statusCode,
                         respText,
-                        request.Options.MinLabelMass,
+                        effectiveRequest.Options.MinLabelMass,
                         callDeadline,
                         cancellationToken
                     )
