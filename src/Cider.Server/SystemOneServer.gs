@@ -1099,10 +1099,12 @@ public class SystemOneServer : IDisposable {
 
         public func FormatLowLabelMassJson(ex LowLabelMassException) string {
             let sb = StringBuilder()
-            sb.Append("{\"error\":\"Low label mass\",\"question\":")
+            sb.Append("{\"error\":\"Low label mass\",\"code\":\"low_label_mass\",\"question\":")
             sb.Append(CanonicalJson.EscapeString(ex.QuestionId))
             sb.Append(",\"label_mass\":")
             sb.Append(FormatJsonNumber(ex.ObservedMass))
+            sb.Append(",\"min_label_mass\":")
+            sb.Append(FormatJsonNumber(ex.RequiredMass))
             sb.Append('}')
             return sb.ToString()
         }

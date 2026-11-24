@@ -141,7 +141,13 @@ public class SystemOneHttpBackend : ILogitBackend {
                         return parsed
                     }
 
-                    ThrowIfUpstreamStructuredError(statusCode, respText, callDeadline, cancellationToken)
+                    ThrowIfUpstreamStructuredError(
+                        statusCode,
+                        respText,
+                        request.Options.MinLabelMass,
+                        callDeadline,
+                        cancellationToken
+                    )
                     ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
 
                     if SystemOneHttpBackend.IsRetryableStatusCode(statusCode) && attempt + 1 < maxAttempts {
@@ -231,7 +237,13 @@ public class SystemOneHttpBackend : ILogitBackend {
                         return parsed
                     }
 
-                    ThrowIfUpstreamStructuredError(statusCode, respText, callDeadline, cancellationToken)
+                    ThrowIfUpstreamStructuredError(
+                        statusCode,
+                        respText,
+                        request.Options.MinLabelMass,
+                        callDeadline,
+                        cancellationToken
+                    )
                     ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
 
                     if SystemOneHttpBackend.IsRetryableStatusCode(statusCode) && attempt + 1 < maxAttempts {
@@ -275,6 +287,10 @@ public class SystemOneHttpBackend : ILogitBackend {
                     break
                 }
             }
+        }
+
+        if TryGetNonNegativeIntHeader(response, "x-systemone-branches", out let branchesVal) && branchesVal > 0 {
+            parsed.Usage = parsed.Usage with{Branches = branchesVal}
         }
 
         var hasStateBudgetHeader = false
@@ -536,6 +552,7 @@ public class SystemOneHttpBackend : ILogitBackend {
     private func ThrowIfUpstreamStructuredError(
         statusCode int32,
         respText string,
+        fallbackMinLabelMass float64,
         callDeadline DateTimeOffset?,
         cancellationToken CancellationToken
     ) {
@@ -545,6 +562,15 @@ public class SystemOneHttpBackend : ILogitBackend {
                 respText
             )
             throw StateTooLargeException(ctxTok, reqTok, origStateTok, availStateTok, errMsg)
+        }
+        if code == "low_label_mass" || (statusCode == 502 && errMsg == "Low label mass") {
+            let (matched, questionId, observedMass, requiredMass) = SystemOneHttpBackend.TryParseLowLabelMassDetails(
+                respText,
+                fallbackMinLabelMass
+            )
+            if code == "low_label_mass" || matched {
+                throw LowLabelMassException(questionId, observedMass, requiredMass)
+            }
         }
         if statusCode == 504 && code == "deadline_exceeded" {
             let msg = if let m = errMsg && m.Length > 0 {
@@ -692,6 +718,56 @@ public class SystemOneHttpBackend : ILogitBackend {
             } catch (Exception) {
                 pipe.Dispose()
                 rethrow
+            }
+        }
+
+        public func TryParseLowLabelMassDetails(respText string, fallbackMinLabelMass float64)(
+            hasDetails bool,
+            questionId string,
+            observedMass float64,
+            requiredMass float64
+        ) {
+            if string.IsNullOrWhiteSpace(respText) {
+                return false, "", 0.0, fallbackMinLabelMass
+            }
+            try {
+                using let doc = JsonDocument.Parse(respText)
+                let root = doc.RootElement
+                if root.ValueKind != JsonValueKind.Object {
+                    return false, "", 0.0, fallbackMinLabelMass
+                }
+                var hasAny = false
+                var qId = ""
+                var obs = 0.0
+                var req = fallbackMinLabelMass
+
+                if root.TryGetProperty("question", out let qElem) && qElem.ValueKind == JsonValueKind.String {
+                    qId = qElem.GetString() ?? ""
+                    hasAny = true
+                }
+                if root.TryGetProperty("label_mass", out let lmElem) &&
+                    lmElem.ValueKind == JsonValueKind.Number &&
+                    lmElem.TryGetDouble(out let lmVal) && !Double.IsNaN(lmVal) && !Double.IsInfinity(lmVal) {
+                    obs = lmVal
+                    hasAny = true
+                } else if root.TryGetProperty("observed_label_mass", out let olmElem) &&
+                    olmElem.ValueKind == JsonValueKind.Number &&
+                    olmElem.TryGetDouble(out let olmVal) && !Double.IsNaN(olmVal) && !Double.IsInfinity(olmVal) {
+                    obs = olmVal
+                    hasAny = true
+                }
+                if root.TryGetProperty("min_label_mass", out let mmElem) &&
+                    mmElem.ValueKind == JsonValueKind.Number &&
+                    mmElem.TryGetDouble(out let mmVal) && !Double.IsNaN(mmVal) && !Double.IsInfinity(mmVal) {
+                    req = mmVal
+                } else if root.TryGetProperty("required_label_mass", out let rmElem) &&
+                    rmElem.ValueKind == JsonValueKind.Number &&
+                    rmElem.TryGetDouble(out let rmVal) && !Double.IsNaN(rmVal) && !Double.IsInfinity(rmVal) {
+                    req = rmVal
+                }
+                return hasAny, qId, obs, req
+            } catch (JsonException) {
+                return false, "", 0.0, fallbackMinLabelMass
             }
         }
 

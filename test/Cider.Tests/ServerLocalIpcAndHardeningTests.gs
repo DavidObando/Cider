@@ -956,6 +956,7 @@ public class ServerLocalIpcAndHardeningTests {
             let asyncRemoteResp = await remoteClient.DecideAsync(req)
 
             for remote in[]DecisionResponse{syncRemoteResp, asyncRemoteResp} {
+                Assert.Equal(inProcessResp.Usage.Branches, remote.Usage.Branches)
                 let expC = inProcessResp.GetAnswer("c")!!
                 let actC = remote.GetAnswer("c")!!
                 Assert.Equal(expC.SelectedChoice, actC.SelectedChoice)
@@ -998,8 +999,206 @@ public class ServerLocalIpcAndHardeningTests {
                 Assert.True(Math.Abs(expN.TopProbability - actN.TopProbability) < 1e-9)
                 Assert.True(Math.Abs(expN.LabelMass - actN.LabelMass) < 1e-9)
             }
+
+            // Single choice question with Permutations = 2 must report Usage.Branches == 2 (not 1) over both sync and async HTTP.
+            let singleChoiceReq = DecisionRequest.Create(
+                "jev-1.13.0",
+                "Single question branch count test.",
+                NamedQuestion("c", Question.ChoiceFromKeys("Pick option", "alpha", "beta", "gamma"))
+            )
+            singleChoiceReq.Options.Permutations = 2
+            let syncSingle = remoteClient.Decide(singleChoiceReq)
+            let asyncSingle = await remoteClient.DecideAsync(singleChoiceReq)
+            Assert.Equal(2, syncSingle.Usage.Branches)
+            Assert.Equal(2, asyncSingle.Usage.Branches)
         } finally {
             server.Stop()
         }
+    }
+
+    @Fact
+    public func UnixDomainSocket_LongPathStagingLimit_AndNonBlockingFullBacklogProbe() {
+        if OperatingSystem.IsWindows() {
+            return
+        }
+
+        let maxUnixPathBytes = if OperatingSystem.IsMacOS() {
+            103
+        } else {
+            107
+        }
+        // Staging path adds "/.cXXXXXX/s" (11 bytes) to parentDir.
+        let rootDir = MakeShortScratchDir("lp")
+        try {
+            // 1. Long parent directory right at the maximum safe staged length: binds via staging,
+            //    and replacing the published path with a regular file is NEVER deleted on Stop().
+            let targetParentLen = maxUnixPathBytes - 11
+            let padNeeded = targetParentLen - Encoding.UTF8.GetByteCount(rootDir) - 1
+            if padNeeded >= 4 {
+                let maxStagedParent = Path.Combine(rootDir, String('p', padNeeded))
+                Directory.CreateDirectory(maxStagedParent)
+                let stagedPath = Path.Combine(maxStagedParent, "a.sock")
+                let client = DecisionClient(DeterministicLogitBackend(), "jev-1.13.0")
+                using let server = SystemOneServer(client, "jev-1.13.0")
+                let bound = server.StartSocket(stagedPath)
+                Assert.Equal(stagedPath, bound)
+
+                // Replace the bound socket path externally with a regular file before stopping.
+                let replacementFile = Path.Combine(maxStagedParent, "rep.tmp")
+                File.WriteAllText(replacementFile, "keep-me")
+                File.Move(replacementFile, stagedPath, true)
+
+                server.Stop()
+                Assert.True(File.Exists(stagedPath))
+                Assert.Equal("keep-me", File.ReadAllText(stagedPath))
+            }
+
+            // 2. Parent directory too long for safe staged binding (even though fullPath itself <= maxUnixPathBytes):
+            //    must be rejected with ArgumentOutOfRangeException without touching existing files.
+            let overLimitParentLen = maxUnixPathBytes - 7
+            let overPad = overLimitParentLen - Encoding.UTF8.GetByteCount(rootDir) - 1
+            if overPad >= 4 {
+                let tooLongParent = Path.Combine(rootDir, String('q', overPad))
+                Directory.CreateDirectory(tooLongParent)
+                let unstageablePath = Path.Combine(tooLongParent, "x.sock")
+                Assert.True(Encoding.UTF8.GetByteCount(unstageablePath) <= maxUnixPathBytes)
+
+                let client = DecisionClient(DeterministicLogitBackend(), "jev-1.13.0")
+                using let server = SystemOneServer(client, "jev-1.13.0")
+                Assert.Throws[ArgumentOutOfRangeException](() -> server.StartSocket(unstageablePath))
+                Assert.Equal(UnixPathKind.Missing, LocalSocketHttpTransport.ProbeUnixPathKind(unstageablePath))
+            }
+
+            // 3. Nonblocking probe on an occupied non-Cider socket with a saturated accept backlog
+            //    must fail fast (< 2s) with IOException rather than hanging indefinitely.
+            let fullBacklogPath = Path.Combine(rootDir, "backlog.sock")
+            using let listenerSock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+            listenerSock.Bind(UnixDomainSocketEndPoint(fullBacklogPath))
+            listenerSock.Listen(1)
+
+            let heldClients = List[Socket]()
+            try {
+                for _ in 0 ... 16 {
+                    let cli = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+                    cli.Blocking = false
+                    try {
+                        cli.Connect(UnixDomainSocketEndPoint(fullBacklogPath))
+                        heldClients.Add(cli)
+                    } catch (ex SocketException) {
+                        if ex.SocketErrorCode == SocketError.WouldBlock ||
+                            ex.SocketErrorCode == SocketError.InProgress {
+                            heldClients.Add(cli)
+                            break
+                        }
+                        cli.Dispose()
+                        break
+                    }
+                }
+
+                let sw = System.Diagnostics.Stopwatch.StartNew()
+                using let server = SystemOneServer(
+                    DecisionClient(DeterministicLogitBackend(), "jev-1.13.0"),
+                    "jev-1.13.0"
+                )
+                Assert.Throws[IOException](() -> server.StartSocket(fullBacklogPath))
+                sw.Stop()
+                Assert.True(
+                    sw.ElapsedMilliseconds < 2000L,
+                    "Expected nonblocking probe to fail fast on full backlog, took ${sw.ElapsedMilliseconds} ms"
+                )
+                Assert.Equal(UnixPathKind.Socket, LocalSocketHttpTransport.ProbeUnixPathKind(fullBacklogPath))
+            } finally {
+                for cli in heldClients {
+                    try {
+                        cli.Dispose()
+                    } catch (Exception) { }
+                }
+            }
+        } finally {
+            if Directory.Exists(rootDir) {
+                Directory.Delete(rootDir, true)
+            }
+        }
+    }
+
+    @Fact
+    public async func HttpBackend_TranslatesLowLabelMass502ToNoAnswerWithoutRetrying_WhileRetryingPlain502() {
+        // 1. Live server rejecting low label mass (observed 0.5 vs required 0.8) translates to NoAnswer
+        //    with exact QuestionId, ObservedMass, and RequiredMass on both sync and async paths.
+        let detBackend = DeterministicLogitBackend()
+        detBackend.SetQuestionLogits("c", map[string, float64]{"yes": 2.0, "no": 0.5})
+        detBackend.SetQuestionLabelMass("c", 0.5)
+
+        let serverClient = DecisionClient(detBackend, "jev-1.13.0")
+        using let server = SystemOneServer(serverClient, "jev-1.13.0")
+        let port = server.Start(0)
+        try {
+            let httpBackend = SystemOneHttpBackend("http://127.0.0.1:$port/v1/systemone", nil, 15, 3)
+            httpBackend.RetryBaseDelayMs = 1
+            let remoteClient = DecisionClient(httpBackend, "jev-1.13.0")
+
+            let req = DecisionRequest.Create(
+                "jev-1.13.0",
+                "Check label mass threshold.",
+                NamedQuestion("c", Question.ChoiceFromKeys("Pick", "yes", "no"))
+            )
+            req.Options.MinLabelMass = 0.8
+
+            let syncOutcome = remoteClient.TryDecideOutcome(req)
+            Assert.Equal(DecisionStatus.NoAnswer, syncOutcome.Status)
+            Assert.True(syncOutcome.IsNoAnswer)
+            let syncEx = Assert.IsType[LowLabelMassException](syncOutcome.Error)
+            Assert.Equal("c", syncEx.QuestionId)
+            Assert.True(Math.Abs(syncEx.ObservedMass - 0.5) < 1e-9)
+            Assert.True(Math.Abs(syncEx.RequiredMass - 0.8) < 1e-9)
+
+            let asyncOutcome = await remoteClient.TryDecideAsync(req)
+            Assert.Equal(DecisionStatus.NoAnswer, asyncOutcome.Status)
+            Assert.True(asyncOutcome.IsNoAnswer)
+            let asyncEx = Assert.IsType[LowLabelMassException](asyncOutcome.Error)
+            Assert.Equal("c", asyncEx.QuestionId)
+            Assert.True(Math.Abs(asyncEx.ObservedMass - 0.5) < 1e-9)
+            Assert.True(Math.Abs(asyncEx.RequiredMass - 0.8) < 1e-9)
+        } finally {
+            server.Stop()
+        }
+
+        // 2. Structured 502 low_label_mass is never retried (CallCount == 1 per call),
+        //    whereas a plain proxy 502 Bad Gateway still retries and succeeds.
+        let lowMassJson = "{\"error\":\"Low label mass\",\"code\":\"low_label_mass\",\"question\":\"c\",\"label_mass\":0.5,\"min_label_mass\":0.8}"
+        using let lowHandler = ScriptedHttpMessageHandler()
+        lowHandler.Responses.Add((HttpStatusCode.BadGateway, lowMassJson, 0))
+        using let lowHttp = HttpClient(lowHandler)
+        let lowHttpBackend = SystemOneHttpBackend(lowHttp, "http://127.0.0.1:19999/v1/systemone", nil, 3)
+        lowHttpBackend.RetryBaseDelayMs = 1
+        let lowClient = DecisionClient(lowHttpBackend, "jev-1.13.0")
+
+        let req2 = DecisionRequest.Create(
+            "jev-1.13.0",
+            "Test retry behavior.",
+            NamedQuestion("c", Question.ChoiceFromKeys("Pick", "yes", "no"))
+        )
+        req2.Options.MinLabelMass = 0.8
+
+        let syncLow = lowClient.TryDecideOutcome(req2)
+        Assert.Equal(DecisionStatus.NoAnswer, syncLow.Status)
+        Assert.Equal(1, lowHandler.CallCount)
+
+        let asyncLow = await lowClient.TryDecideAsync(req2)
+        Assert.Equal(DecisionStatus.NoAnswer, asyncLow.Status)
+        Assert.Equal(2, lowHandler.CallCount)
+
+        let okJson = "{\"model\":\"jev-1.13.0\",\"answers\":{\"c\":{\"type\":\"choice\",\"choice\":\"yes\",\"confidence\":0.9,\"probabilities\":{\"yes\":0.95,\"no\":0.05}}},\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}"
+        using let plain502Handler = ScriptedHttpMessageHandler()
+        plain502Handler.Responses.Add((HttpStatusCode.BadGateway, "upstream bad gateway", 0))
+        plain502Handler.Responses.Add((HttpStatusCode.OK, okJson, 0))
+        using let plain502Http = HttpClient(plain502Handler)
+        let plain502Backend = SystemOneHttpBackend(plain502Http, "http://127.0.0.1:19999/v1/systemone", nil, 2)
+        plain502Backend.RetryBaseDelayMs = 1
+        let plain502Client = DecisionClient(plain502Backend, "jev-1.13.0")
+
+        let recovered = await plain502Client.TryDecideAsync(req2)
+        Assert.Equal(DecisionStatus.Succeeded, recovered.Status)
+        Assert.Equal(2, plain502Handler.CallCount)
     }
 }

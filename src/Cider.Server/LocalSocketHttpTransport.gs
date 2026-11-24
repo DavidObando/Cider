@@ -281,83 +281,52 @@ public shared class LocalSocketHttpTransport {
             }
             let stagingDir = Path.Combine(effectiveParent, ".c" + Guid.NewGuid().ToString("N")[.. 6])
             let stagingSock = Path.Combine(stagingDir, "s")
-            let canUseStaging = Encoding.UTF8.GetByteCount(stagingSock) <= maxUnixPathBytes
-
-            if canUseStaging {
-                Directory.CreateDirectory(
-                    stagingDir,
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            if Encoding.UTF8.GetByteCount(stagingSock) > maxUnixPathBytes {
+                throw ArgumentOutOfRangeException(
+                    "rawSocketPath",
+                    "Unix domain socket parent directory is too long for safe staged binding (staging path exceeds $maxUnixPathBytes UTF-8 bytes)"
                 )
-                let sock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-                try {
-                    sock.Bind(UnixDomainSocketEndPoint(stagingSock))
-                    File.SetUnixFileMode(stagingSock, UnixFileMode.UserRead | UnixFileMode.UserWrite)
-                    sock.Listen(128)
-                    let stagedInfo = ProbeUnixPathInfo(stagingSock)
-                    if stagedInfo.Kind != UnixPathKind.Socket || stagedInfo.Inode == 0UL {
-                        throw IOException("Failed to verify staged Unix domain socket identity for '$fullPath'")
-                    }
-                    File.Move(stagingSock, fullPath, false)
-                    let publishedInfo = ProbeUnixPathInfo(fullPath)
-                    if publishedInfo.Kind != UnixPathKind.Socket ||
-                        publishedInfo.DeviceId != stagedInfo.DeviceId ||
-                        publishedInfo.Inode != stagedInfo.Inode {
-                        throw IOException("Published Unix domain socket identity mismatch at '$fullPath'")
-                    }
-                    let owned = BoundUnixSocket(
-                        sock,
-                        fullPath,
-                        publishedInfo.DeviceId,
-                        publishedInfo.Inode,
-                        ls,
-                        fullPath
-                    )
-                    lockStream = nil
-                    return owned
-                } catch (Exception) {
-                    try {
-                        sock.Dispose()
-                    } catch (Exception) { }
-                    try {
-                        if ProbeUnixPathKind(stagingSock) == UnixPathKind.Socket {
-                            File.Delete(stagingSock)
-                        }
-                    } catch (Exception) { }
-                    rethrow
-                } finally {
-                    try {
-                        if Directory.Exists(stagingDir) {
-                            Directory.Delete(stagingDir, false)
-                        }
-                    } catch (Exception) { }
-                }
             }
 
-            // Direct-bind fallback when fullPath is near the sun_path length limit:
-            // NEVER delete fullPath if Bind itself fails.
-            let directSock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-            var didBind = false
-            var boundInfo = UnixPathInfo(UnixPathKind.Missing, 0UL, 0UL)
+            Directory.CreateDirectory(
+                stagingDir,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            )
+            let sock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
             try {
-                directSock.Bind(UnixDomainSocketEndPoint(fullPath))
-                didBind = true
-                boundInfo = ProbeUnixPathInfo(fullPath)
-                File.SetUnixFileMode(fullPath, UnixFileMode.UserRead | UnixFileMode.UserWrite)
-                directSock.Listen(128)
-                if boundInfo.Kind != UnixPathKind.Socket || boundInfo.Inode == 0UL {
-                    throw IOException("Failed to verify bound Unix domain socket identity for '$fullPath'")
+                sock.Bind(UnixDomainSocketEndPoint(stagingSock))
+                File.SetUnixFileMode(stagingSock, UnixFileMode.UserRead | UnixFileMode.UserWrite)
+                sock.Listen(128)
+                let stagedInfo = ProbeUnixPathInfo(stagingSock)
+                if stagedInfo.Kind != UnixPathKind.Socket || stagedInfo.Inode == 0UL {
+                    throw IOException("Failed to verify staged Unix domain socket identity for '$fullPath'")
                 }
-                let owned = BoundUnixSocket(directSock, fullPath, boundInfo.DeviceId, boundInfo.Inode, ls, fullPath)
+                File.Move(stagingSock, fullPath, false)
+                let publishedInfo = ProbeUnixPathInfo(fullPath)
+                if publishedInfo.Kind != UnixPathKind.Socket ||
+                    publishedInfo.DeviceId != stagedInfo.DeviceId ||
+                    publishedInfo.Inode != stagedInfo.Inode {
+                    throw IOException("Published Unix domain socket identity mismatch at '$fullPath'")
+                }
+                let owned = BoundUnixSocket(sock, fullPath, publishedInfo.DeviceId, publishedInfo.Inode, ls, fullPath)
                 lockStream = nil
                 return owned
             } catch (Exception) {
                 try {
-                    directSock.Dispose()
+                    sock.Dispose()
                 } catch (Exception) { }
-                if didBind && boundInfo.Inode != 0UL {
-                    CleanupOwnedUnixSocketFile(fullPath, boundInfo.DeviceId, boundInfo.Inode)
-                }
+                try {
+                    if ProbeUnixPathKind(stagingSock) == UnixPathKind.Socket {
+                        File.Delete(stagingSock)
+                    }
+                } catch (Exception) { }
                 rethrow
+            } finally {
+                try {
+                    if Directory.Exists(stagingDir) {
+                        Directory.Delete(stagingDir, false)
+                    }
+                } catch (Exception) { }
             }
         } catch (Exception) {
             if let ls = lockStream {
@@ -713,6 +682,7 @@ public shared class LocalSocketHttpTransport {
 
     private func IsUnixSocketActivelyListening(fullPath string) bool {
         using let probe = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+        probe.Blocking = false
         try {
             probe.Connect(UnixDomainSocketEndPoint(fullPath))
             return true
@@ -720,7 +690,8 @@ public shared class LocalSocketHttpTransport {
             if ex.SocketErrorCode == SocketError.ConnectionRefused {
                 return false
             }
-            // Fail closed on unexpected errors (e.g., EACCES) so we do not unlink another user's socket.
+            // Nonblocking WouldBlock/InProgress (e.g. full accept backlog) and unexpected errors
+            // (e.g. EACCES) fail closed as occupied so startup never hangs or unlinks a live socket.
             return true
         }
     }
