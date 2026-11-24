@@ -238,9 +238,16 @@ public class GgufFile : IDisposable {
             }
             var totalElements int64 = 1L
             for i in 0 ... dimensions.Length {
-                totalElements = totalElements * int64(dimensions[i])
+                let dim = int64(dimensions[i])
+                if dim > 0L && totalElements > (Int64.MaxValue / dim) {
+                    throw InvalidDataException("GGUF tensor dimensions overflow int64")
+                }
+                totalElements = totalElements * dim
             }
             let blocks = (totalElements + blockSize - 1L) / blockSize
+            if blocks > (Int64.MaxValue / typeSize) {
+                throw InvalidDataException("GGUF tensor byte length overflows int64")
+            }
             return blocks * typeSize
         }
 
@@ -448,6 +455,14 @@ public class GgufFile : IDisposable {
         TensorCount = tensorCount
         MetadataKvCount = kvCount
 
+        let remaining = reader.BaseStream.Length - reader.BaseStream.Position
+        if kvCount > uint64(Int32.MaxValue) || kvCount > uint64(remaining / 12L) {
+            throw InvalidDataException("GGUF metadata KV count $kvCount exceeds remaining stream length")
+        }
+        if tensorCount > uint64(Int32.MaxValue) || tensorCount > uint64(remaining / 24L) {
+            throw InvalidDataException("GGUF tensor count $tensorCount exceeds remaining stream length")
+        }
+
         let kvTotal = int32(kvCount)
         for i in 0 ... kvTotal {
             let key = ReadGgufString(reader)
@@ -470,6 +485,9 @@ public class GgufFile : IDisposable {
         for i in 0 ... tCount {
             let tName = ReadGgufString(reader)
             let nDims = int32(reader.ReadUInt32())
+            if nDims < 0 || nDims > 32 {
+                throw InvalidDataException("GGUF tensor dimension count $nDims out of range")
+            }
             let dims = [nDims]uint64
             for d in 0 ... nDims {
                 dims[d] = reader.ReadUInt64()
@@ -553,6 +571,10 @@ public class GgufFile : IDisposable {
     private func ReadMetadataArray(reader BinaryReader, key string) {
         let elemType = reader.ReadUInt32()
         let count64 = reader.ReadUInt64()
+        let remaining = reader.BaseStream.Length - reader.BaseStream.Position
+        if count64 > uint64(Int32.MaxValue) || count64 > uint64(remaining) {
+            throw InvalidDataException("GGUF metadata array count $count64 exceeds remaining stream length")
+        }
         let count = int32(count64)
 
         if elemType == 8U {
@@ -614,7 +636,12 @@ public class GgufFile : IDisposable {
     }
 
     private func ReadGgufString(reader BinaryReader) string {
-        let byteLen = int32(reader.ReadUInt64())
+        let byteLen64 = reader.ReadUInt64()
+        let remaining = reader.BaseStream.Length - reader.BaseStream.Position
+        if byteLen64 > uint64(Int32.MaxValue) || byteLen64 > uint64(remaining) {
+            throw InvalidDataException("GGUF string length $byteLen64 exceeds remaining stream length")
+        }
+        let byteLen = int32(byteLen64)
         if byteLen <= 0 {
             return ""
         }
