@@ -81,9 +81,9 @@ dotnet add package Cider.Native
 dotnet tool install --global Cider.Server
 ```
 
-## Design Document
+## Design Document & ADRs
 
-See **[`docs/DESIGN.md`](docs/DESIGN.md)** for the full architecture and engineering specification, including:
+See **[`docs/DESIGN.md`](docs/DESIGN.md)** for the full architecture and engineering specification, and **[`docs/adr/`](docs/adr/)** for the Architecture Decision Records (starting from [`0000-template.md`](docs/adr/0000-template.md)). `docs/DESIGN.md` covers:
 
 - Mathematical formulation of the `Choice`, `Score`, and `Noul` primitives and Jev 1.13 confidence equations
 - Small Qwen model investigation (`Qwen3-0.6B/1.7B/4B`, `Qwen3.5`, `Tev1-0.8B/4B`, `Mapika/decider-2b/4b`, and local `qwen3.8:27b`), including empirical findings on pure-attention vs. hybrid SSM (`qwen35`) prefix caching
