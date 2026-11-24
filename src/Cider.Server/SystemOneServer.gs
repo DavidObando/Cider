@@ -5,8 +5,10 @@ import System
 import System.Collections.Generic
 import System.Globalization
 import System.IO
+import System.IO.Pipes
 import System.Net
 import System.Net.Sockets
+import System.Security.Cryptography
 import System.Text
 import System.Text.Json
 import System.Threading
@@ -16,7 +18,8 @@ import System.Threading.Tasks
 public data class RawHttpResponse(StatusCode int32, Headers map[string, string], ResponseBody string)
 
 // Lightweight, Jev-compatible HTTP server exposing POST /v1/systemone, POST /v1/classifier,
-// GET /v1/models, and GET /health over loopback HTTP/1.1 or direct in-memory invocation.
+// GET /v1/models, and GET /health over loopback TCP, user-only local sockets (Unix domain socket
+// or Windows named pipe), or direct in-memory invocation.
 public class SystemOneServer : IDisposable {
     public var Client DecisionClient
     public var ServedModelId string = "jev-1.13.0"
@@ -24,11 +27,19 @@ public class SystemOneServer : IDisposable {
     public var ApiKey string? = nil
     public var MaxInflight int32 = 8
     public var MaxRequestBodyBytes int64 = 1048576L
+    public var MaxHeaderBytes int32 = LocalSocketHttpTransport.DefaultMaxHeaderBytes
+    // Per-server default cryptographic fence nonce applied when Client.DefaultOptions.FenceNonce is nil.
+    public var DefaultFenceNonce string = CanonicalJson.GenerateFenceNonce()
     // Optional default deadline applied to incoming decision requests when no shorter per-request header is sent.
     public var DefaultRequestTimeout TimeSpan? = nil
 
     private var currentInflight int32 = 0
     private var listener HttpListener? = nil
+    private var unixSocket Socket? = nil
+    private var pendingPipe NamedPipeServerStream? = nil
+    private var boundSocketPath string? = nil
+    private var ownsUnixSocketFile bool = false
+    private var isSocketTransportRunning bool = false
     private var cts CancellationTokenSource? = nil
     private var acceptLoopTask Task? = nil
     private var boundPort int32 = 0
@@ -47,8 +58,16 @@ public class SystemOneServer : IDisposable {
 
     public prop Port int32 -> boundPort
 
+    public prop SocketPath string? -> boundSocketPath
+
     public prop BaseUrl string -> if boundPort > 0 {
         "http://127.0.0.1:$boundPort"
+    } else if let sp = boundSocketPath {
+        if OperatingSystem.IsWindows() {
+            "pipe://$sp"
+        } else {
+            "unix://$sp"
+        }
     } else {
         ""
     }
@@ -56,7 +75,7 @@ public class SystemOneServer : IDisposable {
     public prop IsRunning bool -> if let l = listener {
         l.IsListening
     } else {
-        false
+        isSocketTransportRunning
     }
 
     public prop CurrentInflight int32 -> Volatile.Read(in currentInflight)
@@ -82,8 +101,42 @@ public class SystemOneServer : IDisposable {
         return targetPort
     }
 
-    // Stops the background HttpListener if running.
+    // Starts a background user-only local-socket listener (Unix domain socket with 0600 mode on
+    // Linux/macOS, or CurrentUserOnly NamedPipeServerStream on Windows).
+    public func StartSocket(socketPath string) string {
+        Stop()
+
+        if string.IsNullOrWhiteSpace(socketPath) {
+            throw ArgumentException("Socket path is required", "socketPath")
+        }
+
+        let tokenSource = CancellationTokenSource()
+        if OperatingSystem.IsWindows() {
+            let pipeName = LocalSocketHttpTransport.NormalizeWindowsPipeName(socketPath)
+            let initialPipe = CreateNamedPipeInstance(pipeName)
+            pendingPipe = initialPipe
+            cts = tokenSource
+            boundSocketPath = pipeName
+            isSocketTransportRunning = true
+            acceptLoopTask = Task.Run(() -> RunNamedPipeAcceptLoopAsync(pipeName, initialPipe, tokenSource.Token))
+            return pipeName
+        }
+
+        let fullPath = Path.GetFullPath(socketPath.Trim())
+        let boundSock = LocalSocketHttpTransport.BindUnixSocketSecurely(fullPath)
+        unixSocket = boundSock
+        cts = tokenSource
+        boundSocketPath = fullPath
+        ownsUnixSocketFile = true
+        isSocketTransportRunning = true
+        acceptLoopTask = Task.Run(() -> RunUnixSocketAcceptLoopAsync(boundSock, tokenSource.Token))
+        return fullPath
+    }
+
+    // Stops the active HTTP or local-socket listener and removes any owned Unix socket file cleanly.
     public func Stop() {
+        isSocketTransportRunning = false
+
         if let tokenSource = cts {
             try {
                 tokenSource.Cancel()
@@ -106,7 +159,32 @@ public class SystemOneServer : IDisposable {
             listener = nil
         }
 
+        if let sock = unixSocket {
+            try {
+                sock.Close()
+            } catch (Exception) { }
+            try {
+                sock.Dispose()
+            } catch (Exception) { }
+            unixSocket = nil
+        }
+
+        if let pipe = pendingPipe {
+            try {
+                pipe.Dispose()
+            } catch (Exception) { }
+            pendingPipe = nil
+        }
+
+        if ownsUnixSocketFile {
+            if let sp = boundSocketPath {
+                LocalSocketHttpTransport.CleanupUnixSocketFile(sp)
+            }
+            ownsUnixSocketFile = false
+        }
+
         boundPort = 0
+        boundSocketPath = nil
         acceptLoopTask = nil
     }
 
@@ -137,17 +215,9 @@ public class SystemOneServer : IDisposable {
     )(statusCode int32, headers map[string, string], responseBody string) {
         let headers = map[string, string]{"Content-Type": "application/json"}
 
-        // 1. Optional Bearer API key authentication check
-        if let requiredKey = ApiKey && requiredKey.Length > 0 {
-            let expectedHeader = "Bearer " + requiredKey
-            let actualHeader = if let ah = authHeader {
-                ah.Trim()
-            } else {
-                ""
-            }
-            if actualHeader != expectedHeader {
-                return 401, headers, "{\"error\": \"Unauthorized\"}"
-            }
+        // 1. Optional constant-time Bearer API key authentication check
+        if !SystemOneServer.IsAuthorizedBearerHeader(authHeader, ApiKey) {
+            return 401, headers, "{\"error\": \"Unauthorized\"}"
         }
 
         // 2. Bounded concurrency admission control (HTTP 529)
@@ -184,16 +254,8 @@ public class SystemOneServer : IDisposable {
     ) RawHttpResponse {
         let headers = map[string, string]{"Content-Type": "application/json"}
 
-        if let requiredKey = ApiKey && requiredKey.Length > 0 {
-            let expectedHeader = "Bearer " + requiredKey
-            let actualHeader = if let ah = authHeader {
-                ah.Trim()
-            } else {
-                ""
-            }
-            if actualHeader != expectedHeader {
-                return RawHttpResponse(401, headers, "{\"error\": \"Unauthorized\"}")
-            }
+        if !SystemOneServer.IsAuthorizedBearerHeader(authHeader, ApiKey) {
+            return RawHttpResponse(401, headers, "{\"error\": \"Unauthorized\"}")
         }
 
         let inflight = Interlocked.Increment(ref currentInflight)
@@ -337,7 +399,8 @@ public class SystemOneServer : IDisposable {
             requestBody,
             ServedModelId,
             EnforceModelId,
-            Client.DefaultOptions
+            Client.DefaultOptions,
+            DefaultFenceNonce
         )
         if parseStatus != 200 || decisionReq == nil {
             return parseStatus, headers, parseErrorJson
@@ -370,6 +433,8 @@ public class SystemOneServer : IDisposable {
                 422
             }
             return status, headers, SystemOneServer.FormatValidationExceptionJson(ex)
+        } catch (ex NotSupportedException) {
+            return 422, headers, SystemOneServer.FormatDetailErrorJson([]string{"body"}, ex.Message)
         } catch (ex LowLabelMassException) {
             return 502, headers, SystemOneServer.FormatLowLabelMassJson(ex)
         } catch (ex Exception) {
@@ -387,7 +452,8 @@ public class SystemOneServer : IDisposable {
             requestBody,
             ServedModelId,
             EnforceModelId,
-            Client.DefaultOptions
+            Client.DefaultOptions,
+            DefaultFenceNonce
         )
         if parseStatus != 200 || decisionReq == nil {
             return RawHttpResponse(parseStatus, headers, parseErrorJson)
@@ -423,6 +489,8 @@ public class SystemOneServer : IDisposable {
                 422
             }
             return RawHttpResponse(status, headers, SystemOneServer.FormatValidationExceptionJson(ex))
+        } catch (ex NotSupportedException) {
+            return RawHttpResponse(422, headers, SystemOneServer.FormatDetailErrorJson([]string{"body"}, ex.Message))
         } catch (ex LowLabelMassException) {
             return RawHttpResponse(502, headers, SystemOneServer.FormatLowLabelMassJson(ex))
         } catch (ex Exception) {
@@ -468,6 +536,198 @@ public class SystemOneServer : IDisposable {
         default: "reject"
     }
 
+    private func CreateNamedPipeInstance(pipeName string) NamedPipeServerStream {
+        return NamedPipeServerStream(
+            pipeName,
+            PipeDirection.InOut,
+            NamedPipeServerStream.MaxAllowedServerInstances,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly
+        )
+    }
+
+    private async func RunUnixSocketAcceptLoopAsync(serverSocket Socket, cancellationToken CancellationToken) {
+        while !cancellationToken.IsCancellationRequested {
+            try {
+                let clientSocket = await serverSocket.AcceptAsync(cancellationToken).ConfigureAwait(false)
+                Task.Run(() -> ProcessUnixClientSocketAsync(clientSocket, cancellationToken))
+            } catch (OperationCanceledException) {
+                break
+            } catch (ObjectDisposedException) {
+                break
+            } catch (SocketException) {
+                if cancellationToken.IsCancellationRequested {
+                    break
+                }
+            } catch (Exception) {
+                if cancellationToken.IsCancellationRequested {
+                    break
+                }
+            }
+        }
+    }
+
+    private async func ProcessUnixClientSocketAsync(clientSocket Socket, serverToken CancellationToken) {
+        using let sock = clientSocket
+        using let netStream = NetworkStream(sock, false)
+        await ProcessStreamConnectionAsync(netStream, serverToken).ConfigureAwait(false)
+        try {
+            sock.Shutdown(SocketShutdown.Send)
+        } catch (Exception) { }
+        // Drain any small unread bytes already queued by the peer (e.g. after early 413/431/529 rejection)
+        // so closing the Unix stream socket delivers clean EOF instead of ECONNRESET on the peer's read.
+        try {
+            let drainBuf = [1024]uint8
+            var drained = 0
+            while drained < 65536 && sock.Available > 0 {
+                let n = sock.Receive(drainBuf, 0, drainBuf.Length, SocketFlags.None)
+                if n <= 0 {
+                    break
+                }
+                drained = drained + n
+            }
+        } catch (Exception) { }
+    }
+
+    private async func RunNamedPipeAcceptLoopAsync(
+        pipeName string,
+        initialPipe NamedPipeServerStream,
+        cancellationToken CancellationToken
+    ) {
+        var currentPipe NamedPipeServerStream? = initialPipe
+        while !cancellationToken.IsCancellationRequested {
+            let pipe = currentPipe ?? CreateNamedPipeInstance(pipeName)
+            pendingPipe = pipe
+            currentPipe = nil
+            try {
+                await pipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false)
+                pendingPipe = nil
+                Task.Run(() -> ProcessNamedPipeClientAsync(pipe, cancellationToken))
+            } catch (OperationCanceledException) {
+                try {
+                    pipe.Dispose()
+                } catch (Exception) { }
+                break
+            } catch (ObjectDisposedException) {
+                break
+            } catch (IOException) {
+                try {
+                    pipe.Dispose()
+                } catch (Exception) { }
+                if cancellationToken.IsCancellationRequested {
+                    break
+                }
+            } catch (Exception) {
+                try {
+                    pipe.Dispose()
+                } catch (Exception) { }
+                if cancellationToken.IsCancellationRequested {
+                    break
+                }
+            }
+        }
+    }
+
+    private async func ProcessNamedPipeClientAsync(pipe NamedPipeServerStream, serverToken CancellationToken) {
+        using let p = pipe
+        await ProcessStreamConnectionAsync(p, serverToken).ConfigureAwait(false)
+    }
+
+    // Serves one bounded HTTP/1.1 request over a local IPC stream (Unix socket or Windows named pipe).
+    internal async func ProcessStreamConnectionAsync(stream Stream, serverToken CancellationToken) {
+        let inflight = Interlocked.Increment(ref currentInflight)
+        try {
+            let headers = map[string, string]{"Content-Type": "application/json"}
+            let maxBytes = if MaxRequestBodyBytes > 0L {
+                MaxRequestBodyBytes
+            } else {
+                1048576L
+            }
+
+            if inflight > MaxInflight {
+                headers["Retry-After"] = "1"
+                await LocalSocketHttpTransport.WriteHttpResponseAsync(
+                    stream,
+                    529,
+                    headers,
+                    "{\"error\": \"Server overloaded\"}",
+                    serverToken
+                )
+                    .ConfigureAwait(false)
+                return
+            }
+
+            let readRes = await LocalSocketHttpTransport.TryReadHttpRequestAsync(
+                stream,
+                maxBytes,
+                MaxHeaderBytes,
+                serverToken
+            )
+                .ConfigureAwait(false)
+            if readRes.IsEof {
+                return
+            }
+            if readRes.ErrorStatusCode != 0 {
+                await LocalSocketHttpTransport.WriteHttpResponseAsync(
+                    stream,
+                    readRes.ErrorStatusCode,
+                    headers,
+                    readRes.ErrorBody,
+                    serverToken
+                )
+                    .ConfigureAwait(false)
+                return
+            }
+
+            if !SystemOneServer.IsAuthorizedBearerHeader(readRes.AuthorizationHeader, ApiKey) {
+                await LocalSocketHttpTransport.WriteHttpResponseAsync(
+                    stream,
+                    401,
+                    headers,
+                    "{\"error\": \"Unauthorized\"}",
+                    serverToken
+                )
+                    .ConfigureAwait(false)
+                return
+            }
+
+            let (timeoutValid, requestTimeout, timeoutErrorJson) = TryParseTimeoutHeader(readRes.TimeoutHeader)
+            if !timeoutValid {
+                await LocalSocketHttpTransport.WriteHttpResponseAsync(
+                    stream,
+                    400,
+                    headers,
+                    timeoutErrorJson,
+                    serverToken
+                )
+                    .ConfigureAwait(false)
+                return
+            }
+
+            let httpResult = await DispatchAdmittedRequestAsync(
+                readRes.Method,
+                readRes.Path,
+                readRes.Body,
+                headers,
+                serverToken,
+                requestTimeout
+            ).ConfigureAwait(false)
+            await LocalSocketHttpTransport.WriteHttpResponseAsync(
+                stream,
+                httpResult.StatusCode,
+                httpResult.Headers,
+                httpResult.ResponseBody,
+                serverToken
+            )
+                .ConfigureAwait(false)
+        } catch (Exception) {
+            // Connection closed, timed out, or broken peer; nothing further to write.
+
+        } finally {
+            Interlocked.Decrement(ref currentInflight)
+        }
+    }
+
     private func RunAcceptLoop(httpListener HttpListener, cancellationToken CancellationToken) {
         while !cancellationToken.IsCancellationRequested && httpListener.IsListening {
             try {
@@ -509,17 +769,9 @@ public class SystemOneServer : IDisposable {
             }
             let authHeader = req.Headers["Authorization"]
 
-            if let requiredKey = ApiKey && requiredKey.Length > 0 {
-                let expectedHeader = "Bearer " + requiredKey
-                let actualHeader = if let ah = authHeader {
-                    ah.Trim()
-                } else {
-                    ""
-                }
-                if actualHeader != expectedHeader {
-                    WriteHttpResponse(ctx.Response, 401, headers, "{\"error\": \"Unauthorized\"}")
-                    return
-                }
+            if !SystemOneServer.IsAuthorizedBearerHeader(authHeader, ApiKey) {
+                WriteHttpResponse(ctx.Response, 401, headers, "{\"error\": \"Unauthorized\"}")
+                return
             }
 
             let (timeoutValid, requestTimeout, timeoutErrorJson) = TryParseTimeoutHeader(
@@ -658,6 +910,22 @@ public class SystemOneServer : IDisposable {
     }
 
     shared {
+        // Constant-time Bearer Authorization header validation using fixed-length SHA-256 digests
+        // and CryptographicOperations.FixedTimeEquals to eliminate both byte-position and length timing leaks.
+        public func IsAuthorizedBearerHeader(authHeader string?, requiredKey string?) bool {
+            guard let key = requiredKey && key.Length > 0 else {
+                return true
+            }
+            guard let rawAuth = authHeader else {
+                return false
+            }
+            let actualHeader = rawAuth.Trim()
+            let expectedHeader = "Bearer " + key
+            let expectedDigest = SHA256.HashData(Encoding.UTF8.GetBytes(expectedHeader))
+            let actualDigest = SHA256.HashData(Encoding.UTF8.GetBytes(actualHeader))
+            return CryptographicOperations.FixedTimeEquals(expectedDigest, actualDigest)
+        }
+
         public func TryParseTimeoutHeaderValue(rawHeader string?)(isValid bool, timeout TimeSpan?, errorJson string) {
             guard let raw = rawHeader else {
                 return true, nil, ""
@@ -788,7 +1056,8 @@ public class SystemOneServer : IDisposable {
             requestBody string,
             servedModelId string = "jev-1.13.0",
             enforceModelId bool = false,
-            defaultOptions DecisionOptions? = nil
+            defaultOptions DecisionOptions? = nil,
+            defaultFenceNonce string? = nil
         )(statusCode int32, errorJson string, request DecisionRequest?) {
             if string.IsNullOrWhiteSpace(requestBody) {
                 return 400, "{\"error\":\"Request body is required\"}", nil
@@ -1154,16 +1423,15 @@ public class SystemOneServer : IDisposable {
                 }
 
                 let opts = CloneOptions(defaultOptions)
-                if root.TryGetProperty("permutations", out let permElem) && permElem.ValueKind == JsonValueKind.Number {
-                    if permElem.TryGetInt32(out let permVal) && permVal >= 1 {
-                        opts.Permutations = permVal
+                if opts.FenceNonce == nil {
+                    if let defFence = defaultFenceNonce && defFence.Length > 0 {
+                        opts.FenceNonce = defFence
                     }
                 }
-                if root.TryGetProperty("min_label_mass", out let massElem) &&
-                    massElem.ValueKind == JsonValueKind.Number {
-                    if massElem.TryGetDouble(out let massVal) {
-                        opts.MinLabelMass = massVal
-                    }
+
+                let (optStatus, optErr) = ApplyPerRequestOptions(root, opts)
+                if optStatus != 200 {
+                    return optStatus, optErr, nil
                 }
 
                 let req = DecisionRequest()
@@ -1184,6 +1452,319 @@ public class SystemOneServer : IDisposable {
             } catch (Exception) {
                 return 400, "{\"error\":\"Invalid request body\"}", nil
             }
+        }
+
+        private func ApplyPerRequestOptions(root JsonElement, opts DecisionOptions)(
+            statusCode int32,
+            errorJson string
+        ) {
+            if root.TryGetProperty("permutations", out let permElem) {
+                if permElem.ValueKind != JsonValueKind.Number || !permElem.TryGetInt32(out let permVal) ||
+                    permVal < 1 ||
+                    permVal > 255 {
+                    return 422,
+                    FormatDetailErrorJson(
+                        []string{"body", "permutations"},
+                        "permutations must be an integer between 1 and 255"
+                    )
+                }
+                opts.Permutations = permVal
+            }
+
+            if root.TryGetProperty("min_label_mass", out let massElem) {
+                if massElem.ValueKind != JsonValueKind.Number || !massElem.TryGetDouble(out let massVal) ||
+                    Double.IsNaN(massVal) || Double.IsInfinity(massVal) || massVal < 0.0 || massVal > 1.0 {
+                    return 422,
+                    FormatDetailErrorJson(
+                        []string{"body", "min_label_mass"},
+                        "min_label_mass must be a finite number in [0, 1]"
+                    )
+                }
+                opts.MinLabelMass = massVal
+            }
+
+            if root.TryGetProperty("policy", out let policyElem) {
+                if policyElem.ValueKind != JsonValueKind.String {
+                    return 422, FormatDetailErrorJson([]string{"body", "policy"}, "policy must be a string")
+                }
+                let p = (policyElem.GetString() ?? "").Trim().ToLowerInvariant()
+                if p == "v1" || p == "prompt_structure_v1" || p == "prompt-structure-v1" {
+                    opts.Policy = PromptPolicy.PromptStructureV1
+                } else if p == "state_first_v1" ||
+                    p == "state-first-v1" ||
+                    p == "statefirstv1" ||
+                    p == "state_first" ||
+                    p == "state-first" {
+                    opts.Policy = PromptPolicy.StateFirstV1
+                } else if p == "tev1" {
+                    opts.Policy = PromptPolicy.Tev1
+                } else if p == "decider" {
+                    opts.Policy = PromptPolicy.Decider
+                } else {
+                    return 422,
+                    FormatDetailErrorJson(
+                        []string{"body", "policy"},
+                        "policy must be one of: v1, state_first_v1, tev1, decider"
+                    )
+                }
+            }
+
+            if root.TryGetProperty("fence_nonce", out let fenceElem) {
+                if fenceElem.ValueKind != JsonValueKind.String {
+                    return 422, FormatDetailErrorJson([]string{"body", "fence_nonce"}, "fence_nonce must be a string")
+                }
+                let rawNonce = fenceElem.GetString() ?? ""
+                if rawNonce.Equals("none", StringComparison.OrdinalIgnoreCase) {
+                    opts.FenceNonce = ""
+                } else if rawNonce.Equals("auto", StringComparison.OrdinalIgnoreCase) {
+                    opts.FenceNonce = "auto"
+                } else if CanonicalJson.IsValidFenceNonce(rawNonce) {
+                    opts.FenceNonce = rawNonce
+                } else {
+                    return 422,
+                    FormatDetailErrorJson(
+                        []string{"body", "fence_nonce"},
+                        "fence_nonce must be 'auto', 'none', or 1..64 ASCII [A-Za-z0-9_-] characters"
+                    )
+                }
+            }
+
+            if root.TryGetProperty("noul_strategy", out let noulStratElem) {
+                if noulStratElem.ValueKind != JsonValueKind.String {
+                    return 422,
+                    FormatDetailErrorJson([]string{"body", "noul_strategy"}, "noul_strategy must be a string")
+                }
+                let ns = (noulStratElem.GetString() ?? "").Trim().ToLowerInvariant()
+                if ns == "binary" || ns == "binary_labels" || ns == "binary-labels" {
+                    opts.NoulMode = NoulScoringMode.BinaryLabels
+                } else if ns == "rating_1_to_9" ||
+                    ns == "rating-1-to-9" ||
+                    ns == "rating_tokens_1_to_9" ||
+                    ns == "ratingtokens1to9" {
+                    opts.NoulMode = NoulScoringMode.RatingTokens1To9
+                } else {
+                    return 422,
+                    FormatDetailErrorJson(
+                        []string{"body", "noul_strategy"},
+                        "noul_strategy must be 'binary' or 'rating_1_to_9'"
+                    )
+                }
+            }
+
+            if root.TryGetProperty("choice_temperature", out let ctElem) {
+                let (ok, val, err) = ParsePositiveFiniteDouble(ctElem, "choice_temperature")
+                if !ok {
+                    return 422, err
+                }
+                opts.ChoiceTemperature = val
+            }
+
+            if root.TryGetProperty("score_temperature", out let stElem) {
+                let (ok, val, err) = ParsePositiveFiniteDouble(stElem, "score_temperature")
+                if !ok {
+                    return 422, err
+                }
+                opts.ScoreTemperature = val
+            }
+
+            if root.TryGetProperty("noul_temperature", out let ntElem) {
+                let (ok, val, err) = ParsePositiveFiniteDouble(ntElem, "noul_temperature")
+                if !ok {
+                    return 422, err
+                }
+                opts.NoulTemperature = val
+            }
+
+            if root.TryGetProperty("noul_logit_bias", out let nbElem) {
+                if nbElem.ValueKind != JsonValueKind.Number || !nbElem.TryGetDouble(out let nbVal) || Double.IsNaN(
+                    nbVal
+                ) ||
+                    Double
+                    .IsInfinity(nbVal) {
+                    return 422,
+                    FormatDetailErrorJson(
+                        []string{"body", "noul_logit_bias"},
+                        "noul_logit_bias must be a finite number"
+                    )
+                }
+                opts.NoulLogitBias = nbVal
+            }
+
+            if root.TryGetProperty("choice_label_biases", out let cbElem) {
+                let (ok, arr, err) = ParseFiniteDoubleArray(cbElem, "choice_label_biases", 255)
+                if !ok {
+                    return 422, err
+                }
+                opts.ChoiceLabelBiases = arr
+            }
+
+            if root.TryGetProperty("score_label_biases", out let sbElem) {
+                let (ok, arr, err) = ParseFiniteDoubleArray(sbElem, "score_label_biases", 50)
+                if !ok {
+                    return 422, err
+                }
+                opts.ScoreLabelBiases = arr
+            }
+
+            if root.TryGetProperty("state_truncation", out let truncElem) {
+                if truncElem.ValueKind != JsonValueKind.String {
+                    return 422,
+                    FormatDetailErrorJson([]string{"body", "state_truncation"}, "state_truncation must be a string")
+                }
+                let tr = (truncElem.GetString() ?? "").Trim().ToLowerInvariant()
+                if tr == "reject" {
+                    opts.StateTruncation = StateTruncationPolicy.Reject
+                } else if tr == "middle" ||
+                    tr == "keep_head_and_tail" ||
+                    tr == "keep-head-and-tail" ||
+                    tr == "truncate_middle" ||
+                    tr == "truncate-middle" {
+                    opts.StateTruncation = StateTruncationPolicy.KeepHeadAndTail
+                } else if tr == "head" || tr == "keep_head" || tr == "keep-head" {
+                    opts.StateTruncation = StateTruncationPolicy.KeepHead
+                } else if tr == "tail" || tr == "keep_tail" || tr == "keep-tail" {
+                    opts.StateTruncation = StateTruncationPolicy.KeepTail
+                } else {
+                    return 422,
+                    FormatDetailErrorJson(
+                        []string{"body", "state_truncation"},
+                        "state_truncation must be one of: reject, middle, keep_head_and_tail, head, keep_head, tail, keep_tail"
+                    )
+                }
+            }
+
+            if root.TryGetProperty("state_truncation_head_ratio", out let ratioElem) {
+                if ratioElem.ValueKind != JsonValueKind.Number || !ratioElem.TryGetDouble(out let ratioVal) ||
+                    Double.IsNaN(ratioVal) || Double.IsInfinity(ratioVal) || ratioVal <= 0.0 || ratioVal >= 1.0 {
+                    return 422,
+                    FormatDetailErrorJson(
+                        []string{"body", "state_truncation_head_ratio"},
+                        "state_truncation_head_ratio must be a finite number strictly in (0, 1)"
+                    )
+                }
+                opts.StateTruncationHeadRatio = ratioVal
+            }
+
+            if root.TryGetProperty("state_truncation_marker", out let markerElem) {
+                if markerElem.ValueKind != JsonValueKind.String {
+                    return 422,
+                    FormatDetailErrorJson(
+                        []string{"body", "state_truncation_marker"},
+                        "state_truncation_marker must be a string"
+                    )
+                }
+                let markerVal = markerElem.GetString() ?? ""
+                if markerVal.Length > 1024 {
+                    return 422,
+                    FormatDetailErrorJson(
+                        []string{"body", "state_truncation_marker"},
+                        "state_truncation_marker must be at most 1024 characters"
+                    )
+                }
+                opts.StateTruncationMarker = markerVal
+            }
+
+            if root.TryGetProperty("max_context_tokens", out let maxCtxElem) {
+                if maxCtxElem.ValueKind != JsonValueKind.Number || !maxCtxElem.TryGetInt32(out let maxCtxVal) ||
+                    maxCtxVal < 1 {
+                    return 422,
+                    FormatDetailErrorJson(
+                        []string{"body", "max_context_tokens"},
+                        "max_context_tokens must be an integer >= 1"
+                    )
+                }
+                opts.MaxContextTokens = maxCtxVal
+            }
+
+            if root.TryGetProperty("include_raw_logits", out let rawElem) {
+                if rawElem.ValueKind != JsonValueKind.True && rawElem.ValueKind != JsonValueKind.False {
+                    return 422,
+                    FormatDetailErrorJson(
+                        []string{"body", "include_raw_logits"},
+                        "include_raw_logits must be a boolean"
+                    )
+                }
+                opts.IncludeRawLogits = rawElem.GetBoolean()
+            }
+
+            if root.TryGetProperty("timeout_ms", out let toElem) {
+                if toElem.ValueKind != JsonValueKind.Number || !toElem.TryGetDouble(out let msVal) || Double.IsNaN(
+                    msVal
+                ) ||
+                    Double.IsInfinity(msVal) || msVal <= 0.0 {
+                    return 422,
+                    FormatDetailErrorJson([]string{"body", "timeout_ms"}, "timeout_ms must be a finite number > 0")
+                }
+                if msVal > 922337203685477.0 {
+                    return 422, FormatDetailErrorJson([]string{"body", "timeout_ms"}, "timeout_ms is out of range")
+                }
+                try {
+                    let bodyTimeout = TimeSpan.FromMilliseconds(msVal)
+                    if let cur = opts.Timeout && cur != Timeout.InfiniteTimeSpan {
+                        if bodyTimeout < cur {
+                            opts.Timeout = bodyTimeout
+                        }
+                    } else {
+                        opts.Timeout = bodyTimeout
+                    }
+                } catch (OverflowException) {
+                    return 422, FormatDetailErrorJson([]string{"body", "timeout_ms"}, "timeout_ms is out of range")
+                } catch (ArgumentException) {
+                    return 422, FormatDetailErrorJson([]string{"body", "timeout_ms"}, "timeout_ms is invalid")
+                }
+            }
+
+            return 200, ""
+        }
+
+        private func ParsePositiveFiniteDouble(elem JsonElement, fieldName string)(
+            ok bool,
+            value float64,
+            errorJson string
+        ) {
+            if elem.ValueKind != JsonValueKind.Number || !elem.TryGetDouble(out let val) || Double.IsNaN(val) ||
+                Double.IsInfinity(val) || val <= 0.0 {
+                return false,
+                0.0,
+                FormatDetailErrorJson([]string{"body", fieldName}, "$fieldName must be a finite number > 0")
+            }
+            return true, val, ""
+        }
+
+        private func ParseFiniteDoubleArray(elem JsonElement, fieldName string, maxLen int32)(
+            ok bool,
+            values[]float64,
+            errorJson string
+        ) {
+            if elem.ValueKind != JsonValueKind.Array {
+                return false,
+                []float64{},
+                FormatDetailErrorJson([]string{"body", fieldName}, "$fieldName must be an array of finite numbers")
+            }
+            let list = List[float64]()
+            for item in elem.EnumerateArray() {
+                if item.ValueKind != JsonValueKind.Number || !item.TryGetDouble(out let v) || Double.IsNaN(v) ||
+                    Double
+                    .IsInfinity(v) {
+                    return false,
+                    []float64{},
+                    FormatDetailErrorJson([]string{"body", fieldName}, "$fieldName elements must be finite numbers")
+                }
+                list.Add(v)
+                if list.Count > maxLen {
+                    return false,
+                    []float64{},
+                    FormatDetailErrorJson(
+                        []string{"body", fieldName},
+                        "$fieldName must contain at most $maxLen entries"
+                    )
+                }
+            }
+            let arr = [list.Count]float64
+            for i in 0 ... list.Count {
+                arr[i] = list[i]
+            }
+            return true, arr, ""
         }
 
         // Serializes a DecisionResponse to the TypeSafe Jev /v1/systemone wire format.
@@ -1226,6 +1807,12 @@ public class SystemOneServer : IDisposable {
                 sb.Append(CanonicalJson.EscapeString(ans.SelectedChoice))
                 sb.Append(",\"confidence\":")
                 sb.Append(FormatJsonNumber(ans.Confidence))
+                sb.Append(",\"entropy_confidence\":")
+                sb.Append(FormatJsonNumber(ans.EntropyConfidence))
+                sb.Append(",\"top_probability\":")
+                sb.Append(FormatJsonNumber(ans.TopProbability))
+                sb.Append(",\"label_mass\":")
+                sb.Append(FormatJsonNumber(ans.LabelMass))
                 sb.Append(",\"probabilities\":{")
 
                 if ans.ChoiceOrder.Length > 0 {
@@ -1254,7 +1841,9 @@ public class SystemOneServer : IDisposable {
                         sb.Append(FormatJsonNumber(kv.Value))
                     }
                 }
-                sb.Append("}}")
+                sb.Append('}')
+                AppendOptionalRawLogits(ans.RawLogits, sb)
+                sb.Append('}')
                 return
             }
 
@@ -1263,6 +1852,12 @@ public class SystemOneServer : IDisposable {
                 sb.Append(FormatJsonNumber(ans.ScoreValue))
                 sb.Append(",\"confidence\":")
                 sb.Append(FormatJsonNumber(ans.Confidence))
+                sb.Append(",\"entropy_confidence\":")
+                sb.Append(FormatJsonNumber(ans.EntropyConfidence))
+                sb.Append(",\"top_probability\":")
+                sb.Append(FormatJsonNumber(ans.TopProbability))
+                sb.Append(",\"label_mass\":")
+                sb.Append(FormatJsonNumber(ans.LabelMass))
                 sb.Append(",\"probabilities\":{")
 
                 let levelCount = ans.ScoreProbabilities.Count
@@ -1295,13 +1890,42 @@ public class SystemOneServer : IDisposable {
                     sb.Append(':')
                     sb.Append(CanonicalJson.EscapeString(label))
                 }
-                sb.Append("}}")
+                sb.Append('}')
+                AppendOptionalRawLogits(ans.RawLogits, sb)
+                sb.Append('}')
                 return
             }
 
             // Noul
             sb.Append("{\"type\":\"noul\",\"noul\":")
             sb.Append(FormatJsonNumber(ans.NoulValue))
+            sb.Append(",\"confidence\":")
+            sb.Append(FormatJsonNumber(ans.Confidence))
+            sb.Append(",\"entropy_confidence\":")
+            sb.Append(FormatJsonNumber(ans.EntropyConfidence))
+            sb.Append(",\"top_probability\":")
+            sb.Append(FormatJsonNumber(ans.TopProbability))
+            sb.Append(",\"label_mass\":")
+            sb.Append(FormatJsonNumber(ans.LabelMass))
+            AppendOptionalRawLogits(ans.RawLogits, sb)
+            sb.Append('}')
+        }
+
+        private func AppendOptionalRawLogits(rawLogits map[string, float64]?, sb StringBuilder) {
+            guard let rm = rawLogits else {
+                return
+            }
+            sb.Append(",\"raw_logits\":{")
+            var first = true
+            for kv in rm {
+                if !first {
+                    sb.Append(',')
+                }
+                first = false
+                sb.Append(CanonicalJson.EscapeString(kv.Key))
+                sb.Append(':')
+                sb.Append(FormatJsonNumber(kv.Value))
+            }
             sb.Append('}')
         }
 

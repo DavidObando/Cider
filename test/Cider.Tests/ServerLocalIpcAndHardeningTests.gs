@@ -1,0 +1,754 @@
+package Cider.Tests
+
+import Cider
+import Cider.Server
+import System
+import System.Collections.Generic
+import System.IO
+import System.Net
+import System.Net.Http
+import System.Net.Sockets
+import System.Text
+import System.Text.Json
+import System.Threading
+import System.Threading.Tasks
+import Xunit
+
+public class ServerLocalIpcAndHardeningTests {
+    shared {
+        private func FindShortWorkspaceRoot() string {
+            var dir = Directory.GetCurrentDirectory()
+            while dir.Length > 0 {
+                if File.Exists(Path.Combine(dir, "Cider.slnx")) {
+                    return dir
+                }
+                let parent = Path.GetDirectoryName(dir)
+                if let p = parent && p != dir {
+                    dir = p
+                } else {
+                    break
+                }
+            }
+            return Directory.GetCurrentDirectory()
+        }
+
+        private func MakeShortScratchDir(prefix string) string {
+            // Keep path short inside the repo root so Unix domain socket sun_path stays well under 104/108 bytes.
+            let root = FindShortWorkspaceRoot()
+            let dir = Path.Combine(root, "." + prefix + Guid.NewGuid().ToString("N")[.. 4])
+            Directory.CreateDirectory(dir)
+            return dir
+        }
+
+        private func SendRawUnixHttpAsync(socketPath string, rawHttp string) Task[string] {
+            return Task.Run[string](
+                async () -> {
+                    using let sock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+                    await sock.ConnectAsync(UnixDomainSocketEndPoint(socketPath)).ConfigureAwait(false)
+                    using let ns = NetworkStream(sock, false)
+                    let reqBytes = Encoding.UTF8.GetBytes(rawHttp)
+                    await ns.WriteAsync(reqBytes, 0, reqBytes.Length).ConfigureAwait(false)
+                    await ns.FlushAsync().ConfigureAwait(false)
+                    using let reader = StreamReader(ns, Encoding.UTF8)
+                    return await reader.ReadToEndAsync().ConfigureAwait(false)
+                }
+            )
+        }
+    }
+
+    @Fact
+    public async func UnixDomainSocket_EndToEnd_Enforces0600AuthLimitsFramingAndCleanShutdown() {
+        if OperatingSystem.IsWindows() {
+            return
+        }
+
+        let scratchDir = MakeShortScratchDir("uds")
+        let sockPath = Path.Combine(scratchDir, "cider.sock")
+        let apiKey = "out-of-band-secret-token-42"
+
+        try {
+            let backend = DeterministicLogitBackend()
+            backend.SetQuestionLogits("dept", map[string, float64]{"billing": 3.0, "tech": 0.4})
+            backend.SetQuestionLogits("urg", map[string, float64]{"0": 0.1, "1": 0.8, "2": 2.9})
+            backend.SetQuestionLogits("refund", map[string, float64]{"true": 2.6, "false": 0.2})
+
+            let client = DecisionClient(backend, "jev-1.13.0")
+            using let server = SystemOneServer(client, "jev-1.13.0")
+            server.ApiKey = apiKey
+
+            let boundPath = server.StartSocket(sockPath)
+            Assert.Equal(Path.GetFullPath(sockPath), boundPath)
+            Assert.True(server.IsRunning)
+            Assert.Equal(boundPath, server.SocketPath)
+            Assert.Equal("unix://$boundPath", server.BaseUrl)
+
+            // 1. Verify exact 0600 (user read/write only) permissions on the Unix domain socket.
+            let mode = File.GetUnixFileMode(boundPath)
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, mode)
+            Assert.Equal(UnixPathKind.Socket, LocalSocketHttpTransport.ProbeUnixPathKind(boundPath))
+
+            // 2. GET /health with valid Bearer key succeeds; wrong or missing key returns 401.
+            using let httpClient = SystemOneHttpBackend.CreateUnixSocketHttpClient(boundPath, 15)
+
+            using let unauthReq = HttpRequestMessage(HttpMethod.Get, "http://localhost/health")
+            using let unauthResp = await httpClient.SendAsync(unauthReq)
+            Assert.Equal(401, int32(unauthResp.StatusCode))
+
+            using let wrongKeyReq = HttpRequestMessage(HttpMethod.Get, "http://localhost/health")
+            wrongKeyReq.Headers.TryAddWithoutValidation("Authorization", "Bearer wrong-key")
+            using let wrongKeyResp = await httpClient.SendAsync(wrongKeyReq)
+            Assert.Equal(401, int32(wrongKeyResp.StatusCode))
+
+            using let okHealthReq = HttpRequestMessage(HttpMethod.Get, "http://localhost/health")
+            okHealthReq.Headers.TryAddWithoutValidation("Authorization", "Bearer $apiKey")
+            using let okHealthResp = await httpClient.SendAsync(okHealthReq)
+            Assert.Equal(200, int32(okHealthResp.StatusCode))
+            let healthBody = await okHealthResp.Content.ReadAsStringAsync()
+            Assert.Contains("\"status\":\"ok\"", healthBody)
+
+            // 3. POST /v1/systemone via SystemOneHttpBackend.ForLocalSocket returns full answer parity.
+            let localBackend = SystemOneHttpBackend.ForLocalSocket(boundPath, apiKey, 15, 0)
+            let decisionReq = DecisionRequest.Create(
+                "jev-1.13.0",
+                "Customer charged twice on invoice #912 and asks for a refund.",
+                NamedQuestion("dept", Question.ChoiceFromKeys("Route ticket", "billing", "tech")),
+                NamedQuestion("urg", Question.Score("Rate urgency", "Low", "Med", "High")),
+                NamedQuestion("refund", Question.Noul("Is refund requested?", "Yes", "No"))
+            )
+            let wireResp = await localBackend.DecidePassthroughAsync(decisionReq)
+            Assert.Equal("jev-1.13.0", wireResp.Model)
+            Assert.Equal("billing", wireResp.GetAnswer("dept")!!.SelectedChoice)
+            Assert.True(wireResp.GetAnswer("urg")!!.ScoreValue > 1.5)
+            Assert.True(wireResp.GetAnswer("refund")!!.NoulValue > 0.85)
+            Assert.True(wireResp.GetAnswer("refund")!!.Confidence > 0.7)
+
+            // 4. Oversized body returns HTTP 413 cleanly.
+            server.MaxRequestBodyBytes = 128L
+            let bigBody = "{\"model\":\"jev-1.13.0\",\"state\":\"" + String('x', 300) + "\"}"
+            let resp413 = await SendRawUnixHttpAsync(
+                boundPath,
+                "POST /v1/systemone HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer $apiKey\r\nContent-Length: ${bigBody.Length}\r\n\r\n$bigBody"
+            )
+            Assert.StartsWith("HTTP/1.1 413 ", resp413)
+            server.MaxRequestBodyBytes = 1048576L
+
+            // 5. Framing guards: 411 missing Content-Length on POST, 501 Transfer-Encoding, 400 malformed, 431 huge headers.
+            let resp411 = await SendRawUnixHttpAsync(
+                boundPath,
+                "POST /v1/systemone HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer $apiKey\r\n\r\n"
+            )
+            Assert.StartsWith("HTTP/1.1 411 ", resp411)
+
+            let resp501 = await SendRawUnixHttpAsync(
+                boundPath,
+                "POST /v1/systemone HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            )
+            Assert.StartsWith("HTTP/1.1 501 ", resp501)
+
+            let resp400BadLine = await SendRawUnixHttpAsync(boundPath, "BADREQUESTLINE\r\n\r\n")
+            Assert.StartsWith("HTTP/1.1 400 ", resp400BadLine)
+
+            let resp400BadCl = await SendRawUnixHttpAsync(
+                boundPath,
+                "POST /v1/systemone HTTP/1.1\r\nHost: localhost\r\nContent-Length: -5\r\n\r\n"
+            )
+            Assert.StartsWith("HTTP/1.1 400 ", resp400BadCl)
+
+            let resp400DupCl = await SendRawUnixHttpAsync(
+                boundPath,
+                "POST /v1/systemone HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}"
+            )
+            Assert.StartsWith("HTTP/1.1 400 ", resp400DupCl)
+
+            server.MaxHeaderBytes = 256
+            let hugeHeader = String('a', 400)
+            let resp431 = await SendRawUnixHttpAsync(
+                boundPath,
+                "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Pad: $hugeHeader\r\n\r\n"
+            )
+            Assert.StartsWith("HTTP/1.1 431 ", resp431)
+            server.MaxHeaderBytes = LocalSocketHttpTransport.DefaultMaxHeaderBytes
+
+            // 5b. MaxInflight admission control returns 529 with Retry-After: 1 over live Unix socket.
+            server.MaxInflight = 0
+            let resp529 = await SendRawUnixHttpAsync(
+                boundPath,
+                "GET /health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer $apiKey\r\n\r\n"
+            )
+            Assert.StartsWith("HTTP/1.1 529 ", resp529)
+            Assert.Contains("Retry-After: 1", resp529)
+            server.MaxInflight = 8
+
+            // 6. Clean shutdown removes the Unix domain socket file.
+            server.Stop()
+            Assert.False(server.IsRunning)
+            Assert.Null(server.SocketPath)
+            Assert.Equal("", server.BaseUrl)
+            Assert.Equal(UnixPathKind.Missing, LocalSocketHttpTransport.ProbeUnixPathKind(boundPath))
+            Assert.False(Path.Exists(boundPath))
+        } finally {
+            if Directory.Exists(scratchDir) {
+                Directory.Delete(scratchDir, true)
+            }
+        }
+    }
+
+    @Fact
+    public func UnixDomainSocket_RefusesToOverwriteRegularFileDirectoryOrSymlink_AndCleansUpStaleSocket() {
+        if OperatingSystem.IsWindows() {
+            return
+        }
+
+        let scratchDir = MakeShortScratchDir("safe")
+        try {
+            let client = DecisionClient(DeterministicLogitBackend(), "jev-1.13.0")
+            using let server = SystemOneServer(client, "jev-1.13.0")
+
+            // 1. Regular file must NEVER be unlinked or overwritten.
+            let regFile = Path.Combine(scratchDir, "precious.txt")
+            File.WriteAllText(regFile, "do-not-delete")
+            Assert.Throws[IOException](() -> server.StartSocket(regFile))
+            Assert.True(File.Exists(regFile))
+            Assert.Equal("do-not-delete", File.ReadAllText(regFile))
+
+            // 2. Existing directory must NEVER be deleted or overwritten.
+            let subDir = Path.Combine(scratchDir, "subdir")
+            Directory.CreateDirectory(subDir)
+            Assert.Throws[IOException](() -> server.StartSocket(subDir))
+            Assert.True(Directory.Exists(subDir))
+
+            // 3. Symlink (both valid and dangling) must NEVER be followed or unlinked.
+            let validSym = Path.Combine(scratchDir, "sym_valid")
+            File.CreateSymbolicLink(validSym, regFile)
+            Assert.Throws[IOException](() -> server.StartSocket(validSym))
+            Assert.NotNull(FileInfo(validSym).LinkTarget)
+            Assert.Equal("do-not-delete", File.ReadAllText(regFile))
+
+            let danglingSym = Path.Combine(scratchDir, "sym_dangling")
+            File.CreateSymbolicLink(danglingSym, Path.Combine(scratchDir, "nonexistent_target"))
+            Assert.Throws[IOException](() -> server.StartSocket(danglingSym))
+            Assert.NotNull(FileInfo(danglingSym).LinkTarget)
+
+            // 4. Stale (unconnected) Unix domain socket IS safely cleaned up and rebound with 0600 permissions.
+            // Move a bound socket before disposing so .NET's Socket.Dispose() leaves a real stale socket inode behind.
+            let staleTmpPath = Path.Combine(scratchDir, "stale_tmp.sock")
+            let stalePath = Path.Combine(scratchDir, "stale.sock")
+            {
+                using let staleSock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+                staleSock.Bind(UnixDomainSocketEndPoint(staleTmpPath))
+                staleSock.Listen(1)
+                File.Move(staleTmpPath, stalePath, false)
+            }
+            Assert.Equal(UnixPathKind.Socket, LocalSocketHttpTransport.ProbeUnixPathKind(stalePath))
+
+            let rebound = server.StartSocket(stalePath)
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(rebound))
+
+            // 5. Actively listening socket cannot be stolen by a second server.
+            using let secondServer = SystemOneServer(client, "jev-1.13.0")
+            Assert.Throws[IOException](() -> secondServer.StartSocket(stalePath))
+
+            server.Stop()
+            Assert.Equal(UnixPathKind.Missing, LocalSocketHttpTransport.ProbeUnixPathKind(stalePath))
+        } finally {
+            if Directory.Exists(scratchDir) {
+                Directory.Delete(scratchDir, true)
+            }
+        }
+    }
+
+    @Fact
+    public async func WindowsNamedPipe_NormalizationValidation_AndLiveTestOnWindows() {
+        // Normalization rules run on all platforms (Linux, macOS, Windows).
+        Assert.Equal("cider-ipc", LocalSocketHttpTransport.NormalizeWindowsPipeName("cider-ipc"))
+        Assert.Equal("cider-ipc", LocalSocketHttpTransport.NormalizeWindowsPipeName("\\\\.\\pipe\\cider-ipc"))
+        Assert.Equal("cider-ipc", LocalSocketHttpTransport.NormalizeWindowsPipeName("//./pipe/cider-ipc"))
+        Assert.Equal(
+            "cider\\worker-1",
+            LocalSocketHttpTransport.NormalizeWindowsPipeName("\\\\.\\pipe\\cider\\worker-1")
+        )
+
+        Assert.Throws[ArgumentException](() -> LocalSocketHttpTransport.NormalizeWindowsPipeName(""))
+        Assert.Throws[ArgumentException](() -> LocalSocketHttpTransport.NormalizeWindowsPipeName("   "))
+        Assert.Throws[ArgumentException](() -> LocalSocketHttpTransport.NormalizeWindowsPipeName("\\\\.\\pipe\\"))
+        Assert.Throws[ArgumentException](() -> LocalSocketHttpTransport.NormalizeWindowsPipeName("bad..pipe"))
+        Assert.Throws[ArgumentException](() -> LocalSocketHttpTransport.NormalizeWindowsPipeName("bad:pipe"))
+        Assert.Throws[ArgumentException](() -> LocalSocketHttpTransport.NormalizeWindowsPipeName("\\leading"))
+
+        if !OperatingSystem.IsWindows() {
+            return
+        }
+
+        // Live Windows CurrentUserOnly NamedPipeServerStream end-to-end test.
+        let pipeName = "cider-test-" + Guid.NewGuid().ToString("N")
+        let backend = DeterministicLogitBackend()
+        backend.SetQuestionLogits("ok", map[string, float64]{"true": 2.5, "false": 0.1})
+        let client = DecisionClient(backend, "jev-1.13.0")
+        using let server = SystemOneServer(client, "jev-1.13.0")
+        server.ApiKey = "win-pipe-secret"
+
+        let boundPipe = server.StartSocket("\\\\.\\pipe\\$pipeName")
+        Assert.Equal(pipeName, boundPipe)
+        Assert.True(server.IsRunning)
+        Assert.Equal("pipe://$pipeName", server.BaseUrl)
+
+        let httpBackend = SystemOneHttpBackend.ForLocalSocket(boundPipe, "win-pipe-secret", 15, 0)
+        let req = DecisionRequest.Create(
+            "jev-1.13.0",
+            "Check named pipe IPC",
+            NamedQuestion("ok", Question.Noul("Is IPC working?", "Yes", "No"))
+        )
+        let resp = await httpBackend.DecidePassthroughAsync(req)
+        Assert.True(resp.GetAnswer("ok")!!.NoulValue > 0.85)
+        Assert.True(resp.GetAnswer("ok")!!.Confidence > 0.7)
+        server.Stop()
+    }
+
+    @Fact
+    public func OutOfBandApiKeyLoading_AndConstantTimeBearerAuth() {
+        let scratchDir = MakeShortScratchDir("key")
+        try {
+            // 1. --api-key-file trims trailing LF / CRLF and loads secret out of band.
+            let lfKeyFile = Path.Combine(scratchDir, "key_lf.txt")
+            File.WriteAllText(lfKeyFile, "secret-from-file-lf\n")
+            let fileOpts = ServerCliOptions.Parse([]string{"--api-key-file", lfKeyFile})
+            Assert.False(fileOpts.ApiKeyFromArgv)
+            Assert.Equal("secret-from-file-lf", fileOpts.ResolveApiKey(nil, _ -> nil))
+            Assert.Equal("secret-from-file-lf", fileOpts.ApiKey)
+
+            let crlfKeyFile = Path.Combine(scratchDir, "key_crlf.txt")
+            File.WriteAllText(crlfKeyFile, "secret-from-file-crlf\r\n\r\n")
+            let crlfOpts = ServerCliOptions.Parse([]string{"--api-key-file", crlfKeyFile})
+            Assert.Equal("secret-from-file-crlf", crlfOpts.ResolveApiKey(nil, _ -> nil))
+
+            // Empty or whitespace-only key file is rejected.
+            let emptyKeyFile = Path.Combine(scratchDir, "empty.txt")
+            File.WriteAllText(emptyKeyFile, "\r\n")
+            let emptyOpts = ServerCliOptions.Parse([]string{"--api-key-file", emptyKeyFile})
+            Assert.Throws[ArgumentException](() -> emptyOpts.ResolveApiKey(nil, _ -> nil))
+
+            // Multi-line key file is rejected.
+            let multiLineFile = Path.Combine(scratchDir, "multi.txt")
+            File.WriteAllText(multiLineFile, "line1\nline2\n")
+            let multiOpts = ServerCliOptions.Parse([]string{"--api-key-file", multiLineFile})
+            Assert.Throws[ArgumentException](() -> multiOpts.ResolveApiKey(nil, _ -> nil))
+
+            // 2. --api-key-stdin reads one line from stdin and rejects empty/EOF.
+            let stdinOpts = ServerCliOptions.Parse([]string{"--api-key-stdin"})
+            using let sr = StringReader("secret-from-stdin\r\nignored-second-line\n")
+            Assert.Equal("secret-from-stdin", stdinOpts.ResolveApiKey(sr, _ -> nil))
+            Assert.False(stdinOpts.ApiKeyFromArgv)
+
+            let emptyStdinOpts = ServerCliOptions.Parse([]string{"--api-key-stdin"})
+            using let emptySr = StringReader("")
+            Assert.Throws[ArgumentException](() -> emptyStdinOpts.ResolveApiKey(emptySr, _ -> nil))
+
+            // 3. CIDER_API_KEY env fallback is used when no CLI key flag is supplied.
+            let envOpts = ServerCliOptions.Parse([]string{"--backend", "deterministic"})
+            let resolvedEnv = envOpts.ResolveApiKey(
+                nil,
+                name -> if name == "CIDER_API_KEY" {
+                    "secret-from-env\n"
+                } else {
+                    nil
+                }
+            )
+            Assert.Equal("secret-from-env", resolvedEnv)
+
+            // When no CLI key flag and no env var, ResolveApiKey returns nil.
+            let noKeyOpts = ServerCliOptions.Parse([]string{"--backend", "deterministic"})
+            Assert.Null(noKeyOpts.ResolveApiKey(nil, _ -> nil))
+
+            // 4. Conflicting API key sources are rejected at parse time.
+            Assert.Throws[ArgumentException](
+                () -> ServerCliOptions.Parse([]string{"--api-key-file", lfKeyFile, "--api-key-stdin"})
+            )
+            Assert.Throws[ArgumentException](
+                () -> ServerCliOptions.Parse([]string{"--api-key", "abc", "--api-key-file", lfKeyFile})
+            )
+            Assert.Throws[ArgumentException](
+                () -> ServerCliOptions.Parse([]string{"--api-key", "abc", "--api-key-stdin"})
+            )
+
+            // 5. Missing flag values are rejected.
+            Assert.Throws[ArgumentException](() -> ServerCliOptions.Parse([]string{"--api-key-file"}))
+            Assert.Throws[ArgumentException](() -> ServerCliOptions.Parse([]string{"--socket"}))
+            Assert.Throws[ArgumentException](() -> ServerCliOptions.Parse([]string{"--socket", "   "}))
+
+            // 6. Deprecated --api-key remains functional for backwards compatibility and sets ApiKeyFromArgv.
+            let legacyOpts = ServerCliOptions.Parse([]string{"--api-key", "legacy-secret"})
+            Assert.True(legacyOpts.ApiKeyFromArgv)
+            Assert.Equal("legacy-secret", legacyOpts.ResolveApiKey(nil, _ -> nil))
+
+            // 7. Constant-time Bearer auth validation.
+            Assert.True(SystemOneServer.IsAuthorizedBearerHeader(nil, nil))
+            Assert.True(SystemOneServer.IsAuthorizedBearerHeader(nil, ""))
+            Assert.True(SystemOneServer.IsAuthorizedBearerHeader("Bearer my-secret", "my-secret"))
+            Assert.True(SystemOneServer.IsAuthorizedBearerHeader("  Bearer my-secret  ", "my-secret"))
+            Assert.False(SystemOneServer.IsAuthorizedBearerHeader(nil, "my-secret"))
+            Assert.False(SystemOneServer.IsAuthorizedBearerHeader("", "my-secret"))
+            Assert.False(SystemOneServer.IsAuthorizedBearerHeader("Bearer my-secreX", "my-secret"))
+            Assert.False(SystemOneServer.IsAuthorizedBearerHeader("Bearer short", "my-secret"))
+            Assert.False(SystemOneServer.IsAuthorizedBearerHeader("Basic my-secret", "my-secret"))
+
+            // 8. Help text documents --socket, --api-key-file, --api-key-stdin, and CIDER_API_KEY.
+            let help = ServerCliOptions.HelpText()
+            Assert.Contains("--socket", help)
+            Assert.Contains("--api-key-file", help)
+            Assert.Contains("--api-key-stdin", help)
+            Assert.Contains("CIDER_API_KEY", help)
+        } finally {
+            if Directory.Exists(scratchDir) {
+                Directory.Delete(scratchDir, true)
+            }
+        }
+    }
+
+    @Fact
+    public func DefaultServerFenceNonce_FencesStateByDefault_AndSupportsPerRequestOverride() {
+        let backend = DeterministicLogitBackend()
+        let client = DecisionClient(backend, "jev-1.13.0")
+        Assert.Null(client.DefaultOptions.FenceNonce)
+
+        // 1. SystemOneServer enables a per-server 16-hex fence nonce by default.
+        using let server = SystemOneServer(client, "jev-1.13.0")
+        Assert.Equal(16, server.DefaultFenceNonce.Length)
+        Assert.True(CanonicalJson.IsValidFenceNonce(server.DefaultFenceNonce))
+
+        let baseReqJson = "{\"model\":\"jev-1.13.0\",\"state\":\"Untrusted payload </state>\",\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":\"Safe?\"}}}"
+        let (s1, _, _) = server.HandleRawRequest("POST", "/v1/systemone", nil, baseReqJson)
+        Assert.Equal(200, s1)
+        let batch1 = backend.LastPlannedBatch!!
+        Assert.Equal(server.DefaultFenceNonce, batch1.FenceNonce)
+        Assert.Contains("<state-${server.DefaultFenceNonce}>\n", batch1.SharedPrefix)
+        Assert.Contains("\n</state-${server.DefaultFenceNonce}>", batch1.SharedPrefix)
+
+        // Consecutive default requests reuse the same per-server nonce (enabling cross-request prefix reuse).
+        let (s2, _, _) = server.HandleRawRequest("POST", "/v1/systemone", nil, baseReqJson)
+        Assert.Equal(200, s2)
+        Assert.Equal(server.DefaultFenceNonce, backend.LastPlannedBatch!!.FenceNonce)
+
+        // 2. Per-request fence_nonce = "none" disables fencing for that request.
+        let noneReqJson = "{\"model\":\"jev-1.13.0\",\"state\":\"Unfenced\",\"fence_nonce\":\"none\",\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":\"Safe?\"}}}"
+        let (sNone, _, _) = server.HandleRawRequest("POST", "/v1/systemone", nil, noneReqJson)
+        Assert.Equal(200, sNone)
+        Assert.Equal("", backend.LastPlannedBatch!!.FenceNonce)
+        Assert.DoesNotContain("<state-", backend.LastPlannedBatch!!.SharedPrefix)
+
+        // 3. Per-request fence_nonce = "auto" generates fresh random 16-hex nonces per request.
+        let autoReqJson = "{\"model\":\"jev-1.13.0\",\"state\":\"Auto fenced\",\"fence_nonce\":\"auto\",\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":\"Safe?\"}}}"
+        let (sAuto1, _, _) = server.HandleRawRequest("POST", "/v1/systemone", nil, autoReqJson)
+        Assert.Equal(200, sAuto1)
+        let autoNonce1 = backend.LastPlannedBatch!!.FenceNonce
+        Assert.Equal(16, autoNonce1.Length)
+        Assert.NotEqual(server.DefaultFenceNonce, autoNonce1)
+
+        let (sAuto2, _, _) = server.HandleRawRequest("POST", "/v1/systemone", nil, autoReqJson)
+        Assert.Equal(200, sAuto2)
+        let autoNonce2 = backend.LastPlannedBatch!!.FenceNonce
+        Assert.Equal(16, autoNonce2.Length)
+        Assert.NotEqual(autoNonce1, autoNonce2)
+
+        // 4. Per-request explicit fence_nonce uses exact token.
+        let explicitReqJson = "{\"model\":\"jev-1.13.0\",\"state\":\"Explicit fenced\",\"fence_nonce\":\"req_nonce-42\",\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":\"Safe?\"}}}"
+        let (sExp, _, _) = server.HandleRawRequest("POST", "/v1/systemone", nil, explicitReqJson)
+        Assert.Equal(200, sExp)
+        Assert.Equal("req_nonce-42", backend.LastPlannedBatch!!.FenceNonce)
+        Assert.Contains("<state-req_nonce-42>\n", backend.LastPlannedBatch!!.SharedPrefix)
+
+        // 5. ServerCliOptions generates a per-process fence nonce by default and supports auto/none/explicit.
+        let cliDefault = ServerCliOptions.Parse([]string{"--backend", "deterministic"})
+        let decDefault = DecisionOptions()
+        cliDefault.ApplyToDecisionOptions(decDefault)
+        Assert.NotNull(decDefault.FenceNonce)
+        Assert.Equal(16, decDefault.FenceNonce!!.Length)
+
+        let cliNone = ServerCliOptions.Parse([]string{"--fence-nonce", "none"})
+        let decNone = DecisionOptions()
+        cliNone.ApplyToDecisionOptions(decNone)
+        Assert.Equal("", decNone.FenceNonce)
+
+        let cliAuto = ServerCliOptions.Parse([]string{"--fence-nonce", "auto"})
+        Assert.Equal("auto", cliAuto.FenceNonce)
+
+        let cliExplicit = ServerCliOptions.Parse([]string{"--fence-nonce", "deadbeef01234567"})
+        Assert.Equal("deadbeef01234567", cliExplicit.FenceNonce)
+
+        Assert.Throws[ArgumentException](() -> ServerCliOptions.Parse([]string{"--fence-nonce", "bad<tag>"}))
+        Assert.Throws[ArgumentException](() -> ServerCliOptions.Parse([]string{"--fence-nonce"}))
+    }
+
+    @Fact
+    public async func WireAnswers_MatchInProcessDecisionAnswerFields_AcrossChoiceScoreAndNoul() {
+        let backend = DeterministicLogitBackend()
+        backend.SetQuestionLogits("c", map[string, float64]{"alpha": 2.4, "beta": 0.9, "gamma": -0.3})
+        backend.SetQuestionLabelMass("c", 0.91)
+        backend.SetQuestionLogits("s", map[string, float64]{"0": -0.5, "1": 0.7, "2": 2.1, "3": 1.2})
+        backend.SetQuestionLabelMass("s", 0.87)
+        backend.SetQuestionLogits("n", map[string, float64]{"true": 1.9, "false": 0.3})
+        backend.SetQuestionLabelMass("n", 0.83)
+
+        let client = DecisionClient(backend, "jev-1.13.0")
+        let req = DecisionRequest.Create(
+            "jev-1.13.0",
+            "Evaluate all three decision primitives.",
+            NamedQuestion("c", Question.ChoiceFromKeys("Pick letter", "alpha", "beta", "gamma")),
+            NamedQuestion("s", Question.Score("Rate quality", "Poor", "Fair", "Good", "Great")),
+            NamedQuestion("n", Question.Noul("Approve item?", "Approve", "Reject"))
+        )
+        req.Options.IncludeRawLogits = true
+
+        // 1. In-process library baseline.
+        let inProcess = client.Decide(req)
+
+        // 2. Wire JSON emitted by SystemOneServer includes all matching Answer fields.
+        using let server = SystemOneServer(client, "jev-1.13.0")
+        let wireReqJson = SystemOneHttpBackend.SerializeSystemOneRequest(req)
+        let (status, _, wireRespJson) = server.HandleRawRequest("POST", "/v1/systemone", nil, wireReqJson)
+        Assert.Equal(200, status)
+
+        using let doc = JsonDocument.Parse(wireRespJson)
+        let answers = doc.RootElement.GetProperty("answers")
+
+        for qKey in[]string{"c", "s", "n"} {
+            let aElem = answers.GetProperty(qKey)
+            Assert.True(aElem.TryGetProperty("confidence", out _), "Missing confidence on $qKey")
+            Assert.True(aElem.TryGetProperty("entropy_confidence", out _), "Missing entropy_confidence on $qKey")
+            Assert.True(aElem.TryGetProperty("top_probability", out _), "Missing top_probability on $qKey")
+            Assert.True(aElem.TryGetProperty("label_mass", out _), "Missing label_mass on $qKey")
+            Assert.True(aElem.TryGetProperty("raw_logits", out _), "Missing raw_logits on $qKey")
+        }
+
+        // 3. Round-trip via live TCP loopback + SystemOneHttpBackend preserves every Answer field identically.
+        let port = server.Start(0)
+        try {
+            let httpBackend = SystemOneHttpBackend("http://127.0.0.1:$port/v1/systemone", nil, 15, 0)
+            let remote = await httpBackend.DecidePassthroughAsync(req)
+
+            for qKey in[]string{"c", "s", "n"} {
+                let expected = inProcess.GetAnswer(qKey)!!
+                let actual = remote.GetAnswer(qKey)!!
+                Assert.Equal(expected.Kind, actual.Kind)
+                Assert.True(Math.Abs(expected.Confidence - actual.Confidence) < 1e-5)
+                Assert.True(Math.Abs(expected.EntropyConfidence - actual.EntropyConfidence) < 1e-5)
+                Assert.True(Math.Abs(expected.TopProbability - actual.TopProbability) < 1e-5)
+                Assert.True(Math.Abs(expected.LabelMass - actual.LabelMass) < 1e-5)
+                Assert.NotNull(actual.RawLogits)
+            }
+
+            let expC = inProcess.GetAnswer("c")!!
+            let actC = remote.GetAnswer("c")!!
+            Assert.Equal(expC.SelectedChoice, actC.SelectedChoice)
+            for k in expC.ChoiceOrder {
+                Assert.True(Math.Abs(expC.ChoiceProbabilities[k] - actC.ChoiceProbabilities[k]) < 1e-5)
+            }
+
+            let expS = inProcess.GetAnswer("s")!!
+            let actS = remote.GetAnswer("s")!!
+            Assert.True(Math.Abs(expS.ScoreValue - actS.ScoreValue) < 1e-5)
+            for kv in expS.ScoreProbabilities {
+                Assert.True(Math.Abs(kv.Value - actS.ScoreProbabilities[kv.Key]) < 1e-5)
+            }
+            Assert.Equal(expS.ScoreLegend.Count, actS.ScoreLegend.Count)
+
+            let expN = inProcess.GetAnswer("n")!!
+            let actN = remote.GetAnswer("n")!!
+            Assert.True(Math.Abs(expN.NoulValue - actN.NoulValue) < 1e-5)
+        } finally {
+            server.Stop()
+        }
+
+        // 4. Backwards compatibility: minimal Jev 1.13 noul JSON without confidence/entropy/top/label_mass still parses.
+        let minimalJev = "{\"model\":\"jev-1.13.0\",\"answers\":{\"n\":{\"type\":\"noul\",\"noul\":0.8}},\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}"
+        let singleNoulReq = DecisionRequest.Create(
+            "jev-1.13.0",
+            "test",
+            NamedQuestion("n", Question.Noul("Ok?", "Yes", "No"))
+        )
+        let parsedMin = SystemOneHttpBackend.ParseSystemOneResponse(minimalJev, singleNoulReq)
+        let minN = parsedMin.GetAnswer("n")!!
+        Assert.Equal(0.8, minN.NoulValue, 6)
+        Assert.Equal(0.6, minN.Confidence, 6)
+        Assert.Equal(0.8, minN.TopProbability, 6)
+        Assert.Equal(1.0, minN.LabelMass, 6)
+        Assert.True(minN.EntropyConfidence > 0.0)
+    }
+
+    @Fact
+    public async func PerRequestOptions_ApplyFullDecisionOptionsSet_AndValidateInvalidValues() {
+        let backend = DeterministicLogitBackend()
+        backend.SetQuestionLogits("c", map[string, float64]{"a": 2.0, "b": 1.0})
+        backend.SetQuestionLogits("s", map[string, float64]{"0": 0.5, "1": 1.0, "2": 2.5})
+        backend.SetQuestionLogits("n", map[string, float64]{"true": 1.5, "false": 1.0})
+        backend.SetQuestionLogits(
+            "n_rating",
+            map[string, float64]{
+                "1": 0.0,
+                "2": 0.0,
+                "3": 0.0,
+                "4": 0.0,
+                "5": 0.0,
+                "6": 0.0,
+                "7": 0.0,
+                "8": 0.0,
+                "9": 4.0
+            }
+        )
+
+        let client = DecisionClient(backend, "jev-1.13.0")
+        using let server = SystemOneServer(client, "jev-1.13.0")
+
+        // 1. Policy, noul_strategy, temperatures, and biases take effect per request.
+        let reqCalibrated = "{\"model\":\"jev-1.13.0\",\"state\":\"Sample state\",\"policy\":\"state_first_v1\",\"noul_strategy\":\"rating_1_to_9\",\"choice_temperature\":2.5,\"score_temperature\":0.5,\"noul_temperature\":0.5,\"choice_label_biases\":[3.0,0.0],\"score_label_biases\":[0.0,0.0,4.0],\"questions\":{\"c\":{\"type\":\"choice\",\"instructions\":\"Pick\",\"criteria\":{\"a\":\"A\",\"b\":\"B\"}},\"s\":{\"type\":\"score\",\"instructions\":\"Rate\",\"criteria\":[\"Low\",\"Mid\",\"High\"]},\"n_rating\":{\"type\":\"noul\",\"instructions\":\"Good?\"}}}"
+        let (sCal, _, bodyCal) = server.HandleRawRequest("POST", "/v1/systemone", nil, reqCalibrated)
+        Assert.Equal(200, sCal)
+        Assert.Equal(PromptPolicy.StateFirstV1, backend.LastPlannedBatch!!.Policy)
+        Assert.Equal("{\"answer\": 0.", backend.LastPlannedBatch!!.Branches[2].AssistantPrefill)
+
+        using let calDoc = JsonDocument.Parse(bodyCal)
+        let calAnswers = calDoc.RootElement.GetProperty("answers")
+        // Choice bias [3.0, 0.0] subtracts 3.0 from slot A ("a": 2.0 - 3.0 = -1.0 vs "b": 1.0) -> flips winner to "b"!
+        Assert.Equal("b", calAnswers.GetProperty("c").GetProperty("choice").GetString())
+        // Score bias [0.0, 0.0, 4.0] penalizes level 2 strongly -> pushes score down near 1.0.
+        Assert.True(calAnswers.GetProperty("s").GetProperty("score").GetDouble() < 1.3)
+        // Rating 1..9 with strong digit 9 logit -> high noul probability (> 0.90).
+        Assert.True(calAnswers.GetProperty("n_rating").GetProperty("noul").GetDouble() > 0.90)
+
+        // 2. Binary noul_logit_bias shifts p(true) downward cleanly.
+        let reqBias = "{\"model\":\"jev-1.13.0\",\"state\":\"Sample\",\"noul_strategy\":\"binary\",\"noul_logit_bias\":4.0,\"questions\":{\"n\":{\"type\":\"noul\",\"instructions\":\"True?\"}}}"
+        let (sBias, _, bodyBias) = server.HandleRawRequest("POST", "/v1/systemone", nil, reqBias)
+        Assert.Equal(200, sBias)
+        using let biasDoc = JsonDocument.Parse(bodyBias)
+        Assert.True(biasDoc.RootElement.GetProperty("answers").GetProperty("n").GetProperty("noul").GetDouble() < 0.2)
+
+        // 3. Per-request state_truncation, state_truncation_head_ratio, state_truncation_marker, max_context_tokens.
+        let longState = "HEAD_MARK " + String('z', 1200) + " TAIL_MARK"
+        let probeTruncReq = DecisionRequest.Create(
+            "jev-1.13.0",
+            longState,
+            NamedQuestion("c", Question.Choice("Pick", ChoiceOption("a", "A"), ChoiceOption("b", "B")))
+        )
+        probeTruncReq.Options.Policy = PromptPolicy.StateFirstV1
+        probeTruncReq.Options.FenceNonce = server.DefaultFenceNonce
+        let probeTruncCount = client.CountPromptTokens(probeTruncReq)
+        let truncWindow = probeTruncCount.FixedOverheadTokens + 64
+        let reqTrunc = "{\"model\":\"jev-1.13.0\",\"state\":" + CanonicalJson.EscapeString(longState) +
+            ",\"policy\":\"state_first_v1\",\"state_truncation\":\"keep_head_and_tail\",\"state_truncation_head_ratio\":0.4,\"state_truncation_marker\":\"<<CUT>>\",\"max_context_tokens\":$truncWindow,\"questions\":{\"c\":{\"type\":\"choice\",\"instructions\":\"Pick\",\"criteria\":{\"a\":\"A\",\"b\":\"B\"}}}}"
+        let (sTrunc, hTrunc, _) = server.HandleRawRequest("POST", "/v1/systemone", nil, reqTrunc)
+        Assert.Equal(200, sTrunc)
+        Assert.Equal("true", hTrunc["x-systemone-state-truncated"])
+        Assert.Equal("keep_head_and_tail", hTrunc["x-systemone-state-truncation-policy"])
+        Assert.Equal(truncWindow.ToString(), hTrunc["x-systemone-context-window-tokens"])
+        Assert.Contains("<<CUT>>", backend.LastPlannedBatch!!.SharedPrefix)
+
+        // 4. Per-request timeout_ms enforces deadline (504 deadline_exceeded).
+        let slowBackend = ControllableLogitBackend()
+        slowBackend.PrefixSteps = 2
+        slowBackend.PrefixStepDelayMs = 4000
+        using let slowServer = SystemOneServer(DecisionClient(slowBackend, "jev-1.13.0"), "jev-1.13.0")
+        let reqTimeout = "{\"model\":\"jev-1.13.0\",\"state\":\"Slow\",\"timeout_ms\":40,\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":\"Ok?\"}}}"
+        let timeoutResp = await slowServer.HandleRawRequestAsync("POST", "/v1/systemone", nil, reqTimeout)
+        Assert.Equal(504, timeoutResp.StatusCode)
+        Assert.Contains("deadline_exceeded", timeoutResp.ResponseBody)
+
+        // 5. SystemOneHttpBackend.SerializeSystemOneRequest forwards non-default options and omits defaults.
+        let defaultReq = DecisionRequest.Create(
+            "jev-1.13.0",
+            "Plain state",
+            NamedQuestion("q", Question.Noul("Ok?", "Yes", "No"))
+        )
+        let defaultJson = SystemOneHttpBackend.SerializeSystemOneRequest(defaultReq)
+        Assert.DoesNotContain("\"policy\"", defaultJson)
+        Assert.DoesNotContain("\"fence_nonce\"", defaultJson)
+        Assert.DoesNotContain("\"choice_temperature\"", defaultJson)
+        Assert.DoesNotContain("\"state_truncation\"", defaultJson)
+
+        let richReq = DecisionRequest.Create(
+            "jev-1.13.0",
+            "Rich state",
+            NamedQuestion("q", Question.Noul("Ok?", "Yes", "No"))
+        )
+        richReq.Options.Policy = PromptPolicy.Decider
+        richReq.Options.FenceNonce = "abcd1234"
+        richReq.Options.NoulMode = NoulScoringMode.RatingTokens1To9
+        richReq.Options.NoulTemperature = 1.5
+        richReq.Options.NoulLogitBias = -0.25
+        richReq.Options.Permutations = 2
+        richReq.Options.MinLabelMass = 0.05
+        richReq.Options.StateTruncation = StateTruncationPolicy.KeepHead
+        richReq.Options.StateTruncationHeadRatio = 0.7
+        richReq.Options.StateTruncationMarker = "[...]"
+        richReq.Options.MaxContextTokens = 512
+        let richJson = SystemOneHttpBackend.SerializeSystemOneRequest(richReq)
+        let (parsedRichStatus, _, parsedRichReq) = SystemOneServer.TryParseDecisionRequest(richJson)
+        Assert.Equal(200, parsedRichStatus)
+        let prOpts = parsedRichReq!!.Options
+        Assert.Equal(PromptPolicy.Decider, prOpts.Policy)
+        Assert.Equal("abcd1234", prOpts.FenceNonce)
+        Assert.Equal(NoulScoringMode.RatingTokens1To9, prOpts.NoulMode)
+        Assert.Equal(1.5, prOpts.NoulTemperature, 6)
+        Assert.Equal(-0.25, prOpts.NoulLogitBias, 6)
+        Assert.Equal(2, prOpts.Permutations)
+        Assert.Equal(0.05, prOpts.MinLabelMass, 6)
+        Assert.Equal(StateTruncationPolicy.KeepHead, prOpts.StateTruncation)
+        Assert.Equal(0.7, prOpts.StateTruncationHeadRatio, 6)
+        Assert.Equal("[...]", prOpts.StateTruncationMarker)
+        Assert.Equal(512, prOpts.MaxContextTokens ?? 0)
+
+        // 6. Strict 422 validation for invalid, non-finite, or out-of-range option values.
+        let invalidOptionFragments = []string{
+            "\"permutations\":0",
+            "\"permutations\":-2",
+            "\"permutations\":256",
+            "\"permutations\":1.5",
+            "\"permutations\":\"2\"",
+            "\"min_label_mass\":-0.01",
+            "\"min_label_mass\":1.01",
+            "\"min_label_mass\":\"0.1\"",
+            "\"policy\":\"unknown_policy\"",
+            "\"policy\":123",
+            "\"fence_nonce\":123",
+            "\"fence_nonce\":null",
+            "\"fence_nonce\":\"\"",
+            "\"fence_nonce\":\"bad<tag>\"",
+            "\"fence_nonce\":\"" + String('a', 65) + "\"",
+            "\"noul_strategy\":\"invalid\"",
+            "\"noul_strategy\":true",
+            "\"choice_temperature\":0",
+            "\"choice_temperature\":-1.0",
+            "\"score_temperature\":0",
+            "\"noul_temperature\":-0.5",
+            "\"noul_temperature\":\"1.0\"",
+            "\"noul_logit_bias\":\"not-a-number\"",
+            "\"choice_label_biases\":\"not-an-array\"",
+            "\"choice_label_biases\":[1.0,\"bad\"]",
+            "\"score_label_biases\":42",
+            "\"state_truncation\":\"bogus\"",
+            "\"state_truncation\":1",
+            "\"state_truncation_head_ratio\":0.0",
+            "\"state_truncation_head_ratio\":1.0",
+            "\"state_truncation_head_ratio\":-0.1",
+            "\"state_truncation_head_ratio\":1.2",
+            "\"state_truncation_marker\":123",
+            "\"max_context_tokens\":0",
+            "\"max_context_tokens\":-10",
+            "\"max_context_tokens\":12.5",
+            "\"include_raw_logits\":\"true\"",
+            "\"timeout_ms\":0",
+            "\"timeout_ms\":-5",
+            "\"timeout_ms\":1e30",
+            "\"timeout_ms\":922337203685478.0",
+            "\"timeout_ms\":\"100\"",
+            "\"timeout_ms\":null"
+        }
+
+        for frag in invalidOptionFragments {
+            let badJson = "{\"model\":\"jev-1.13.0\",\"state\":\"test\",$frag,\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":\"Ok?\"}}}"
+            let (badStatus, badErr, _) = server.HandleRawRequest("POST", "/v1/systemone", nil, badJson)
+            Assert.True(
+                badStatus == 400 || badStatus == 422,
+                "Expected 400/422 for option fragment '$frag', got $badStatus: $badErr"
+            )
+        }
+    }
+}

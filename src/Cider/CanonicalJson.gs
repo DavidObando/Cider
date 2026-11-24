@@ -85,7 +85,8 @@ public shared class CanonicalJson {
         if index + 1 < text.Length && text[index + 1] == '|' {
             return true
         }
-        if index + 6 < text.Length &&
+        if index +
+            6 < text.Length &&
             text[index + 1] == 't' &&
             text[index + 2] == 'h' &&
             text[index + 3] == 'i' &&
@@ -94,7 +95,8 @@ public shared class CanonicalJson {
             text[index + 6] == '>' {
             return true
         }
-        if index + 7 < text.Length &&
+        if index +
+            7 < text.Length &&
             text[index + 1] == '/' &&
             text[index + 2] == 't' &&
             text[index + 3] == 'h' &&
@@ -126,7 +128,7 @@ public shared class CanonicalJson {
     }
 
     // Formats an ordered array of strings as a compact JSON array ["...",...].
-    public func FormatStringArray(items []string) string {
+    public func FormatStringArray(items[]string) string {
         let sb = StringBuilder()
         sb.Append('[')
         for i in 0 ... items.Length {
@@ -152,6 +154,28 @@ public shared class CanonicalJson {
         let hi = RandomNumberGenerator.GetInt32(Int32.MinValue, Int32.MaxValue)
         let lo = RandomNumberGenerator.GetInt32(Int32.MinValue, Int32.MaxValue)
         return "${hi:x8}${lo:x8}"
+    }
+
+    // Validates that an explicit state-fence nonce contains only safe ASCII tag characters [A-Za-z0-9_-] (1..64 chars).
+    public func IsValidFenceNonce(nonce string?) bool {
+        guard let n = nonce else {
+            return false
+        }
+        if n.Length == 0 || n.Length > 64 {
+            return false
+        }
+        for i in 0 ... n.Length {
+            let c = n[i]
+            let isOk = (c >= '0' && c <= '9') ||
+                (c >= 'a' && c <= 'z') ||
+                (c >= 'A' && c <= 'Z') ||
+                c == '-' ||
+                c == '_'
+            if !isOk {
+                return false
+            }
+        }
+        return true
     }
 
     private func WriteCanonicalElement(elem JsonElement, sb StringBuilder) {

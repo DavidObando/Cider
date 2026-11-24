@@ -4,7 +4,9 @@ import System
 import System.Collections.Generic
 import System.Globalization
 import System.IO
+import System.IO.Pipes
 import System.Net.Http
+import System.Net.Sockets
 import System.Text
 import System.Text.Json
 import System.Threading
@@ -573,7 +575,8 @@ public class SystemOneHttpBackend : ILogitBackend {
         request DecisionRequest,
         cancellationToken CancellationToken
     ) BatchScoreResult {
-        let response = DecidePassthroughCore(request, batch.EffectiveDeadline, cancellationToken)
+        let wireReq = SystemOneHttpBackend.CloneRequestForScoreBatch(request)
+        let response = DecidePassthroughCore(wireReq, batch.EffectiveDeadline, cancellationToken)
         return SystemOneHttpBackend.ConvertResponseToBatchScore(response, batch)
     }
 
@@ -582,8 +585,9 @@ public class SystemOneHttpBackend : ILogitBackend {
         request DecisionRequest,
         cancellationToken CancellationToken = default(CancellationToken)
     ) BatchScoreResult {
+        let wireReq = SystemOneHttpBackend.CloneRequestForScoreBatch(request)
         let response = await DecidePassthroughAsyncCore(
-            request,
+            wireReq,
             batch.EffectiveDeadline,
             cancellationToken
         ).ConfigureAwait(false)
@@ -591,6 +595,147 @@ public class SystemOneHttpBackend : ILogitBackend {
     }
 
     shared {
+        // Normalizes a Windows named pipe identifier (accepting either a bare name or \\.\pipe\<name>).
+        public func NormalizeLocalPipeName(rawPipeName string) string {
+            if string.IsNullOrWhiteSpace(rawPipeName) {
+                throw ArgumentException("Pipe name is required", "rawPipeName")
+            }
+            var name = rawPipeName.Trim()
+            if name.StartsWith("\\\\.\\pipe\\", StringComparison.OrdinalIgnoreCase) {
+                name = name[9 ..]
+            } else if name.StartsWith("//./pipe/", StringComparison.OrdinalIgnoreCase) {
+                name = name[9 ..]
+            }
+            if string.IsNullOrWhiteSpace(name) || name.StartsWith('\\') || name.EndsWith('\\') || name.StartsWith(
+                '/'
+            ) ||
+                name.EndsWith('/') || name.Contains("..", StringComparison.Ordinal) {
+                throw ArgumentException("Invalid named pipe name: '$rawPipeName'", "rawPipeName")
+            }
+            for i in 0 ... name.Length {
+                let c = name[i]
+                if int32(c) < 0x20 || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' {
+                    throw ArgumentException("Invalid character in named pipe name: '$rawPipeName'", "rawPipeName")
+                }
+            }
+            return name
+        }
+
+        // Creates an HttpClient configured to connect over a local Unix domain socket.
+        public func CreateUnixSocketHttpClient(socketPath string, timeoutSeconds int32 = 60) HttpClient {
+            if string.IsNullOrWhiteSpace(socketPath) {
+                throw ArgumentException("Socket path is required", "socketPath")
+            }
+            let fullPath = Path.GetFullPath(socketPath)
+            let handler = SocketsHttpHandler()
+            handler.ConnectCallback = (_, ct) -> ValueTask[Stream](ConnectUnixSocketStreamAsync(fullPath, ct))
+            let client = HttpClient(handler)
+            let timeoutSec = if timeoutSeconds > 0 {
+                timeoutSeconds
+            } else {
+                60
+            }
+            client.Timeout = TimeSpan.FromSeconds(float64(timeoutSec))
+            return client
+        }
+
+        // Creates an HttpClient configured to connect over a current-user Windows named pipe.
+        public func CreateNamedPipeHttpClient(pipeName string, timeoutSeconds int32 = 60) HttpClient {
+            let normalized = NormalizeLocalPipeName(pipeName)
+            let handler = SocketsHttpHandler()
+            handler.ConnectCallback = (_, ct) -> ValueTask[Stream](ConnectNamedPipeStreamAsync(normalized, ct))
+            let client = HttpClient(handler)
+            let timeoutSec = if timeoutSeconds > 0 {
+                timeoutSeconds
+            } else {
+                60
+            }
+            client.Timeout = TimeSpan.FromSeconds(float64(timeoutSec))
+            return client
+        }
+
+        // Creates a SystemOneHttpBackend connected to a local Unix domain socket (Linux/macOS)
+        // or a current-user Windows named pipe (Windows).
+        public func ForLocalSocket(
+            socketPath string,
+            apiKey string? = nil,
+            timeoutSeconds int32 = 60,
+            maxRetries int32 = 2
+        ) SystemOneHttpBackend {
+            let client = if OperatingSystem.IsWindows() {
+                CreateNamedPipeHttpClient(socketPath, timeoutSeconds)
+            } else {
+                CreateUnixSocketHttpClient(socketPath, timeoutSeconds)
+            }
+            return SystemOneHttpBackend(client, "http://localhost/v1/systemone", apiKey, maxRetries)
+        }
+
+        private async func ConnectUnixSocketStreamAsync(fullPath string, ct CancellationToken) Stream {
+            let sock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+            try {
+                await sock.ConnectAsync(UnixDomainSocketEndPoint(fullPath), ct).ConfigureAwait(false)
+                return NetworkStream(sock, true)
+            } catch (Exception) {
+                sock.Dispose()
+                rethrow
+            }
+        }
+
+        private async func ConnectNamedPipeStreamAsync(pipeName string, ct CancellationToken) Stream {
+            let pipe = NamedPipeClientStream(
+                ".",
+                pipeName,
+                PipeDirection.InOut,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly
+            )
+            try {
+                await pipe.ConnectAsync(ct).ConfigureAwait(false)
+                return pipe
+            } catch (Exception) {
+                pipe.Dispose()
+                rethrow
+            }
+        }
+
+        // Clones a request for ILogitBackend.ScoreBatch while resetting client-side softmax calibration fields
+        // that DecisionClient.BuildAnswer applies after ScoreBatch returns, preventing double-scaling.
+        private func CloneRequestForScoreBatch(request DecisionRequest) DecisionRequest {
+            let src = request.Options
+            let hasClientCalibration = Math.Abs(src.ChoiceTemperature - 1.0) > 1e-12 || Math.Abs(
+                src.ScoreTemperature - 1.0
+            ) > 1e-12 ||
+                Math.Abs(src.NoulTemperature - 1.0) > 1e-12 || Math.Abs(src.NoulLogitBias) > 1e-12 ||
+                src
+                .ChoiceLabelBiases
+                .Length > 0 ||
+                src
+                .ScoreLabelBiases
+                .Length > 0
+            if !hasClientCalibration {
+                return request
+            }
+            let opts = DecisionOptions()
+            opts.MinLabelMass = src.MinLabelMass
+            opts.Permutations = src.Permutations
+            opts.Policy = src.Policy
+            opts.NoulMode = src.NoulMode
+            opts.IncludeRawLogits = src.IncludeRawLogits
+            opts.FenceNonce = src.FenceNonce
+            opts.Timeout = src.Timeout
+            opts.Deadline = src.Deadline
+            opts.StateTruncation = src.StateTruncation
+            opts.StateTruncationHeadRatio = src.StateTruncationHeadRatio
+            opts.StateTruncationMarker = src.StateTruncationMarker
+            opts.MaxContextTokens = src.MaxContextTokens
+
+            let cloned = DecisionRequest()
+            cloned.Model = request.Model
+            cloned.State = request.State
+            cloned.Questions = request.Questions
+            cloned.Options = opts
+            return cloned
+        }
+
         public func TryParseStateTooLargeDetails(respText string)(
             contextWindowTokens int32,
             requiredTokens int32,
@@ -775,8 +920,120 @@ public class SystemOneHttpBackend : ILogitBackend {
 
                 sb.Append('}')
             }
-            sb.Append("}}")
+            sb.Append('}')
+            AppendNonDefaultRequestOptions(request.Options, sb)
+            sb.Append('}')
             return sb.ToString()
+        }
+
+        private func AppendNonDefaultRequestOptions(opts DecisionOptions, sb StringBuilder) {
+            if opts.Permutations != 1 {
+                sb.Append(",\"permutations\":")
+                sb.Append(opts.Permutations.ToString(CultureInfo.InvariantCulture))
+            }
+            if Math.Abs(opts.MinLabelMass - 0.10) > 1e-12 && !Double.IsNaN(opts.MinLabelMass) && !Double.IsInfinity(
+                opts.MinLabelMass
+            ) {
+                sb.Append(",\"min_label_mass\":")
+                sb.Append(opts.MinLabelMass.ToString("R", CultureInfo.InvariantCulture))
+            }
+            if opts.Policy != PromptPolicy.PromptStructureV1 {
+                let policyWire = switch opts.Policy {
+                    case PromptPolicy.StateFirstV1: "state_first_v1"
+                    case PromptPolicy.Tev1: "tev1"
+                    case PromptPolicy.Decider: "decider"
+                    default: "v1"
+                }
+                sb.Append(",\"policy\":")
+                sb.Append(CanonicalJson.EscapeString(policyWire))
+            }
+            if let fn = opts.FenceNonce {
+                let wireNonce = if fn.Length == 0 {
+                    "none"
+                } else {
+                    fn
+                }
+                sb.Append(",\"fence_nonce\":")
+                sb.Append(CanonicalJson.EscapeString(wireNonce))
+            }
+            if opts.NoulMode != NoulScoringMode.BinaryLabels {
+                sb.Append(",\"noul_strategy\":\"rating_1_to_9\"")
+            }
+            if Math.Abs(opts.ChoiceTemperature - 1.0) > 1e-12 && !Double.IsNaN(opts.ChoiceTemperature) &&
+                !Double
+                .IsInfinity(opts.ChoiceTemperature) {
+                sb.Append(",\"choice_temperature\":")
+                sb.Append(opts.ChoiceTemperature.ToString("R", CultureInfo.InvariantCulture))
+            }
+            if Math.Abs(opts.ScoreTemperature - 1.0) > 1e-12 && !Double.IsNaN(opts.ScoreTemperature) &&
+                !Double
+                .IsInfinity(opts.ScoreTemperature) {
+                sb.Append(",\"score_temperature\":")
+                sb.Append(opts.ScoreTemperature.ToString("R", CultureInfo.InvariantCulture))
+            }
+            if Math.Abs(opts.NoulTemperature - 1.0) > 1e-12 && !Double.IsNaN(opts.NoulTemperature) &&
+                !Double
+                .IsInfinity(opts.NoulTemperature) {
+                sb.Append(",\"noul_temperature\":")
+                sb.Append(opts.NoulTemperature.ToString("R", CultureInfo.InvariantCulture))
+            }
+            if Math.Abs(opts.NoulLogitBias) > 1e-12 && !Double.IsNaN(opts.NoulLogitBias) && !Double.IsInfinity(
+                opts.NoulLogitBias
+            ) {
+                sb.Append(",\"noul_logit_bias\":")
+                sb.Append(opts.NoulLogitBias.ToString("R", CultureInfo.InvariantCulture))
+            }
+            if opts.ChoiceLabelBiases.Length > 0 {
+                sb.Append(",\"choice_label_biases\":")
+                AppendFloatArray(opts.ChoiceLabelBiases, sb)
+            }
+            if opts.ScoreLabelBiases.Length > 0 {
+                sb.Append(",\"score_label_biases\":")
+                AppendFloatArray(opts.ScoreLabelBiases, sb)
+            }
+            if opts.StateTruncation != StateTruncationPolicy.Reject {
+                let truncWire = switch opts.StateTruncation {
+                    case StateTruncationPolicy.KeepHeadAndTail: "keep_head_and_tail"
+                    case StateTruncationPolicy.KeepHead: "keep_head"
+                    case StateTruncationPolicy.KeepTail: "keep_tail"
+                    default: "reject"
+                }
+                sb.Append(",\"state_truncation\":")
+                sb.Append(CanonicalJson.EscapeString(truncWire))
+            }
+            if Math.Abs(opts.StateTruncationHeadRatio - 0.5) > 1e-12 && !Double.IsNaN(opts.StateTruncationHeadRatio) &&
+                !Double
+                .IsInfinity(opts.StateTruncationHeadRatio) {
+                sb.Append(",\"state_truncation_head_ratio\":")
+                sb.Append(opts.StateTruncationHeadRatio.ToString("R", CultureInfo.InvariantCulture))
+            }
+            if opts.StateTruncationMarker != "\n...[truncated]...\n" {
+                sb.Append(",\"state_truncation_marker\":")
+                sb.Append(CanonicalJson.EscapeString(opts.StateTruncationMarker))
+            }
+            if let maxCtx = opts.MaxContextTokens {
+                sb.Append(",\"max_context_tokens\":")
+                sb.Append(maxCtx.ToString(CultureInfo.InvariantCulture))
+            }
+            if opts.IncludeRawLogits {
+                sb.Append(",\"include_raw_logits\":true")
+            }
+        }
+
+        private func AppendFloatArray(values[]float64, sb StringBuilder) {
+            sb.Append('[')
+            for i in 0 ... values.Length {
+                if i > 0 {
+                    sb.Append(',')
+                }
+                let v = if Double.IsNaN(values[i]) || Double.IsInfinity(values[i]) {
+                    0.0
+                } else {
+                    values[i]
+                }
+                sb.Append(v.ToString("R", CultureInfo.InvariantCulture))
+            }
+            sb.Append(']')
         }
 
         // Deserializes a TypeSafe Jev /v1/systemone JSON wire response into a DecisionResponse.
@@ -978,6 +1235,17 @@ public class SystemOneHttpBackend : ILogitBackend {
                 labelMass = Math.Clamp(mVal, 0.0, 1.0)
             }
 
+            var rawLogits map[string, float64]? = nil
+            if ansElem.TryGetProperty("raw_logits", out let rawElem) && rawElem.ValueKind == JsonValueKind.Object {
+                let rm = map[string, float64]{}
+                for prop in rawElem.EnumerateObject() {
+                    if prop.Value.TryGetDouble(out let rv) && !Double.IsNaN(rv) && !Double.IsInfinity(rv) {
+                        rm[prop.Name] = rv
+                    }
+                }
+                rawLogits = rm
+            }
+
             let isChoice = typeStr == "choice" || (typeStr.Length == 0 && q.Kind == QuestionKind.Choice)
             let isScore = typeStr == "score" || (typeStr.Length == 0 && q.Kind == QuestionKind.Score)
 
@@ -1023,14 +1291,29 @@ public class SystemOneHttpBackend : ILogitBackend {
                     }
                 }
 
-                let (winIdx, topProb) = DecisionMath.TopProbability(probsArr)
+                let (winIdx, computedTopProb) = DecisionMath.TopProbability(probsArr)
                 if selectedChoice.Length == 0 && orderKeys.Length > 0 {
                     selectedChoice = orderKeys[winIdx]
                 }
 
+                var topProb = computedTopProb
+                if ansElem.TryGetProperty("top_probability", out let topElem) && topElem.TryGetDouble(out let tpVal) &&
+                    !Double.IsNaN(tpVal) && !Double.IsInfinity(tpVal) {
+                    topProb = Math.Clamp(tpVal, 0.0, 1.0)
+                }
+
                 var conf = DecisionMath.ChoiceConfidence(topProb, optionCount)
-                if ansElem.TryGetProperty("confidence", out let confElem) && confElem.TryGetDouble(out let cVal) {
+                if ansElem.TryGetProperty("confidence", out let confElem) && confElem.TryGetDouble(out let cVal) &&
+                    !Double.IsNaN(cVal) && !Double.IsInfinity(cVal) {
                     conf = Math.Clamp(cVal, 0.0, 1.0)
+                }
+
+                var entConf = DecisionMath.EntropyConfidence(probsArr)
+                if ansElem.TryGetProperty("entropy_confidence", out let entElem) && entElem.TryGetDouble(
+                    out let eVal
+                ) &&
+                    !Double.IsNaN(eVal) && !Double.IsInfinity(eVal) {
+                    entConf = Math.Clamp(eVal, 0.0, 1.0)
                 }
 
                 let ans = Answer()
@@ -1040,8 +1323,9 @@ public class SystemOneHttpBackend : ILogitBackend {
                 ans.ChoiceOrder = orderKeys
                 ans.TopProbability = topProb
                 ans.Confidence = conf
-                ans.EntropyConfidence = DecisionMath.EntropyConfidence(probsArr)
+                ans.EntropyConfidence = entConf
                 ans.LabelMass = labelMass
+                ans.RawLogits = rawLogits
                 return ans
             }
 
@@ -1086,10 +1370,25 @@ public class SystemOneHttpBackend : ILogitBackend {
                     scoreVal = sVal
                 }
 
-                let (_, topProb) = DecisionMath.TopProbability(probsArr)
+                let (_, computedTopProb) = DecisionMath.TopProbability(probsArr)
+                var topProb = computedTopProb
+                if ansElem.TryGetProperty("top_probability", out let topElem) && topElem.TryGetDouble(out let tpVal) &&
+                    !Double.IsNaN(tpVal) && !Double.IsInfinity(tpVal) {
+                    topProb = Math.Clamp(tpVal, 0.0, 1.0)
+                }
+
                 var conf = DecisionMath.ScoreConfidence(probsArr)
-                if ansElem.TryGetProperty("confidence", out let confElem) && confElem.TryGetDouble(out let cVal) {
+                if ansElem.TryGetProperty("confidence", out let confElem) && confElem.TryGetDouble(out let cVal) &&
+                    !Double.IsNaN(cVal) && !Double.IsInfinity(cVal) {
                     conf = Math.Clamp(cVal, 0.0, 1.0)
+                }
+
+                var entConf = DecisionMath.EntropyConfidence(probsArr)
+                if ansElem.TryGetProperty("entropy_confidence", out let entElem) && entElem.TryGetDouble(
+                    out let eVal
+                ) &&
+                    !Double.IsNaN(eVal) && !Double.IsInfinity(eVal) {
+                    entConf = Math.Clamp(eVal, 0.0, 1.0)
                 }
 
                 let ans = Answer()
@@ -1099,8 +1398,9 @@ public class SystemOneHttpBackend : ILogitBackend {
                 ans.ScoreLegend = legendMap
                 ans.TopProbability = topProb
                 ans.Confidence = conf
-                ans.EntropyConfidence = DecisionMath.EntropyConfidence(probsArr)
+                ans.EntropyConfidence = entConf
                 ans.LabelMass = labelMass
+                ans.RawLogits = rawLogits
                 return ans
             }
 
@@ -1110,10 +1410,22 @@ public class SystemOneHttpBackend : ILogitBackend {
                 noulVal = Math.Clamp(nVal, 0.0, 1.0)
             }
 
-            let topNoulProb = Math.Max(noulVal, 1.0 - noulVal)
+            var topNoulProb = Math.Max(noulVal, 1.0 - noulVal)
+            if ansElem.TryGetProperty("top_probability", out let topElem) && topElem.TryGetDouble(out let tpVal) &&
+                !Double.IsNaN(tpVal) && !Double.IsInfinity(tpVal) {
+                topNoulProb = Math.Clamp(tpVal, 0.0, 1.0)
+            }
+
             var conf = DecisionMath.ChoiceConfidence(topNoulProb, 2)
-            if ansElem.TryGetProperty("confidence", out let confElem) && confElem.TryGetDouble(out let cVal) {
+            if ansElem.TryGetProperty("confidence", out let confElem) && confElem.TryGetDouble(out let cVal) &&
+                !Double.IsNaN(cVal) && !Double.IsInfinity(cVal) {
                 conf = Math.Clamp(cVal, 0.0, 1.0)
+            }
+
+            var entConf = DecisionMath.EntropyConfidence([]float64{noulVal, 1.0 - noulVal})
+            if ansElem.TryGetProperty("entropy_confidence", out let entElem) && entElem.TryGetDouble(out let eVal) &&
+                !Double.IsNaN(eVal) && !Double.IsInfinity(eVal) {
+                entConf = Math.Clamp(eVal, 0.0, 1.0)
             }
 
             let ans = Answer()
@@ -1121,8 +1433,9 @@ public class SystemOneHttpBackend : ILogitBackend {
             ans.NoulValue = noulVal
             ans.TopProbability = topNoulProb
             ans.Confidence = conf
-            ans.EntropyConfidence = DecisionMath.EntropyConfidence([]float64{noulVal, 1.0 - noulVal})
+            ans.EntropyConfidence = entConf
             ans.LabelMass = labelMass
+            ans.RawLogits = rawLogits
             return ans
         }
     }

@@ -25,6 +25,13 @@ curl -L -o qwen3-0.6b.gguf https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/m
 # Start the /v1/systemone server in-process using the GGUF weights
 cider-server --port 8080 --backend llamacpp --gguf qwen3-0.6b.gguf --model qwen3:0.6b
 
+# Or bind a user-only local socket (0600 Unix domain socket on Linux/macOS, CurrentUserOnly named pipe on Windows)
+# and load the Bearer API key out of band so secrets never appear in process listings (argv)
+cider-server --socket ./cider.sock --api-key-file ./cider.key --backend llamacpp --gguf qwen3-0.6b.gguf --model qwen3:0.6b
+
+# Or read the Bearer API key from stdin (one line) or CIDER_API_KEY env var fallback
+printf '%s\n' "$MY_SECRET" | cider-server --socket ./cider.sock --api-key-stdin --backend deterministic
+
 # Or run a self-contained deterministic smoke test
 cider-server --self-test
 
@@ -32,13 +39,22 @@ cider-server --self-test
 cider-server --self-test --backend llamacpp
 ```
 
+Local IPC & authentication: `--socket PATH` listens on a user-only Unix domain socket (`0600`, bound inside a `0700`
+staging directory before atomic move; never overwrites non-socket files or symlinks and cleans up cleanly on exit) on
+Linux/macOS or a `CurrentUserOnly` Windows named pipe (`name` or `\\.\pipe\name`) instead of TCP loopback. Supply the
+optional Bearer secret out of band via `--api-key-file PATH` (trims trailing CR/LF), `--api-key-stdin`, or the
+`CIDER_API_KEY` environment variable fallback (conflicting sources are rejected; `--api-key` is deprecated and emits a
+warning on `stderr`). Bearer tokens are validated in constant time.
+
 GPU selection (llama.cpp backend): `--gpu-layers N` (default `-1`, all), `--llama-backend auto|cpu|vulkan|cuda|metal`,
 `--llama-device Vulkan1`, `--require-gpu` (fail instead of falling back to the CPU), and `--list-devices` to print the
 loaded backends and devices. The startup banner prints where the model was placed.
 
-Prompt policy & cross-request prefix cache: `--policy v1|state-first-v1|tev1|decider` (use `state-first-v1` to share
-the evaluated `System + State` KV prefix across consecutive requests with different questions), `--fence-nonce process|<hex>|auto`,
-`--no-prefix-cache`, `--prefix-cache-entries N`, and `--prefix-cache-max-mb N`.
+Prompt policy, default state fencing & cross-request prefix cache: `--policy v1|state-first-v1|tev1|decider` (use
+`state-first-v1` to share the evaluated `System + State` KV prefix across consecutive requests with different
+questions), `--fence-nonce process|auto|none|<token>` (defaults to a per-process random 64-bit hex nonce so untrusted
+state is cryptographically fenced by default while keeping cross-request KV prefix reuse active), `--no-prefix-cache`,
+`--prefix-cache-entries N`, and `--prefix-cache-max-mb N`.
 
 Context window, concurrency, thread control & state budgeting: `--context-size N` (alias `--n-ctx N`, default `8192`
 for `llamacpp`), `--context-pool-size N` (alias `--concurrency N`, default `1`, must be `>= 1` — allocates `N`
@@ -51,10 +67,12 @@ banner), `--state-truncation reject|middle|head|tail` (default `reject`), and `-
 ## Endpoints & Wire Contract
 
 - `POST /v1/systemone` and `POST /v1/classifier`: Evaluates `choice`, `score`, and `noul` questions over a shared `state` or `messages` payload.
+  - **Per-request options**: `permutations`, `min_label_mass`, `policy` (`v1`, `state_first_v1`, `tev1`, `decider`), `fence_nonce` (`auto`, `none`, or `[A-Za-z0-9_-]{1,64}`), `noul_strategy` (`binary`, `rating_1_to_9`), `choice_temperature`, `score_temperature`, `noul_temperature`, `noul_logit_bias`, `choice_label_biases`, `score_label_biases`, `state_truncation` (`reject`, `middle`/`keep_head_and_tail`, `head`/`keep_head`, `tail`/`keep_tail`), `state_truncation_head_ratio` (`(0, 1)`), `state_truncation_marker`, `max_context_tokens`, `include_raw_logits`, and `timeout_ms`.
+  - **Wire answer parity**: All `choice`, `score`, and `noul` answers include `confidence`, `entropy_confidence`, `top_probability`, and `label_mass` (plus `probabilities` / `legend` where applicable and `raw_logits` when `include_raw_logits: true`), preserving Jev 1.13 compatibility while matching the in-process `DecisionClient` `Answer` fields.
 - `GET /v1/models`: Returns the served model inventory in OpenAI list format.
 - `GET /health`: Health probe returning `{"status":"ok","model":"..."}`.
 - **Diagnostic Headers**: `x-systemone-label-mass`, `x-systemone-branches`, `x-systemone-cached-tokens`, `x-systemone-state-tokens-used`, `x-systemone-state-tokens-dropped`, `x-systemone-state-truncated`, `x-systemone-state-truncation-policy`, and `x-systemone-context-window-tokens` (when bounded).
-- **Error Semantics**: Returns Jev 1.13-compatible `400` / `422` validation `detail` arrays, `401` on invalid Bearer token, `413` (`code: "state_too_large"` with token budget counts) when the planned prompt exceeds the context window under `reject` (or fixed overhead exceeds the window), `499` on cancelled requests, `502` on low label mass, `504` when a request exceeds `--request-timeout-ms` or the `X-SystemOne-Timeout-Ms` header, and `529` (`Retry-After: 1`) when concurrent requests exceed `--max-inflight`.
+- **Error Semantics**: Returns Jev 1.13-compatible `400` / `422` validation `detail` arrays, `401` on invalid Bearer token, `411` when `POST` lacks `Content-Length` over local IPC, `413` on oversized request bodies or (`code: "state_too_large"` with token budget counts) when the planned prompt exceeds the context window under `reject` (or fixed overhead exceeds the window), `431` on oversized local-IPC headers, `499` on cancelled requests, `501` on unsupported `Transfer-Encoding` over local IPC, `502` on low label mass, `504` when a request exceeds `--request-timeout-ms`, `timeout_ms`, or the `X-SystemOne-Timeout-Ms` header, and `529` (`Retry-After: 1`) when concurrent requests exceed `--max-inflight`.
 
 ## License
 
