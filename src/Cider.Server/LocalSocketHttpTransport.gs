@@ -7,6 +7,7 @@ import System.Globalization
 import System.IO
 import System.Net.Sockets
 import System.Runtime.InteropServices
+import System.Security.Cryptography
 import System.Text
 import System.Threading
 import System.Threading.Tasks
@@ -18,6 +19,72 @@ public enum UnixPathKind {
     Symlink,
     Directory,
     Other
+}
+
+// Filesystem kind and (device, inode) identity of a Unix path obtained without following symlinks.
+public data class UnixPathInfo(Kind UnixPathKind, DeviceId uint64, Inode uint64)
+
+// Represents an owned, listening Unix domain socket bound with an exclusive per-path interprocess lock
+// and verified (device, inode) identity so shutdown cleanup can never delete a replacement endpoint.
+public class BoundUnixSocket : IDisposable {
+    public let Socket Socket
+    public let FullPath string
+    public let DeviceId uint64
+    public let Inode uint64
+    private var lockStream FileStream?
+    private var inProcessKey string?
+    private var disposed bool = false
+
+    internal init(
+        socket Socket,
+        fullPath string,
+        deviceId uint64,
+        inode uint64,
+        lockStream FileStream,
+        inProcessKey string
+    ) {
+        Socket = socket
+        FullPath = fullPath
+        DeviceId = deviceId
+        Inode = inode
+        this.lockStream = lockStream
+        this.inProcessKey = inProcessKey
+    }
+
+    // Closes the listening socket, removes FullPath only if its current (device, inode) still matches
+    // the exact socket published by this instance, and then releases the interprocess ownership lock.
+    public func CloseAndCleanup() {
+        if disposed {
+            return
+        }
+        disposed = true
+
+        try {
+            Socket.Close()
+        } catch (Exception) { }
+        try {
+            Socket.Dispose()
+        } catch (Exception) { }
+
+        // Perform identity-verified unlink while STILL holding the exclusive lock so no concurrent starter
+        // can interleave between socket close and unlink.
+        LocalSocketHttpTransport.CleanupOwnedUnixSocketFile(FullPath, DeviceId, Inode)
+
+        if let ls = lockStream {
+            lockStream = nil
+            try {
+                ls.Dispose()
+            } catch (Exception) { }
+        }
+        if let key = inProcessKey {
+            inProcessKey = nil
+            LocalSocketHttpTransport.ReleaseInProcessSocketKey(key)
+        }
+    }
+
+    public func Dispose() {
+        CloseAndCleanup()
+    }
 }
 
 // Parsed HTTP/1.1 request read from a local IPC stream (Unix domain socket or Windows named pipe).
@@ -36,20 +103,26 @@ public class StreamHttpReadResult {
 // and bounded HTTP/1.1 framing over raw streams).
 public shared class LocalSocketHttpTransport {
     public const DefaultMaxHeaderBytes int32 = 32768
+    public let DefaultRequestReadTimeout TimeSpan = TimeSpan.FromSeconds(10.0)
     private const AtFdcwd int32 = -100
     private const AtSymlinkNofollow int32 = 0x100
-    private const StatxTypeAndMode uint32 = 0x3U
+    private const StatxTypeModeAndIno uint32 = 0x103U
     private const PosixEnoent int32 = 2
     private const PosixIfmtMask int32 = 0xF000
     private const PosixIfsock int32 = 0xC000
     private const PosixIflnk int32 = 0xA000
     private const PosixIfdir int32 = 0x4000
+    private let inProcessSocketLock object = Object()
+    private let activeInProcessSocketKeys HashSet[string] = HashSet[string](StringComparer.Ordinal)
 
     @DllImport("libc", EntryPoint: "statx", SetLastError: true)
     private func LinuxStatx(dirfd int32, path[]uint8, flags int32, mask uint32, statxbuf[]uint8) int32;
 
     @DllImport("libSystem.B.dylib", EntryPoint: "lstat", SetLastError: true)
     private func DarwinLstat(path[]uint8, statbuf[]uint8) int32;
+
+    @DllImport("libSystem.B.dylib", EntryPoint: "lstat$$INODE64", SetLastError: true)
+    private func DarwinLstat64(path[]uint8, statbuf[]uint8) int32;
 
     // Normalizes a Windows named pipe identifier (accepting a bare name or \\.\pipe\<name>).
     public func NormalizeWindowsPipeName(rawPath string) string {
@@ -58,65 +131,84 @@ public shared class LocalSocketHttpTransport {
 
     // Classifies an existing Unix path without following symlinks or opening special files.
     public func ProbeUnixPathKind(fullPath string) UnixPathKind {
+        return ProbeUnixPathInfo(fullPath).Kind
+    }
+
+    // Inspects an existing Unix path without following symlinks or opening special files,
+    // returning both its POSIX file kind and its (device, inode) identity.
+    public func ProbeUnixPathInfo(fullPath string) UnixPathInfo {
         if OperatingSystem.IsWindows() {
-            return if Path.Exists(fullPath) {
+            let k = if Path.Exists(fullPath) {
                 UnixPathKind.Other
             } else {
                 UnixPathKind.Missing
             }
+            return UnixPathInfo(k, 0UL, 0UL)
         }
 
         // LinkTarget detects both live and dangling symlinks without following them.
         try {
             if FileInfo(fullPath).LinkTarget != nil {
-                return UnixPathKind.Symlink
+                return UnixPathInfo(UnixPathKind.Symlink, 0UL, 0UL)
             }
         } catch (Exception) { }
 
         let pathBytes = EncodeNullTerminatedUtf8(fullPath)
         if OperatingSystem.IsLinux() {
             let buf = [256]uint8
-            let rc = LinuxStatx(AtFdcwd, pathBytes, AtSymlinkNofollow, StatxTypeAndMode, buf)
+            let rc = LinuxStatx(AtFdcwd, pathBytes, AtSymlinkNofollow, StatxTypeModeAndIno, buf)
             if rc == 0 {
-                // struct statx has fixed ABI across Linux architectures: stx_mode (uint16) at offset 28.
-                let mode = int32(buf[28]) | (int32(buf[29]) << 8)
-                return ClassifyPosixMode(mode)
+                // struct statx has a fixed kernel ABI across Linux architectures:
+                // stx_mode (u16) at 28, stx_ino (u64) at 32, stx_dev_major (u32) at 136, stx_dev_minor (u32) at 140.
+                let mode = int32(BitConverter.ToUInt16(buf, 28))
+                let ino = BitConverter.ToUInt64(buf, 32)
+                let devMajor = uint64(BitConverter.ToUInt32(buf, 136))
+                let devMinor = uint64(BitConverter.ToUInt32(buf, 140))
+                let dev = (devMajor << 32) | devMinor
+                return UnixPathInfo(ClassifyPosixMode(mode), dev, ino)
             }
             let err = Marshal.GetLastPInvokeError()
             if err == PosixEnoent && !Path.Exists(fullPath) {
-                return UnixPathKind.Missing
+                return UnixPathInfo(UnixPathKind.Missing, 0UL, 0UL)
             }
-            return UnixPathKind.Other
+            return UnixPathInfo(UnixPathKind.Other, 0UL, 0UL)
         }
 
         if OperatingSystem.IsMacOS() {
             let buf = [256]uint8
-            let rc = DarwinLstat(pathBytes, buf)
+            let rc = if RuntimeInformation.ProcessArchitecture == Architecture.X64 {
+                DarwinLstat64(pathBytes, buf)
+            } else {
+                DarwinLstat(pathBytes, buf)
+            }
             if rc == 0 {
-                // Darwin struct stat places st_mode (uint16) at byte offset 4 on both x64 and arm64.
-                let mode = int32(buf[4]) | (int32(buf[5]) << 8)
-                return ClassifyPosixMode(mode)
+                // Darwin 64-bit-inode struct stat: st_dev (u32) at 0, st_mode (u16) at 4, st_ino (u64) at 8.
+                let dev = uint64(BitConverter.ToUInt32(buf, 0))
+                let mode = int32(BitConverter.ToUInt16(buf, 4))
+                let ino = BitConverter.ToUInt64(buf, 8)
+                return UnixPathInfo(ClassifyPosixMode(mode), dev, ino)
             }
             let err = Marshal.GetLastPInvokeError()
             if err == PosixEnoent && !Path.Exists(fullPath) {
-                return UnixPathKind.Missing
+                return UnixPathInfo(UnixPathKind.Missing, 0UL, 0UL)
             }
-            return UnixPathKind.Other
+            return UnixPathInfo(UnixPathKind.Other, 0UL, 0UL)
         }
 
         if Directory.Exists(fullPath) {
-            return UnixPathKind.Directory
+            return UnixPathInfo(UnixPathKind.Directory, 0UL, 0UL)
         }
         return if Path.Exists(fullPath) {
-            UnixPathKind.Other
+            UnixPathInfo(UnixPathKind.Other, 0UL, 0UL)
         } else {
-            UnixPathKind.Missing
+            UnixPathInfo(UnixPathKind.Missing, 0UL, 0UL)
         }
     }
 
-    // Binds a listening Unix domain socket with user-only (0600) permissions using a private 0700 staging
-    // directory to eliminate any TOCTOU world-accessible window, and never removes non-socket files or symlinks.
-    public func BindUnixSocketSecurely(rawSocketPath string) Socket {
+    // Binds a listening Unix domain socket with user-only (0600) permissions, serialized by an exclusive
+    // per-path interprocess lock in a user-only (0700) trusted lock directory. Verifies exact (dev, ino)
+    // identity before removing a stale socket and returns a BoundUnixSocket handle that tracks ownership.
+    public func BindUnixSocketWithOwnership(rawSocketPath string, lockDirectory string? = nil) BoundUnixSocket {
         if OperatingSystem.IsWindows() {
             throw PlatformNotSupportedException("Unix domain socket transport is only supported on Unix platforms")
         }
@@ -137,98 +229,237 @@ public shared class LocalSocketHttpTransport {
             )
         }
 
-        let parentDir = Path.GetDirectoryName(fullPath)
-        if let dir = parentDir && dir.Length > 0 && !Directory.Exists(dir) {
-            Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute)
+        // Acquire per-path ownership lock (both in-process and interprocess flock in a trusted 0700 directory)
+        // before inspecting, reclaiming, or publishing fullPath so concurrent starters cannot race.
+        if !TryAcquireInProcessSocketKey(fullPath) {
+            throw IOException("Unix domain socket '$fullPath' is already in use")
         }
 
-        // Inspect existing target without ever deleting a regular file, directory, FIFO, or symlink.
-        let existingKind = ProbeUnixPathKind(fullPath)
-        if existingKind == UnixPathKind.Symlink {
-            throw IOException("Refusing to bind Unix domain socket over symlink '$fullPath'")
-        }
-        if existingKind == UnixPathKind.Directory {
-            throw IOException("Refusing to bind Unix domain socket over directory '$fullPath'")
-        }
-        if existingKind == UnixPathKind.Other {
-            throw IOException("Refusing to overwrite non-socket file at '$fullPath'")
-        }
-        if existingKind == UnixPathKind.Socket {
-            if IsUnixSocketActivelyListening(fullPath) {
-                throw IOException("Unix domain socket '$fullPath' is already in use")
+        var lockStream FileStream? = nil
+        try {
+            let ls = AcquireInterprocessSocketLock(fullPath, lockDirectory)
+            lockStream = ls
+
+            let parentDir = Path.GetDirectoryName(fullPath)
+            if let dir = parentDir && dir.Length > 0 && !Directory.Exists(dir) {
+                Directory.CreateDirectory(
+                    dir,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                )
             }
-            // Verified stale socket: re-check type immediately before removing.
-            if ProbeUnixPathKind(fullPath) != UnixPathKind.Socket {
-                throw IOException("Refusing to remove non-socket path '$fullPath'")
+
+            // Inspect existing target without ever deleting a regular file, directory, FIFO, or symlink.
+            let existing = ProbeUnixPathInfo(fullPath)
+            if existing.Kind == UnixPathKind.Symlink {
+                throw IOException("Refusing to bind Unix domain socket over symlink '$fullPath'")
             }
-            File.Delete(fullPath)
-        }
+            if existing.Kind == UnixPathKind.Directory {
+                throw IOException("Refusing to bind Unix domain socket over directory '$fullPath'")
+            }
+            if existing.Kind == UnixPathKind.Other {
+                throw IOException("Refusing to overwrite non-socket file at '$fullPath'")
+            }
+            if existing.Kind == UnixPathKind.Socket {
+                if IsUnixSocketActivelyListening(fullPath) {
+                    throw IOException("Unix domain socket '$fullPath' is already in use")
+                }
+                // Re-verify exact (dev, ino) identity immediately before removing the stale socket.
+                let confirmed = ProbeUnixPathInfo(fullPath)
+                if confirmed.Kind != UnixPathKind.Socket ||
+                    confirmed.DeviceId != existing.DeviceId ||
+                    confirmed.Inode != existing.Inode ||
+                    confirmed.Inode == 0UL {
+                    throw IOException("Unix domain socket path '$fullPath' changed during stale-socket verification")
+                }
+                File.Delete(fullPath)
+            }
 
-        let effectiveParent = if let dir = parentDir && dir.Length > 0 {
-            dir
-        } else {
-            Directory.GetCurrentDirectory()
-        }
-        let stagingDir = Path.Combine(effectiveParent, ".c" + Guid.NewGuid().ToString("N")[.. 6])
-        let stagingSock = Path.Combine(stagingDir, "s")
-        let canUseStaging = Encoding.UTF8.GetByteCount(stagingSock) <= maxUnixPathBytes
+            let effectiveParent = if let dir = parentDir && dir.Length > 0 {
+                dir
+            } else {
+                Directory.GetCurrentDirectory()
+            }
+            let stagingDir = Path.Combine(effectiveParent, ".c" + Guid.NewGuid().ToString("N")[.. 6])
+            let stagingSock = Path.Combine(stagingDir, "s")
+            let canUseStaging = Encoding.UTF8.GetByteCount(stagingSock) <= maxUnixPathBytes
 
-        if canUseStaging {
-            Directory.CreateDirectory(
-                stagingDir,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-            )
-            let sock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+            if canUseStaging {
+                Directory.CreateDirectory(
+                    stagingDir,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                )
+                let sock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+                try {
+                    sock.Bind(UnixDomainSocketEndPoint(stagingSock))
+                    File.SetUnixFileMode(stagingSock, UnixFileMode.UserRead | UnixFileMode.UserWrite)
+                    sock.Listen(128)
+                    let stagedInfo = ProbeUnixPathInfo(stagingSock)
+                    if stagedInfo.Kind != UnixPathKind.Socket || stagedInfo.Inode == 0UL {
+                        throw IOException("Failed to verify staged Unix domain socket identity for '$fullPath'")
+                    }
+                    File.Move(stagingSock, fullPath, false)
+                    let publishedInfo = ProbeUnixPathInfo(fullPath)
+                    if publishedInfo.Kind != UnixPathKind.Socket ||
+                        publishedInfo.DeviceId != stagedInfo.DeviceId ||
+                        publishedInfo.Inode != stagedInfo.Inode {
+                        throw IOException("Published Unix domain socket identity mismatch at '$fullPath'")
+                    }
+                    let owned = BoundUnixSocket(
+                        sock,
+                        fullPath,
+                        publishedInfo.DeviceId,
+                        publishedInfo.Inode,
+                        ls,
+                        fullPath
+                    )
+                    lockStream = nil
+                    return owned
+                } catch (Exception) {
+                    try {
+                        sock.Dispose()
+                    } catch (Exception) { }
+                    try {
+                        if ProbeUnixPathKind(stagingSock) == UnixPathKind.Socket {
+                            File.Delete(stagingSock)
+                        }
+                    } catch (Exception) { }
+                    rethrow
+                } finally {
+                    try {
+                        if Directory.Exists(stagingDir) {
+                            Directory.Delete(stagingDir, false)
+                        }
+                    } catch (Exception) { }
+                }
+            }
+
+            // Direct-bind fallback when fullPath is near the sun_path length limit:
+            // NEVER delete fullPath if Bind itself fails.
+            let directSock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+            var didBind = false
+            var boundInfo = UnixPathInfo(UnixPathKind.Missing, 0UL, 0UL)
             try {
-                sock.Bind(UnixDomainSocketEndPoint(stagingSock))
-                File.SetUnixFileMode(stagingSock, UnixFileMode.UserRead | UnixFileMode.UserWrite)
-                sock.Listen(128)
-                File.Move(stagingSock, fullPath, false)
-                return sock
+                directSock.Bind(UnixDomainSocketEndPoint(fullPath))
+                didBind = true
+                boundInfo = ProbeUnixPathInfo(fullPath)
+                File.SetUnixFileMode(fullPath, UnixFileMode.UserRead | UnixFileMode.UserWrite)
+                directSock.Listen(128)
+                if boundInfo.Kind != UnixPathKind.Socket || boundInfo.Inode == 0UL {
+                    throw IOException("Failed to verify bound Unix domain socket identity for '$fullPath'")
+                }
+                let owned = BoundUnixSocket(directSock, fullPath, boundInfo.DeviceId, boundInfo.Inode, ls, fullPath)
+                lockStream = nil
+                return owned
             } catch (Exception) {
                 try {
-                    sock.Dispose()
+                    directSock.Dispose()
                 } catch (Exception) { }
-                try {
-                    if ProbeUnixPathKind(stagingSock) == UnixPathKind.Socket {
-                        File.Delete(stagingSock)
-                    }
-                } catch (Exception) { }
+                if didBind && boundInfo.Inode != 0UL {
+                    CleanupOwnedUnixSocketFile(fullPath, boundInfo.DeviceId, boundInfo.Inode)
+                }
                 rethrow
-            } finally {
+            }
+        } catch (Exception) {
+            if let ls = lockStream {
                 try {
-                    if Directory.Exists(stagingDir) {
-                        Directory.Delete(stagingDir, false)
-                    }
+                    ls.Dispose()
                 } catch (Exception) { }
             }
-        }
-
-        let directSock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-        try {
-            directSock.Bind(UnixDomainSocketEndPoint(fullPath))
-            File.SetUnixFileMode(fullPath, UnixFileMode.UserRead | UnixFileMode.UserWrite)
-            directSock.Listen(128)
-            return directSock
-        } catch (Exception) {
-            try {
-                directSock.Dispose()
-            } catch (Exception) { }
-            CleanupUnixSocketFile(fullPath)
+            ReleaseInProcessSocketKey(fullPath)
             rethrow
         }
     }
 
-    // Removes a Unix domain socket file only if it is still a socket inode (never unlinks regular files or symlinks).
-    public func CleanupUnixSocketFile(fullPath string) {
-        if OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(fullPath) {
+    // Removes a Unix domain socket file ONLY if its current (device, inode) matches the exact socket
+    // published by this server instance (never unlinks a replacement socket, regular file, or symlink).
+    public func CleanupOwnedUnixSocketFile(fullPath string, expectedDeviceId uint64, expectedInode uint64) {
+        if OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(fullPath) || expectedInode == 0UL {
             return
         }
         try {
-            if ProbeUnixPathKind(fullPath) == UnixPathKind.Socket {
+            let info = ProbeUnixPathInfo(fullPath)
+            if info.Kind == UnixPathKind.Socket && info.DeviceId == expectedDeviceId && info.Inode == expectedInode {
                 File.Delete(fullPath)
             }
         } catch (Exception) { }
+    }
+
+    private func TryAcquireInProcessSocketKey(fullPath string) bool {
+        lock inProcessSocketLock {
+            return activeInProcessSocketKeys.Add(fullPath)
+        }
+    }
+
+    internal func ReleaseInProcessSocketKey(fullPath string) {
+        lock inProcessSocketLock {
+            activeInProcessSocketKeys.Remove(fullPath)
+        }
+    }
+
+    private func GetTrustedLockDirectory(explicitLockDirectory string?) string {
+        let baseDir = if let explicitDir = explicitLockDirectory && !string.IsNullOrWhiteSpace(explicitDir) {
+            Path.GetFullPath(explicitDir.Trim())
+        } else {
+            let localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+            if !string.IsNullOrWhiteSpace(localAppData) {
+                Path.Combine(localAppData, "cider", "sock-locks")
+            } else {
+                let home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+                if !string.IsNullOrWhiteSpace(home) {
+                    Path.Combine(home, ".cider", "sock-locks")
+                } else {
+                    throw IOException("Cannot determine a user-private directory for Unix socket ownership locks")
+                }
+            }
+        }
+
+        if FileInfo(baseDir).LinkTarget != nil {
+            throw IOException("Refusing to use symlinked Unix socket lock directory '$baseDir'")
+        }
+        if !Directory.Exists(baseDir) {
+            Directory.CreateDirectory(
+                baseDir,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            )
+        }
+        if FileInfo(baseDir).LinkTarget != nil {
+            throw IOException("Refusing to use symlinked Unix socket lock directory '$baseDir'")
+        }
+        let nonOwnerMask = UnixFileMode.GroupRead |
+        UnixFileMode.GroupWrite |
+        UnixFileMode.GroupExecute |
+        UnixFileMode.OtherRead |
+        UnixFileMode.OtherWrite |
+        UnixFileMode.OtherExecute
+        let currentMode = File.GetUnixFileMode(baseDir)
+        if (currentMode & nonOwnerMask) != UnixFileMode.None {
+            File.SetUnixFileMode(baseDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute)
+        }
+        return baseDir
+    }
+
+    private func AcquireInterprocessSocketLock(fullPath string, explicitLockDirectory string?) FileStream {
+        let lockDir = GetTrustedLockDirectory(explicitLockDirectory)
+        let hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(fullPath))
+        let lockName = Convert.ToHexString(hashBytes).ToLowerInvariant()[.. 32] + ".lock"
+        let lockPath = Path.Combine(lockDir, lockName)
+
+        if FileInfo(lockPath).LinkTarget != nil {
+            throw IOException("Refusing to open symlinked socket lock file '$lockPath'")
+        }
+
+        let fsOpts = FileStreamOptions()
+        fsOpts.Mode = FileMode.OpenOrCreate
+        fsOpts.Access = FileAccess.ReadWrite
+        fsOpts.Share = FileShare.None
+        fsOpts.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+
+        try {
+            let fs = FileStream(lockPath, fsOpts)
+            return fs
+        } catch (ex IOException) {
+            throw IOException("Unix domain socket '$fullPath' is already in use", ex)
+        }
     }
 
     // Reads and validates one bounded HTTP/1.1 request from a connected stream.
@@ -606,6 +837,7 @@ public shared class LocalSocketHttpTransport {
         case 401: "Unauthorized"
         case 404: "Not Found"
         case 405: "Method Not Allowed"
+        case 408: "Request Timeout"
         case 411: "Length Required"
         case 413: "Payload Too Large"
         case 422: "Unprocessable Entity"

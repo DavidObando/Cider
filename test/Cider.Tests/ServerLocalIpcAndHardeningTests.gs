@@ -751,4 +751,255 @@ public class ServerLocalIpcAndHardeningTests {
             )
         }
     }
+
+    @Fact
+    public async func UnixDomainSocket_OwnershipLock_SerializesConcurrentStaleReclamation_AndProtectsReplacementInode() {
+        if OperatingSystem.IsWindows() {
+            return
+        }
+
+        let scratchDir = MakeShortScratchDir("own")
+        let sockPath = Path.Combine(scratchDir, "race.sock")
+        let staleTmpPath = Path.Combine(scratchDir, "stale_tmp.sock")
+        try {
+            // 1. Create a genuine stale socket, then race 6 concurrent starters against it.
+            //    Exactly one starter must win; all losers must fail with IOException without unlinking the winner!
+            {
+                using let staleSock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+                staleSock.Bind(UnixDomainSocketEndPoint(staleTmpPath))
+                staleSock.Listen(1)
+                File.Move(staleTmpPath, sockPath, false)
+            }
+            Assert.Equal(UnixPathKind.Socket, LocalSocketHttpTransport.ProbeUnixPathKind(sockPath))
+
+            let starterCount = 6
+            let servers = [starterCount]SystemOneServer
+            let startGate = TaskCompletionSource[bool](TaskCreationOptions.RunContinuationsAsynchronously)
+            let startTasks = [starterCount]Task[bool]
+            for i in 0 ... starterCount {
+                let idx = i
+                servers[idx] = SystemOneServer(DecisionClient(DeterministicLogitBackend(), "jev-1.13.0"), "jev-1.13.0")
+                startTasks[idx] = Task.Run[bool](
+                    async () -> {
+                        await startGate.Task.ConfigureAwait(false)
+                        try {
+                            servers[idx].StartSocket(sockPath)
+                            return true
+                        } catch (IOException) {
+                            return false
+                        }
+                    }
+                )
+            }
+
+            startGate.TrySetResult(true)
+            let outcomes = await Task.WhenAll[bool](startTasks)
+
+            var winnerIdx = -1
+            var winCount = 0
+            for i in 0 ... starterCount {
+                if outcomes[i] {
+                    winnerIdx = i
+                    winCount = winCount + 1
+                }
+            }
+            Assert.Equal(1, winCount)
+            Assert.True(winnerIdx >= 0)
+
+            // Verify the winning server's socket is intact and serving /health cleanly.
+            let winnerInfo = LocalSocketHttpTransport.ProbeUnixPathInfo(sockPath)
+            Assert.Equal(UnixPathKind.Socket, winnerInfo.Kind)
+            Assert.True(winnerInfo.Inode != 0UL)
+            {
+                using let hc = SystemOneHttpBackend.CreateUnixSocketHttpClient(sockPath, 10)
+                using let resp = await hc.GetAsync("http://localhost/health")
+                Assert.Equal(200, int32(resp.StatusCode))
+            }
+
+            // 2. If an external process replaces the path with a different socket inode, stopping the original
+            //    owner must NOT delete the replacement socket!
+            let replacementTmp = Path.Combine(scratchDir, "rep_tmp.sock")
+            using let replacementSock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+            replacementSock.Bind(UnixDomainSocketEndPoint(replacementTmp))
+            replacementSock.Listen(1)
+            let replacementInfoBefore = LocalSocketHttpTransport.ProbeUnixPathInfo(replacementTmp)
+            Assert.NotEqual(winnerInfo.Inode, replacementInfoBefore.Inode)
+            File.Move(replacementTmp, sockPath, true)
+
+            let replacedInfo = LocalSocketHttpTransport.ProbeUnixPathInfo(sockPath)
+            Assert.Equal(replacementInfoBefore.Inode, replacedInfo.Inode)
+
+            // Stopping the original winning server checks (dev, ino) and leaves the replacement untouched.
+            servers[winnerIdx].Stop()
+            let afterStopInfo = LocalSocketHttpTransport.ProbeUnixPathInfo(sockPath)
+            Assert.Equal(UnixPathKind.Socket, afterStopInfo.Kind)
+            Assert.Equal(replacementInfoBefore.DeviceId, afterStopInfo.DeviceId)
+            Assert.Equal(replacementInfoBefore.Inode, afterStopInfo.Inode)
+
+            // 3. Attempting to bind a new server over the live replacement socket fails WITHOUT deleting it.
+            using let challenger = SystemOneServer(
+                DecisionClient(DeterministicLogitBackend(), "jev-1.13.0"),
+                "jev-1.13.0"
+            )
+            Assert.Throws[IOException](() -> challenger.StartSocket(sockPath))
+            let afterChallengeInfo = LocalSocketHttpTransport.ProbeUnixPathInfo(sockPath)
+            Assert.Equal(UnixPathKind.Socket, afterChallengeInfo.Kind)
+            Assert.Equal(replacementInfoBefore.Inode, afterChallengeInfo.Inode)
+
+            for i in 0 ... starterCount {
+                servers[i].Dispose()
+            }
+        } finally {
+            if Directory.Exists(scratchDir) {
+                Directory.Delete(scratchDir, true)
+            }
+        }
+    }
+
+    @Fact
+    public async func LocalSocket_StalledHeaderAndBodyConnections_TimeOutWith408AndReleaseMaxInflightSlots() {
+        if OperatingSystem.IsWindows() {
+            return
+        }
+
+        let scratchDir = MakeShortScratchDir("slo")
+        let sockPath = Path.Combine(scratchDir, "stalled.sock")
+        try {
+            let client = DecisionClient(DeterministicLogitBackend(), "jev-1.13.0")
+            using let server = SystemOneServer(client, "jev-1.13.0")
+            server.MaxInflight = 2
+            server.RequestReadTimeout = TimeSpan.FromMilliseconds(150.0)
+            let boundPath = server.StartSocket(sockPath)
+
+            // Open 2 stalled connections (= MaxInflight):
+            // (a) incomplete HTTP headers (missing \r\n\r\n)
+            // (b) complete headers with incomplete declared Content-Length body
+            using let stalledHeaderSock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+            await stalledHeaderSock.ConnectAsync(UnixDomainSocketEndPoint(boundPath))
+            using let stalledHeaderStream = NetworkStream(stalledHeaderSock, false)
+            let partialHeaders = Encoding.ASCII.GetBytes("GET /health HTTP/1.1\r\nHost: loc")
+            await stalledHeaderStream.WriteAsync(partialHeaders, 0, partialHeaders.Length)
+            await stalledHeaderStream.FlushAsync()
+
+            using let stalledBodySock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+            await stalledBodySock.ConnectAsync(UnixDomainSocketEndPoint(boundPath))
+            using let stalledBodyStream = NetworkStream(stalledBodySock, false)
+            let partialBodyReq = Encoding.ASCII.GetBytes(
+                "POST /v1/systemone HTTP/1.1\r\nHost: localhost\r\nContent-Length: 500\r\n\r\n{\"model\":\"jev"
+            )
+            await stalledBodyStream.WriteAsync(partialBodyReq, 0, partialBodyReq.Length)
+            await stalledBodyStream.FlushAsync()
+
+            // Both stalled connections must time out promptly with HTTP 408 Request Timeout.
+            using let reader1 = StreamReader(stalledHeaderStream, Encoding.UTF8)
+            using let reader2 = StreamReader(stalledBodyStream, Encoding.UTF8)
+            let resp1 = await reader1.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(3.0))
+            let resp2 = await reader2.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(3.0))
+            Assert.StartsWith("HTTP/1.1 408 ", resp1)
+            Assert.Contains("request_timeout", resp1)
+            Assert.StartsWith("HTTP/1.1 408 ", resp2)
+            Assert.Contains("request_timeout", resp2)
+
+            // Wait briefly for finally blocks to decrement CurrentInflight, then verify /health succeeds with 200.
+            let deadline = DateTimeOffset.UtcNow.AddSeconds(2.0)
+            while server.CurrentInflight > 0 && DateTimeOffset.UtcNow < deadline {
+                await Task.Delay(10)
+            }
+            Assert.Equal(0, server.CurrentInflight)
+
+            using let healthyClient = SystemOneHttpBackend.CreateUnixSocketHttpClient(boundPath, 10)
+            using let healthResp = await healthyClient.GetAsync("http://localhost/health")
+            Assert.Equal(200, int32(healthResp.StatusCode))
+
+            server.Stop()
+        } finally {
+            if Directory.Exists(scratchDir) {
+                Directory.Delete(scratchDir, true)
+            }
+        }
+    }
+
+    @Fact
+    public async func DecisionClientOverHttpBackend_MultiPermutationWithTemperatureAndBiases_MatchesInProcessWithin1e9() {
+        // Configure asymmetric per-slot position bias so permutation branches have genuinely different logits.
+        // Calibrating each branch before averaging (true DecisionClient behavior) differs materially from
+        // averaging uncalibrated branch probabilities and calibrating afterward.
+        let backend = DeterministicLogitBackend()
+        backend.SlotPositionBiases = []float64{1.85, -0.95, 0.45}
+        backend.SetQuestionLogits("c", map[string, float64]{"alpha": 2.3, "beta": 1.1, "gamma": -0.4})
+        backend.SetQuestionLabelMass("c", 0.93)
+        backend.SetQuestionLogits("n", map[string, float64]{"true": 1.75, "false": 0.45})
+        backend.SetQuestionLabelMass("n", 0.89)
+
+        let inProcessClient = DecisionClient(backend, "jev-1.13.0")
+        let req = DecisionRequest.Create(
+            "jev-1.13.0",
+            "Multi-permutation calibration parity test.",
+            NamedQuestion("c", Question.ChoiceFromKeys("Pick option", "alpha", "beta", "gamma")),
+            NamedQuestion("n", Question.Noul("Approve?", "Yes", "No"))
+        )
+        req.Options.Permutations = 2
+        req.Options.ChoiceTemperature = 2.4
+        req.Options.ChoiceLabelBiases = []float64{0.75, -0.55, 0.25}
+        req.Options.NoulTemperature = 1.9
+        req.Options.NoulLogitBias = 0.65
+
+        let inProcessResp = inProcessClient.Decide(req)
+
+        using let server = SystemOneServer(inProcessClient, "jev-1.13.0")
+        let port = server.Start(0)
+        try {
+            let httpBackend = SystemOneHttpBackend("http://127.0.0.1:$port/v1/systemone", nil, 15, 0)
+            let remoteClient = DecisionClient(httpBackend, "jev-1.13.0")
+
+            let syncRemoteResp = remoteClient.Decide(req)
+            let asyncRemoteResp = await remoteClient.DecideAsync(req)
+
+            for remote in[]DecisionResponse{syncRemoteResp, asyncRemoteResp} {
+                let expC = inProcessResp.GetAnswer("c")!!
+                let actC = remote.GetAnswer("c")!!
+                Assert.Equal(expC.SelectedChoice, actC.SelectedChoice)
+                Assert.True(
+                    Math.Abs(expC.Confidence - actC.Confidence) < 1e-9,
+                    "Choice confidence drift: expected=${expC.Confidence}, actual=${actC.Confidence}"
+                )
+                Assert.True(
+                    Math.Abs(expC.EntropyConfidence - actC.EntropyConfidence) < 1e-9,
+                    "Choice entropy confidence drift: expected=${expC.EntropyConfidence}, actual=${actC.EntropyConfidence}"
+                )
+                Assert.True(
+                    Math.Abs(expC.TopProbability - actC.TopProbability) < 1e-9,
+                    "Choice top probability drift: expected=${expC.TopProbability}, actual=${actC.TopProbability}"
+                )
+                Assert.True(Math.Abs(expC.LabelMass - actC.LabelMass) < 1e-9)
+                for key in expC.ChoiceOrder {
+                    let ep = expC.ChoiceProbabilities[key]
+                    let ap = actC.ChoiceProbabilities[key]
+                    Assert.True(
+                        Math.Abs(ep - ap) < 1e-9,
+                        "Choice probability drift for '$key': expected=$ep, actual=$ap"
+                    )
+                }
+
+                let expN = inProcessResp.GetAnswer("n")!!
+                let actN = remote.GetAnswer("n")!!
+                Assert.True(
+                    Math.Abs(expN.NoulValue - actN.NoulValue) < 1e-9,
+                    "Noul probability drift: expected=${expN.NoulValue}, actual=${actN.NoulValue}"
+                )
+                Assert.True(
+                    Math.Abs(expN.Confidence - actN.Confidence) < 1e-9,
+                    "Noul confidence drift: expected=${expN.Confidence}, actual=${actN.Confidence}"
+                )
+                Assert.True(
+                    Math.Abs(expN.EntropyConfidence - actN.EntropyConfidence) < 1e-9,
+                    "Noul entropy confidence drift: expected=${expN.EntropyConfidence}, actual=${actN.EntropyConfidence}"
+                )
+                Assert.True(Math.Abs(expN.TopProbability - actN.TopProbability) < 1e-9)
+                Assert.True(Math.Abs(expN.LabelMass - actN.LabelMass) < 1e-9)
+            }
+        } finally {
+            server.Stop()
+        }
+    }
 }

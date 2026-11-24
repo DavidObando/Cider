@@ -80,7 +80,7 @@ public class SystemOneHttpBackend : ILogitBackend {
         return await DecidePassthroughAsyncCore(request, nil, cancellationToken).ConfigureAwait(false)
     }
 
-    private func DecidePassthroughCore(
+    internal func DecidePassthroughCore(
         request DecisionRequest,
         effectiveDeadline DateTimeOffset?,
         cancellationToken CancellationToken
@@ -172,7 +172,7 @@ public class SystemOneHttpBackend : ILogitBackend {
         }
     }
 
-    private async func DecidePassthroughAsyncCore(
+    internal async func DecidePassthroughAsyncCore(
         request DecisionRequest,
         effectiveDeadline DateTimeOffset?,
         cancellationToken CancellationToken
@@ -575,8 +575,7 @@ public class SystemOneHttpBackend : ILogitBackend {
         request DecisionRequest,
         cancellationToken CancellationToken
     ) BatchScoreResult {
-        let wireReq = SystemOneHttpBackend.CloneRequestForScoreBatch(request)
-        let response = DecidePassthroughCore(wireReq, batch.EffectiveDeadline, cancellationToken)
+        let response = DecidePassthroughCore(request, batch.EffectiveDeadline, cancellationToken)
         return SystemOneHttpBackend.ConvertResponseToBatchScore(response, batch)
     }
 
@@ -585,9 +584,8 @@ public class SystemOneHttpBackend : ILogitBackend {
         request DecisionRequest,
         cancellationToken CancellationToken = default(CancellationToken)
     ) BatchScoreResult {
-        let wireReq = SystemOneHttpBackend.CloneRequestForScoreBatch(request)
         let response = await DecidePassthroughAsyncCore(
-            wireReq,
+            request,
             batch.EffectiveDeadline,
             cancellationToken
         ).ConfigureAwait(false)
@@ -695,45 +693,6 @@ public class SystemOneHttpBackend : ILogitBackend {
                 pipe.Dispose()
                 rethrow
             }
-        }
-
-        // Clones a request for ILogitBackend.ScoreBatch while resetting client-side softmax calibration fields
-        // that DecisionClient.BuildAnswer applies after ScoreBatch returns, preventing double-scaling.
-        private func CloneRequestForScoreBatch(request DecisionRequest) DecisionRequest {
-            let src = request.Options
-            let hasClientCalibration = Math.Abs(src.ChoiceTemperature - 1.0) > 1e-12 || Math.Abs(
-                src.ScoreTemperature - 1.0
-            ) > 1e-12 ||
-                Math.Abs(src.NoulTemperature - 1.0) > 1e-12 || Math.Abs(src.NoulLogitBias) > 1e-12 ||
-                src
-                .ChoiceLabelBiases
-                .Length > 0 ||
-                src
-                .ScoreLabelBiases
-                .Length > 0
-            if !hasClientCalibration {
-                return request
-            }
-            let opts = DecisionOptions()
-            opts.MinLabelMass = src.MinLabelMass
-            opts.Permutations = src.Permutations
-            opts.Policy = src.Policy
-            opts.NoulMode = src.NoulMode
-            opts.IncludeRawLogits = src.IncludeRawLogits
-            opts.FenceNonce = src.FenceNonce
-            opts.Timeout = src.Timeout
-            opts.Deadline = src.Deadline
-            opts.StateTruncation = src.StateTruncation
-            opts.StateTruncationHeadRatio = src.StateTruncationHeadRatio
-            opts.StateTruncationMarker = src.StateTruncationMarker
-            opts.MaxContextTokens = src.MaxContextTokens
-
-            let cloned = DecisionRequest()
-            cloned.Model = request.Model
-            cloned.State = request.State
-            cloned.Questions = request.Questions
-            cloned.Options = opts
-            return cloned
         }
 
         public func TryParseStateTooLargeDetails(respText string)(

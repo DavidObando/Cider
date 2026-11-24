@@ -28,6 +28,9 @@ public class SystemOneServer : IDisposable {
     public var MaxInflight int32 = 8
     public var MaxRequestBodyBytes int64 = 1048576L
     public var MaxHeaderBytes int32 = LocalSocketHttpTransport.DefaultMaxHeaderBytes
+    // Finite deadline applied while reading incoming HTTP request headers and body over local IPC
+    // (or loopback TCP body reads) so stalled connections release their MaxInflight admission slots.
+    public var RequestReadTimeout TimeSpan = LocalSocketHttpTransport.DefaultRequestReadTimeout
     // Per-server default cryptographic fence nonce applied when Client.DefaultOptions.FenceNonce is nil.
     public var DefaultFenceNonce string = CanonicalJson.GenerateFenceNonce()
     // Optional default deadline applied to incoming decision requests when no shorter per-request header is sent.
@@ -35,10 +38,9 @@ public class SystemOneServer : IDisposable {
 
     private var currentInflight int32 = 0
     private var listener HttpListener? = nil
-    private var unixSocket Socket? = nil
+    private var boundUnixSocket BoundUnixSocket? = nil
     private var pendingPipe NamedPipeServerStream? = nil
     private var boundSocketPath string? = nil
-    private var ownsUnixSocketFile bool = false
     private var isSocketTransportRunning bool = false
     private var cts CancellationTokenSource? = nil
     private var acceptLoopTask Task? = nil
@@ -123,14 +125,13 @@ public class SystemOneServer : IDisposable {
         }
 
         let fullPath = Path.GetFullPath(socketPath.Trim())
-        let boundSock = LocalSocketHttpTransport.BindUnixSocketSecurely(fullPath)
-        unixSocket = boundSock
+        let ownedSock = LocalSocketHttpTransport.BindUnixSocketWithOwnership(fullPath)
+        boundUnixSocket = ownedSock
         cts = tokenSource
-        boundSocketPath = fullPath
-        ownsUnixSocketFile = true
+        boundSocketPath = ownedSock.FullPath
         isSocketTransportRunning = true
-        acceptLoopTask = Task.Run(() -> RunUnixSocketAcceptLoopAsync(boundSock, tokenSource.Token))
-        return fullPath
+        acceptLoopTask = Task.Run(() -> RunUnixSocketAcceptLoopAsync(ownedSock.Socket, tokenSource.Token))
+        return ownedSock.FullPath
     }
 
     // Stops the active HTTP or local-socket listener and removes any owned Unix socket file cleanly.
@@ -159,14 +160,9 @@ public class SystemOneServer : IDisposable {
             listener = nil
         }
 
-        if let sock = unixSocket {
-            try {
-                sock.Close()
-            } catch (Exception) { }
-            try {
-                sock.Dispose()
-            } catch (Exception) { }
-            unixSocket = nil
+        if let owned = boundUnixSocket {
+            boundUnixSocket = nil
+            owned.CloseAndCleanup()
         }
 
         if let pipe = pendingPipe {
@@ -174,13 +170,6 @@ public class SystemOneServer : IDisposable {
                 pipe.Dispose()
             } catch (Exception) { }
             pendingPipe = nil
-        }
-
-        if ownsUnixSocketFile {
-            if let sp = boundSocketPath {
-                LocalSocketHttpTransport.CleanupUnixSocketFile(sp)
-            }
-            ownsUnixSocketFile = false
         }
 
         boundPort = 0
@@ -633,6 +622,35 @@ public class SystemOneServer : IDisposable {
         await ProcessStreamConnectionAsync(p, serverToken).ConfigureAwait(false)
     }
 
+    private func ResolveEffectiveReadTimeout() TimeSpan {
+        var readTimeout = if RequestReadTimeout > TimeSpan.Zero && RequestReadTimeout != Timeout.InfiniteTimeSpan {
+            RequestReadTimeout
+        } else {
+            LocalSocketHttpTransport.DefaultRequestReadTimeout
+        }
+        if let defTimeout = DefaultRequestTimeout &&
+            defTimeout > TimeSpan.Zero &&
+            defTimeout != Timeout.InfiniteTimeSpan &&
+            defTimeout < readTimeout {
+            readTimeout = defTimeout
+        }
+        return readTimeout
+    }
+
+    private async func WriteStreamResponseBoundedAsync(
+        stream Stream,
+        statusCode int32,
+        headers map[string, string],
+        body string,
+        serverToken CancellationToken,
+        timeout TimeSpan
+    ) {
+        using let writeCts = CancellationTokenSource.CreateLinkedTokenSource(serverToken)
+        writeCts.CancelAfter(timeout)
+        await LocalSocketHttpTransport.WriteHttpResponseAsync(stream, statusCode, headers, body, writeCts.Token)
+            .ConfigureAwait(false)
+    }
+
     // Serves one bounded HTTP/1.1 request over a local IPC stream (Unix socket or Windows named pipe).
     internal async func ProcessStreamConnectionAsync(stream Stream, serverToken CancellationToken) {
         let inflight = Interlocked.Increment(ref currentInflight)
@@ -643,64 +661,92 @@ public class SystemOneServer : IDisposable {
             } else {
                 1048576L
             }
+            let effectiveReadTimeout = ResolveEffectiveReadTimeout()
 
             if inflight > MaxInflight {
                 headers["Retry-After"] = "1"
-                await LocalSocketHttpTransport.WriteHttpResponseAsync(
+                await WriteStreamResponseBoundedAsync(
                     stream,
                     529,
                     headers,
                     "{\"error\": \"Server overloaded\"}",
-                    serverToken
-                )
-                    .ConfigureAwait(false)
+                    serverToken,
+                    effectiveReadTimeout
+                ).ConfigureAwait(false)
                 return
             }
 
-            let readRes = await LocalSocketHttpTransport.TryReadHttpRequestAsync(
-                stream,
-                maxBytes,
-                MaxHeaderBytes,
-                serverToken
-            )
-                .ConfigureAwait(false)
+            var readRes StreamHttpReadResult
+            {
+                using let readCts = CancellationTokenSource.CreateLinkedTokenSource(serverToken)
+                readCts.CancelAfter(effectiveReadTimeout)
+                try {
+                    readRes = await LocalSocketHttpTransport.TryReadHttpRequestAsync(
+                        stream,
+                        maxBytes,
+                        MaxHeaderBytes,
+                        readCts.Token
+                    )
+                        .ConfigureAwait(false)
+                } catch (OperationCanceledException) {
+                    if !serverToken.IsCancellationRequested {
+                        let shortWriteTimeout = if effectiveReadTimeout < TimeSpan.FromMilliseconds(500.0) {
+                            effectiveReadTimeout
+                        } else {
+                            TimeSpan.FromMilliseconds(500.0)
+                        }
+                        try {
+                            await WriteStreamResponseBoundedAsync(
+                                stream,
+                                408,
+                                headers,
+                                "{\"error\":\"Request read timed out\",\"code\":\"request_timeout\"}",
+                                serverToken,
+                                shortWriteTimeout
+                            ).ConfigureAwait(false)
+                        } catch (Exception) { }
+                    }
+                    return
+                }
+            }
+
             if readRes.IsEof {
                 return
             }
             if readRes.ErrorStatusCode != 0 {
-                await LocalSocketHttpTransport.WriteHttpResponseAsync(
+                await WriteStreamResponseBoundedAsync(
                     stream,
                     readRes.ErrorStatusCode,
                     headers,
                     readRes.ErrorBody,
-                    serverToken
-                )
-                    .ConfigureAwait(false)
+                    serverToken,
+                    effectiveReadTimeout
+                ).ConfigureAwait(false)
                 return
             }
 
             if !SystemOneServer.IsAuthorizedBearerHeader(readRes.AuthorizationHeader, ApiKey) {
-                await LocalSocketHttpTransport.WriteHttpResponseAsync(
+                await WriteStreamResponseBoundedAsync(
                     stream,
                     401,
                     headers,
                     "{\"error\": \"Unauthorized\"}",
-                    serverToken
-                )
-                    .ConfigureAwait(false)
+                    serverToken,
+                    effectiveReadTimeout
+                ).ConfigureAwait(false)
                 return
             }
 
             let (timeoutValid, requestTimeout, timeoutErrorJson) = TryParseTimeoutHeader(readRes.TimeoutHeader)
             if !timeoutValid {
-                await LocalSocketHttpTransport.WriteHttpResponseAsync(
+                await WriteStreamResponseBoundedAsync(
                     stream,
                     400,
                     headers,
                     timeoutErrorJson,
-                    serverToken
-                )
-                    .ConfigureAwait(false)
+                    serverToken,
+                    effectiveReadTimeout
+                ).ConfigureAwait(false)
                 return
             }
 
@@ -712,14 +758,14 @@ public class SystemOneServer : IDisposable {
                 serverToken,
                 requestTimeout
             ).ConfigureAwait(false)
-            await LocalSocketHttpTransport.WriteHttpResponseAsync(
+            await WriteStreamResponseBoundedAsync(
                 stream,
                 httpResult.StatusCode,
                 httpResult.Headers,
                 httpResult.ResponseBody,
-                serverToken
-            )
-                .ConfigureAwait(false)
+                serverToken,
+                effectiveReadTimeout
+            ).ConfigureAwait(false)
         } catch (Exception) {
             // Connection closed, timed out, or broken peer; nothing further to write.
 
@@ -794,12 +840,35 @@ public class SystemOneServer : IDisposable {
 
             var bodyText = ""
             if req.HasEntityBody {
-                let (tooLarge, readBody) = ReadBoundedRequestBody(req.InputStream, maxBytes)
-                if tooLarge {
-                    WriteHttpResponse(ctx.Response, 413, headers, "{\"error\":\"Request payload too large\"}")
+                let effectiveReadTimeout = ResolveEffectiveReadTimeout()
+                using let readCts = CancellationTokenSource.CreateLinkedTokenSource(serverToken)
+                readCts.CancelAfter(effectiveReadTimeout)
+                try {
+                    let (tooLarge, readBody) = await ReadBoundedRequestBodyAsync(
+                        req.InputStream,
+                        maxBytes,
+                        readCts.Token
+                    ).ConfigureAwait(false)
+                    if tooLarge {
+                        WriteHttpResponse(ctx.Response, 413, headers, "{\"error\":\"Request payload too large\"}")
+                        return
+                    }
+                    bodyText = readBody
+                } catch (OperationCanceledException) {
+                    if !serverToken.IsCancellationRequested {
+                        WriteHttpResponse(
+                            ctx.Response,
+                            408,
+                            headers,
+                            "{\"error\":\"Request read timed out\",\"code\":\"request_timeout\"}"
+                        )
+                    } else {
+                        try {
+                            ctx.Response.Abort()
+                        } catch (Exception) { }
+                    }
                     return
                 }
-                bodyText = readBody
             }
 
             let httpResult = await DispatchAdmittedRequestAsync(
@@ -820,7 +889,10 @@ public class SystemOneServer : IDisposable {
         }
     }
 
-    private func ReadBoundedRequestBody(stream Stream, maxBytes int64)(tooLarge bool, body string) {
+    private async func ReadBoundedRequestBodyAsync(stream Stream, maxBytes int64, cancellationToken CancellationToken)(
+        tooLarge bool,
+        body string
+    ) {
         let limit = if maxBytes > 0L && maxBytes <= 67108864L {
             int32(maxBytes)
         } else {
@@ -830,7 +902,7 @@ public class SystemOneServer : IDisposable {
         let buf = [8192]uint8
         var totalRead = 0
         while true {
-            let n = stream.Read(buf, 0, buf.Length)
+            let n = await stream.ReadAsync(buf, 0, buf.Length, cancellationToken).ConfigureAwait(false)
             if n <= 0 {
                 break
             }
@@ -1930,11 +2002,10 @@ public class SystemOneServer : IDisposable {
         }
 
         private func FormatJsonNumber(value float64) string {
-            if Double.IsNaN(value) || Double.IsInfinity(value) {
+            if Double.IsNaN(value) || Double.IsInfinity(value) || value == 0.0 {
                 return "0"
             }
-            let rounded = Math.Round(value, 6)
-            return rounded.ToString("G", CultureInfo.InvariantCulture)
+            return value.ToString("G15", CultureInfo.InvariantCulture)
         }
 
         private func CloneOptions(src DecisionOptions?) DecisionOptions {
