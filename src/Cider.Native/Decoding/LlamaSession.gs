@@ -123,9 +123,13 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             nil
         }
 
-        if !LlamaCppInterop.IsAvailable(isExplicit, options.NativeLibraryPath) {
+        try {
+            if !LlamaCppInterop.IsAvailable(isExplicit, options.NativeLibraryPath) {
+                throw InvalidOperationException("libllama native library is not available on this machine")
+            }
+        } catch (Exception) {
             scopeReg?.Dispose()
-            throw InvalidOperationException("libllama native library is not available on this machine")
+            rethrow
         }
 
         modelPath = validPath
@@ -180,15 +184,29 @@ public class LlamaSession : IDecodingEngine, IDisposable {
         } else {
             0
         }
-        memPtr = LlamaCppInterop.llama_get_memory(createdCtx)
-        this.nCtx = int32(LlamaCppInterop.llama_n_ctx(createdCtx))
-        vocabulary = LlamaVocabulary(LlamaCppInterop.llama_model_get_vocab(loadedModel))
-        nVocab = vocabulary.Count
-        recurrent = LlamaCppInterop.llama_model_is_hybrid(loadedModel) != uint8(0) ||
-            LlamaCppInterop.llama_model_is_recurrent(loadedModel) != uint8(0)
-        logits = [nVocab]float32
-        batch = LlamaCppInterop.llama_batch_init(batchSize, 0, 1)
-        logRegistration = scopeReg
+        try {
+            memPtr = LlamaCppInterop.llama_get_memory(createdCtx)
+            this.nCtx = int32(LlamaCppInterop.llama_n_ctx(createdCtx))
+            vocabulary = LlamaVocabulary(LlamaCppInterop.llama_model_get_vocab(loadedModel))
+            nVocab = vocabulary.Count
+            recurrent = LlamaCppInterop.llama_model_is_hybrid(loadedModel) != uint8(0) ||
+                LlamaCppInterop.llama_model_is_recurrent(loadedModel) != uint8(0)
+            logits = [nVocab]float32
+            batch = LlamaCppInterop.llama_batch_init(batchSize, 0, 1)
+            logRegistration = scopeReg
+        } catch (Exception) {
+            if createdCtx != IntPtr.Zero {
+                LlamaCppInterop.llama_free(createdCtx)
+            }
+            if loadedModel != IntPtr.Zero {
+                LlamaCppInterop.llama_model_free(loadedModel)
+            }
+            ctxPtr = IntPtr.Zero
+            modelPtr = IntPtr.Zero
+            memPtr = IntPtr.Zero
+            scopeReg?.Dispose()
+            rethrow
+        }
     }
 
     shared {

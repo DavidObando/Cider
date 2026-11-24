@@ -591,4 +591,203 @@ public class ExplicitConfigAndLoggingTests {
             Environment.SetEnvironmentVariable("GGML_BACKEND_PATH", prev)
         }
     }
+
+    @Fact
+    public func ExplicitLibraryLoadFailure_ThrowsBeforePInvoke_WithoutAmbientFallback() {
+        let prevLib = Environment.GetEnvironmentVariable("CIDER_LLAMA_LIB")
+        let prevLogger = LlamaRuntime.Logger
+        let prevSuppress = LlamaLogDispatcher.GetGlobalSuppressStderr()
+        try {
+            // Even when CIDER_LLAMA_LIB is set in the environment, an explicit load failure must throw
+            // DllNotFoundException before any P/Invoke rather than falling back via DllImportResolver.
+            Environment.SetEnvironmentVariable("CIDER_LLAMA_LIB", "/ambient/should-never-be-loaded/libllama.so")
+            let missingPath = Path.Combine(
+                AppContext.BaseDirectory,
+                "nonexistent-explicit-lib-" + Guid.NewGuid().ToString("N"),
+                "libllama.so"
+            )
+
+            let ex1 = Assert.Throws[DllNotFoundException](
+                () -> LlamaCppInterop.RequireLoadedHandle(IntPtr.Zero, true, missingPath)
+            )
+            Assert.Contains("Explicit configuration failed to load libllama", ex1.Message)
+
+            let ex2 = Assert.Throws[DllNotFoundException](
+                () -> LlamaCppInterop.RequireLoadedHandle(IntPtr.Zero, true, nil)
+            )
+            Assert.Contains("bundled application runtime directories", ex2.Message)
+
+            Assert.Throws[DllNotFoundException](
+                () -> LlamaCppInterop.EnsureBackendInitialized(
+                    explicitConfiguration: true,
+                    explicitLibraryPath: missingPath,
+                    suppressStderr: true
+                )
+            )
+
+            let logger = RecordingCiderLogger()
+            Assert.Throws[DllNotFoundException](
+                () -> LlamaRuntime.Initialize(
+                    explicitConfiguration: true,
+                    logger: logger,
+                    nativeLibraryPath: missingPath
+                )
+            )
+            // Failed LlamaRuntime.Initialize must roll back global logger and suppression state cleanly.
+            Assert.Equal(prevLogger, LlamaRuntime.Logger)
+            Assert.Equal(prevSuppress, LlamaLogDispatcher.GetGlobalSuppressStderr())
+        } finally {
+            LlamaLogDispatcher.SetGlobalSuppressStderr(prevSuppress)
+            LlamaRuntime.SetLogger(prevLogger)
+            Environment.SetEnvironmentVariable("CIDER_LLAMA_LIB", prevLib)
+        }
+    }
+
+    @Fact
+    public func NativeLogHookReconciliation_ConcurrentRegisterAndDispose_NeverLosesActiveHook() {
+        let prevLogger = LlamaRuntime.Logger
+        let prevSuppress = LlamaLogDispatcher.GetGlobalSuppressStderr()
+        try {
+            LlamaRuntime.SetLogger(nil)
+            LlamaLogDispatcher.SetGlobalSuppressStderr(false)
+
+            // 1. Deterministic serialization check: even when an older reconciler runs AFTER a new scope
+            // is registered, ReconcileNativeHook rechecks live dispatcher state and keeps the hook active.
+            var lastAppliedState = false
+            let activeLogger = RecordingCiderLogger()
+            let transientScope = LlamaLogDispatcher.RegisterScope(RecordingCiderLogger(), true)
+            let activeScope = LlamaLogDispatcher.RegisterScope(activeLogger, true)
+            try {
+                transientScope.Dispose()
+                LlamaLogDispatcher.ReconcileNativeHook(
+                    false,
+                    needHook -> {
+                        lastAppliedState = needHook
+                    }
+                )
+                Assert.True(lastAppliedState)
+                Assert.True(LlamaLogDispatcher.ShouldSuppressStderr)
+                if LlamaCppInterop.IsLoaded {
+                    Assert.True(LlamaCppInterop.IsNativeLogHookInstalled)
+                }
+
+                // 2. Multi-threaded stress: concurrent workers churning scopes cannot uninstall the hook
+                // while activeScope remains registered.
+                let workerCount = 4
+                let tasks = [workerCount]Task
+                for w in 0 ... workerCount {
+                    tasks[w] = Task.Run(
+                        () -> {
+                            for iter in 0 ... 75 {
+                                using let tmp = LlamaLogDispatcher.RegisterScope(NullCiderLogger.Instance, true)
+                                Assert.True(LlamaLogDispatcher.ShouldSuppressStderr)
+                            }
+                        }
+                    )
+                }
+                Task.WaitAll(tasks)
+
+                Assert.True(LlamaLogDispatcher.ShouldSuppressStderr)
+                if LlamaCppInterop.IsLoaded {
+                    Assert.True(LlamaCppInterop.IsNativeLogHookInstalled)
+                }
+                LlamaLogDispatcher.HandleNativeLog(LlamaCppInterop.GGML_LOG_LEVEL_INFO, "still hooked\n")
+                let entries = activeLogger.Snapshot()
+                Assert.True(entries.Length >= 1)
+                Assert.Equal("still hooked", entries[entries.Length - 1].Message)
+            } finally {
+                activeScope.Dispose()
+            }
+
+            Assert.Equal(0, LlamaLogDispatcher.ScopedRegistrationCount)
+            if LlamaCppInterop.IsLoaded && !prevSuppress && prevLogger == nil {
+                Assert.False(LlamaCppInterop.IsNativeLogHookInstalled)
+            }
+        } finally {
+            LlamaLogDispatcher.SetGlobalSuppressStderr(prevSuppress)
+            LlamaRuntime.SetLogger(prevLogger)
+        }
+    }
+
+    @Fact
+    public func ExplicitConfiguration_IsConstructorOnly_OnRuntimeInstances_AndMutableOnOptions() {
+        let httpField = typeof(SystemOneHttpBackend).GetField("ExplicitConfiguration")
+        Assert.NotNull(httpField)
+        Assert.True(httpField!!.IsInitOnly)
+
+        let ollamaField = typeof(OllamaRawBackend).GetField("ExplicitConfiguration")
+        Assert.NotNull(ollamaField)
+        Assert.True(ollamaField!!.IsInitOnly)
+
+        let clientField = typeof(DecisionClient).GetField("ExplicitConfiguration")
+        Assert.NotNull(clientField)
+        Assert.True(clientField!!.IsInitOnly)
+
+        // Option DTOs remain mutable so callers can populate fields before constructing instances.
+        let httpOptsField = typeof(SystemOneHttpBackendOptions).GetField("ExplicitConfiguration")
+        Assert.NotNull(httpOptsField)
+        Assert.False(httpOptsField!!.IsInitOnly)
+
+        let deviceOptsField = typeof(LlamaDeviceOptions).GetField("ExplicitConfiguration")
+        Assert.NotNull(deviceOptsField)
+        Assert.False(deviceOptsField!!.IsInitOnly)
+
+        let defaultHttp = SystemOneHttpBackend()
+        Assert.False(defaultHttp.ExplicitConfiguration)
+        let defaultOllama = OllamaRawBackend()
+        Assert.False(defaultOllama.ExplicitConfiguration)
+        let defaultClient = DecisionClient(DeterministicLogitBackend())
+        Assert.False(defaultClient.ExplicitConfiguration)
+    }
+
+    @Fact
+    public func NativeBackends_DisposeLogRegistration_WhenIsAvailableThrowsOrReturnsFalse() {
+        let tempModelFile = Path.Combine(
+            AppContext.BaseDirectory,
+            "explicit-rel-lib-test-" + Guid.NewGuid().ToString("N") + ".gguf"
+        )
+        File.WriteAllBytes(tempModelFile, []uint8{0x47, 0x47, 0x55, 0x46})
+        let prevLogger = LlamaRuntime.Logger
+        let prevSuppress = LlamaLogDispatcher.GetGlobalSuppressStderr()
+        try {
+            LlamaRuntime.SetLogger(nil)
+            LlamaLogDispatcher.SetGlobalSuppressStderr(false)
+            let beforeCount = LlamaLogDispatcher.ScopedRegistrationCount
+            let beforeSuppress = LlamaLogDispatcher.ShouldSuppressStderr
+
+            // Relative NativeLibraryPath causes IsAvailable to throw ArgumentException after RegisterScope.
+            let relOpts = LlamaDeviceOptions.ExplicitCpu(RecordingCiderLogger())
+            relOpts.NativeLibraryPath = "relative/libllama.so"
+
+            Assert.Throws[ArgumentException](() -> LlamaCppBackend(tempModelFile, device: relOpts))
+            Assert.Equal(beforeCount, LlamaLogDispatcher.ScopedRegistrationCount)
+            Assert.Equal(beforeSuppress, LlamaLogDispatcher.ShouldSuppressStderr)
+
+            Assert.Throws[ArgumentException](() -> LlamaSession(tempModelFile, device: relOpts))
+            Assert.Equal(beforeCount, LlamaLogDispatcher.ScopedRegistrationCount)
+            Assert.Equal(beforeSuppress, LlamaLogDispatcher.ShouldSuppressStderr)
+
+            // Missing absolute NativeLibraryPath causes IsAvailable to return false and throw InvalidOperationException.
+            let missingOpts = LlamaDeviceOptions.ExplicitCpu(RecordingCiderLogger())
+            missingOpts.NativeLibraryPath = Path.Combine(
+                AppContext.BaseDirectory,
+                "missing-dir-" + Guid.NewGuid().ToString("N"),
+                "libllama.so"
+            )
+
+            Assert.Throws[InvalidOperationException](() -> LlamaCppBackend(tempModelFile, device: missingOpts))
+            Assert.Equal(beforeCount, LlamaLogDispatcher.ScopedRegistrationCount)
+            Assert.Equal(beforeSuppress, LlamaLogDispatcher.ShouldSuppressStderr)
+
+            Assert.Throws[InvalidOperationException](() -> LlamaSession(tempModelFile, device: missingOpts))
+            Assert.Equal(beforeCount, LlamaLogDispatcher.ScopedRegistrationCount)
+            Assert.Equal(beforeSuppress, LlamaLogDispatcher.ShouldSuppressStderr)
+        } finally {
+            LlamaLogDispatcher.SetGlobalSuppressStderr(prevSuppress)
+            LlamaRuntime.SetLogger(prevLogger)
+            if File.Exists(tempModelFile) {
+                File.Delete(tempModelFile)
+            }
+        }
+    }
 }

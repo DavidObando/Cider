@@ -13,7 +13,7 @@ public class DecisionClient {
     private let backend ILogitBackend
     public var DefaultModel string = "jev-latest"
     public var DefaultOptions DecisionOptions = DecisionOptions()
-    public var ExplicitConfiguration bool = false
+    public let ExplicitConfiguration bool
     public var Logger ICiderLogger? = nil
 
     public init(

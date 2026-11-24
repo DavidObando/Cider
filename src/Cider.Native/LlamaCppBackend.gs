@@ -152,9 +152,13 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             nil
         }
 
-        if !LlamaCppInterop.IsAvailable(isExplicit, options.NativeLibraryPath) {
+        try {
+            if !LlamaCppInterop.IsAvailable(isExplicit, options.NativeLibraryPath) {
+                throw InvalidOperationException("libllama native library is not available on this machine")
+            }
+        } catch (Exception) {
             scopeReg?.Dispose()
-            throw InvalidOperationException("libllama native library is not available on this machine")
+            rethrow
         }
 
         modelPath = validPath
@@ -180,6 +184,7 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             requestedBatch
         }
 
+        var baseContextParams LlamaContextParams
         try {
             LlamaCppInterop.EnsureBackendInitialized(
                 isExplicit,
@@ -187,12 +192,12 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
                 options.ExtraBackendPaths,
                 isExplicit || effectiveLogger != nil
             )
+            baseContextParams = LlamaCppInterop.llama_context_default_params()
         } catch (Exception) {
             scopeReg?.Dispose()
             rethrow
         }
 
-        let baseContextParams = LlamaCppInterop.llama_context_default_params()
         let abortControls = [maxConcurrency]SlotAbortControl
         let contextParamsPerSlot = [maxConcurrency]LlamaContextParams
         var allocatedAbortControls = 0

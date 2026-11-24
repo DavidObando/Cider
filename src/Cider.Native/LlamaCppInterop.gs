@@ -144,6 +144,7 @@ public shared class LlamaCppInterop {
 
     private let syncLock object = Object()
     private var cachedHandle nint = IntPtr.Zero
+    private var cachedLibraryPath string = ""
     private var backendInitialized bool = false
     private var nativeLogHookInstalled bool = false
     private var cachedGgmlHandle nint = IntPtr.Zero
@@ -157,6 +158,15 @@ public shared class LlamaCppInterop {
 
     // True once libllama has been loaded into the current process.
     public prop IsLoaded bool -> cachedHandle != IntPtr.Zero
+
+    // True while the native llama_log_set / ggml_log_set hook is installed.
+    internal prop IsNativeLogHookInstalled bool {
+        get {
+            lock syncLock {
+                return nativeLogHookInstalled
+            }
+        }
+    }
 
     private func EnsureNativeLogCallbackRooted() nint {
         if nativeLogCallbackPtr != IntPtr.Zero {
@@ -263,22 +273,50 @@ public shared class LlamaCppInterop {
                         "nativeLibraryPath"
                     )
                 }
+                if !File.Exists(libPath) {
+                    return IntPtr.Zero
+                }
             }
         }
 
         if cachedHandle != IntPtr.Zero {
+            if explicitConfiguration {
+                if let libPath = explicitLibraryPath && libPath.Length > 0 {
+                    let fullRequested = Path.GetFullPath(libPath)
+                    if cachedLibraryPath.Length > 0 && !String.Equals(
+                        cachedLibraryPath,
+                        fullRequested,
+                        StringComparison.OrdinalIgnoreCase
+                    ) {
+                        return IntPtr.Zero
+                    }
+                }
+            }
             return cachedHandle
         }
 
         lock syncLock {
             if cachedHandle != IntPtr.Zero {
+                if explicitConfiguration {
+                    if let libPath = explicitLibraryPath && libPath.Length > 0 {
+                        let fullRequested = Path.GetFullPath(libPath)
+                        if cachedLibraryPath.Length > 0 && !String.Equals(
+                            cachedLibraryPath,
+                            fullRequested,
+                            StringComparison.OrdinalIgnoreCase
+                        ) {
+                            return IntPtr.Zero
+                        }
+                    }
+                }
                 return cachedHandle
             }
 
             if let explicitLib = explicitLibraryPath && explicitLib.Length > 0 {
                 if NativeLibrary.TryLoad(explicitLib, out let explicitHandle) && explicitHandle != IntPtr.Zero {
                     cachedHandle = explicitHandle
-                    nativeDir = Path.GetDirectoryName(Path.GetFullPath(explicitLib)) ?? ""
+                    cachedLibraryPath = Path.GetFullPath(explicitLib)
+                    nativeDir = Path.GetDirectoryName(cachedLibraryPath) ?? ""
                     return cachedHandle
                 }
                 return IntPtr.Zero
@@ -289,7 +327,8 @@ public shared class LlamaCppInterop {
                 if let customLib = envOverride && customLib.Length > 0 {
                     if NativeLibrary.TryLoad(customLib, out let customHandle) && customHandle != IntPtr.Zero {
                         cachedHandle = customHandle
-                        nativeDir = Path.GetDirectoryName(Path.GetFullPath(customLib)) ?? ""
+                        cachedLibraryPath = Path.GetFullPath(customLib)
+                        nativeDir = Path.GetDirectoryName(cachedLibraryPath) ?? ""
                         return cachedHandle
                     }
                 }
@@ -661,6 +700,7 @@ public shared class LlamaCppInterop {
             let fullPath = Path.Combine(dir, libName)
             if File.Exists(fullPath) {
                 if NativeLibrary.TryLoad(fullPath, out let handle) && handle != IntPtr.Zero {
+                    cachedLibraryPath = Path.GetFullPath(fullPath)
                     nativeDir = dir
                     return handle
                 }
@@ -711,7 +751,9 @@ public shared class LlamaCppInterop {
     }
 
     // Ensures llama_backend_init() has been called once in the current process.
-    // Installs the native log callback BEFORE loading ggml backends or calling llama_backend_init
+    // Throws before any P/Invoke when libllama cannot be loaded (preventing the parameterless
+    // DllImportResolver from falling back to ambient CIDER_LLAMA_LIB / NuGet / system paths), and
+    // installs the native log callback BEFORE loading ggml backends or calling llama_backend_init
     // whenever a logger is attached or explicit/stderr-suppressed mode is requested.
     public func EnsureBackendInitialized(
         explicitConfiguration bool = false,
@@ -720,10 +762,9 @@ public shared class LlamaCppInterop {
         suppressStderr bool = false
     ) {
         EnsureResolver()
-        TryLoadLlamaLibrary(explicitConfiguration, explicitLibraryPath)
-        if suppressStderr || explicitConfiguration || LlamaLogDispatcher.ShouldSuppressStderr {
-            InstallNativeLogHook()
-        }
+        let handle = TryLoadLlamaLibrary(explicitConfiguration, explicitLibraryPath)
+        RequireLoadedHandle(handle, explicitConfiguration, explicitLibraryPath)
+        LlamaLogDispatcher.ReconcileNativeHook(suppressStderr || explicitConfiguration)
         lock syncLock {
             if !backendInitialized {
                 LoadGgmlBackends(explicitConfiguration)
@@ -732,6 +773,23 @@ public shared class LlamaCppInterop {
             }
             LoadExtraGgmlBackends(extraBackendPaths)
         }
+    }
+
+    internal func RequireLoadedHandle(handle nint, explicitConfiguration bool, explicitLibraryPath string?) {
+        if handle != IntPtr.Zero {
+            return
+        }
+        if explicitConfiguration {
+            let target = if let p = explicitLibraryPath && p.Length > 0 {
+                " at explicit path '$p'"
+            } else {
+                " from bundled application runtime directories"
+            }
+            throw DllNotFoundException(
+                "Explicit configuration failed to load libllama$target (ambient CIDER_LLAMA_LIB, NuGet cache, and system library search are disabled)."
+            )
+        }
+        throw DllNotFoundException("libllama native library is not available on this machine")
     }
 
     // C bool returns are declared as uint8 (compare with 0): G# 0.5.698 does not emit

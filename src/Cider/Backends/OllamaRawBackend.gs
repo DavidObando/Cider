@@ -20,7 +20,7 @@ public class OllamaRawBackend : ILogitBackend {
     public var MaxConcurrency int32 = 4
     public var MaxRetries int32 = 2
     public var RetryBaseDelayMs int32 = 50
-    public var ExplicitConfiguration bool = false
+    public let ExplicitConfiguration bool
     public var Logger ICiderLogger? = nil
 
     public init(

@@ -336,19 +336,31 @@ public shared class LlamaRuntime {
         nativeLibraryPath string? = nil,
         extraBackendPaths[]?string = nil
     ) {
+        let prevLogger = LlamaLogDispatcher.GetGlobalLogger()
+        let prevSuppress = LlamaLogDispatcher.GetGlobalSuppressStderr()
         if let sink = logger {
             LlamaLogDispatcher.SetGlobalLogger(sink)
         }
         if explicitConfiguration {
             LlamaLogDispatcher.SetGlobalSuppressStderr(true)
         }
-        LlamaCppInterop.EnsureBackendInitialized(
-            explicitConfiguration,
-            nativeLibraryPath,
-            extraBackendPaths,
-            explicitConfiguration || logger != nil
-        )
-        LlamaLogDispatcher.FlushNativeLogs()
+        try {
+            LlamaCppInterop.EnsureBackendInitialized(
+                explicitConfiguration,
+                nativeLibraryPath,
+                extraBackendPaths,
+                explicitConfiguration || logger != nil
+            )
+            LlamaLogDispatcher.FlushNativeLogs()
+        } catch (Exception) {
+            if explicitConfiguration {
+                LlamaLogDispatcher.SetGlobalSuppressStderr(prevSuppress)
+            }
+            if logger != nil {
+                LlamaLogDispatcher.SetGlobalLogger(prevLogger)
+            }
+            rethrow
+        }
     }
 
     public func BackendLabel(backendName string) string {

@@ -37,7 +37,7 @@ public class SystemOneHttpBackend : ILogitBackend {
     public var ApiKey string? = nil
     public var MaxRetries int32 = 2
     public var RetryBaseDelayMs int32 = 50
-    public var ExplicitConfiguration bool = false
+    public let ExplicitConfiguration bool
     public var Logger ICiderLogger? = nil
 
     public init(

@@ -32,7 +32,11 @@ internal class LlamaLogRegistration : IDisposable {
 // Thread-safe dispatcher bridging native llama.cpp/ggml log callbacks and Cider.Native diagnostics
 // to ICiderLogger sinks while guaranteeing zero stderr output whenever a logger is attached or
 // ExplicitConfiguration is active.
+//
+// Strict lock hierarchy (no cycles): hookReconcileLock -> LlamaCppInterop.syncLock -> stateLock.
+// stateLock is ALWAYS a leaf lock: it is never held while invoking user callbacks or LlamaCppInterop.
 internal shared class LlamaLogDispatcher {
+    private let hookReconcileLock object = Object()
     private let stateLock object = Object()
     private var globalLogger ICiderLogger? = nil
     private var globalSuppressStderr bool = false
@@ -40,6 +44,14 @@ internal shared class LlamaLogDispatcher {
     private let scopedRegistrations List[LlamaLogRegistration] = List[LlamaLogRegistration]()
     private let contBuffer StringBuilder = StringBuilder(256)
     private var contLevel CiderLogLevel = CiderLogLevel.Info
+
+    internal prop ScopedRegistrationCount int32 {
+        get {
+            lock stateLock {
+                return scopedRegistrations.Count
+            }
+        }
+    }
 
     public prop HasActiveLogger bool {
         get {
@@ -79,52 +91,50 @@ internal shared class LlamaLogDispatcher {
         }
     }
 
+    internal func GetGlobalSuppressStderr() bool {
+        lock stateLock {
+            return globalSuppressStderr
+        }
+    }
+
     public func SetGlobalLogger(logger ICiderLogger?) {
         FlushNativeLogs()
-        var needHook = false
         lock stateLock {
             globalLogger = logger
-            needHook = ShouldSuppressStderrUnsafe()
         }
-        SyncNativeHook(needHook)
+        ReconcileNativeHook()
     }
 
     public func SetGlobalSuppressStderr(suppress bool) {
         FlushNativeLogs()
-        var needHook = false
         lock stateLock {
             globalSuppressStderr = suppress
-            needHook = ShouldSuppressStderrUnsafe()
         }
-        SyncNativeHook(needHook)
+        ReconcileNativeHook()
     }
 
     public func RegisterScope(logger ICiderLogger?, suppressStderr bool) LlamaLogRegistration {
         let reg = LlamaLogRegistration(logger, suppressStderr)
-        var needHook = false
         lock stateLock {
             scopedRegistrations.Add(reg)
             if suppressStderr {
                 scopedSuppressStderrCount = scopedSuppressStderrCount + 1
             }
-            needHook = ShouldSuppressStderrUnsafe()
         }
-        SyncNativeHook(needHook)
+        ReconcileNativeHook()
         return reg
     }
 
     internal func UnregisterScope(reg LlamaLogRegistration) {
         FlushNativeLogs()
-        var needHook = false
         lock stateLock {
             if scopedRegistrations.Remove(reg) {
                 if reg.SuppressStderr && scopedSuppressStderrCount > 0 {
                     scopedSuppressStderrCount = scopedSuppressStderrCount - 1
                 }
             }
-            needHook = ShouldSuppressStderrUnsafe()
         }
-        SyncNativeHook(needHook)
+        ReconcileNativeHook()
     }
 
     private func ShouldSuppressStderrUnsafe() bool {
@@ -139,14 +149,29 @@ internal shared class LlamaLogDispatcher {
         return false
     }
 
-    private func SyncNativeHook(needHook bool) {
-        if !LlamaCppInterop.IsLoaded {
-            return
-        }
-        if needHook {
-            LlamaCppInterop.InstallNativeLogHook()
-        } else {
-            LlamaCppInterop.UninstallNativeLogHook()
+    // Serializes native hook reconciliation and rechecks current dispatcher state under
+    // hookReconcileLock (releasing stateLock before calling LlamaCppInterop) so a concurrent
+    // scope removal can never uninstall the hook after another thread registers an active sink.
+    internal func ReconcileNativeHook(forceInstall bool = false, hookApply((bool) -> void)? = nil) {
+        lock hookReconcileLock {
+            var needHook = forceInstall
+            if !needHook {
+                lock stateLock {
+                    needHook = ShouldSuppressStderrUnsafe()
+                }
+            }
+            if let apply = hookApply {
+                apply(needHook)
+                return
+            }
+            if !LlamaCppInterop.IsLoaded {
+                return
+            }
+            if needHook {
+                LlamaCppInterop.InstallNativeLogHook()
+            } else {
+                LlamaCppInterop.UninstallNativeLogHook()
+            }
         }
     }
 
