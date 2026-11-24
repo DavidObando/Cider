@@ -26,12 +26,20 @@ public class SystemOneHttpBackend : ILogitBackend {
         maxRetries int32 = 2
     ) {
         let client = HttpClient()
-        let timeoutSec = if timeoutSeconds > 0 { timeoutSeconds } else { 60 }
+        let timeoutSec = if timeoutSeconds > 0 {
+            timeoutSeconds
+        } else {
+            60
+        }
         client.Timeout = TimeSpan.FromSeconds(float64(timeoutSec))
         httpClient = client
         EndpointUrl = SystemOneHttpBackend.ResolveEndpointUrl(endpointUrl)
         ApiKey = apiKey
-        MaxRetries = if maxRetries >= 0 { maxRetries } else { 0 }
+        MaxRetries = if maxRetries >= 0 {
+            maxRetries
+        } else {
+            0
+        }
     }
 
     public init(
@@ -43,7 +51,11 @@ public class SystemOneHttpBackend : ILogitBackend {
         httpClient = client
         EndpointUrl = SystemOneHttpBackend.ResolveEndpointUrl(endpointUrl)
         ApiKey = apiKey
-        MaxRetries = if maxRetries >= 0 { maxRetries } else { 0 }
+        MaxRetries = if maxRetries >= 0 {
+            maxRetries
+        } else {
+            0
+        }
     }
 
     public func Name() string -> "systemone-http"
@@ -118,7 +130,13 @@ public class SystemOneHttpBackend : ILogitBackend {
 
                     if statusCode >= 200 && statusCode < 300 {
                         ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
-                        let parsed = SystemOneHttpBackend.ParseSystemOneResponse(respText, request)
+                        let (parsed, hasCachedTokensField) = SystemOneHttpBackend.ParseSystemOneResponseWithMetadata(
+                            respText,
+                            request
+                        )
+                        if !hasCachedTokensField {
+                            ApplyDiagnosticResponseHeaders(parsed, response)
+                        }
                         ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                         return parsed
                     }
@@ -130,7 +148,11 @@ public class SystemOneHttpBackend : ILogitBackend {
                         let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
                         WaitRetryBackoff(delayMs, callDeadline, effectiveToken)
                     } else if statusCode == 400 || statusCode == 422 {
-                        throw DecisionValidationException(statusCode, "request", "SystemOne upstream validation error ($statusCode): $respText")
+                        throw DecisionValidationException(
+                            statusCode,
+                            "request",
+                            "SystemOne upstream validation error ($statusCode): $respText"
+                        )
                     } else {
                         throw HttpRequestException("SystemOne HTTP endpoint returned status $statusCode: $respText")
                     }
@@ -200,7 +222,13 @@ public class SystemOneHttpBackend : ILogitBackend {
 
                     if statusCode >= 200 && statusCode < 300 {
                         ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
-                        let parsed = SystemOneHttpBackend.ParseSystemOneResponse(respText, request)
+                        let (parsed, hasCachedTokensField) = SystemOneHttpBackend.ParseSystemOneResponseWithMetadata(
+                            respText,
+                            request
+                        )
+                        if !hasCachedTokensField {
+                            ApplyDiagnosticResponseHeaders(parsed, response)
+                        }
                         ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                         return parsed
                     }
@@ -212,7 +240,11 @@ public class SystemOneHttpBackend : ILogitBackend {
                         let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
                         await WaitRetryBackoffAsync(delayMs, callDeadline, effectiveToken).ConfigureAwait(false)
                     } else if statusCode == 400 || statusCode == 422 {
-                        throw DecisionValidationException(statusCode, "request", "SystemOne upstream validation error ($statusCode): $respText")
+                        throw DecisionValidationException(
+                            statusCode,
+                            "request",
+                            "SystemOne upstream validation error ($statusCode): $respText"
+                        )
                     } else {
                         throw HttpRequestException("SystemOne HTTP endpoint returned status $statusCode: $respText")
                     }
@@ -232,6 +264,18 @@ public class SystemOneHttpBackend : ILogitBackend {
         }
     }
 
+    private func ApplyDiagnosticResponseHeaders(parsed DecisionResponse, response HttpResponseMessage) {
+        if response.Headers.TryGetValues("x-systemone-cached-tokens", out let values) {
+            for raw in values {
+                if Int32.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out let cached) &&
+                    cached >= 0 {
+                    parsed.Usage = parsed.Usage with{CachedTokens = cached}
+                    break
+                }
+            }
+        }
+    }
+
     private func ThrowIfLocalCancelledOrExpired(
         callerToken CancellationToken,
         deadlineTimer DeadlineTimer?,
@@ -241,11 +285,7 @@ public class SystemOneHttpBackend : ILogitBackend {
             throw OperationCanceledException(callerToken)
         }
         if let dt = deadlineTimer && dt.IsExpired {
-            throw DecisionDeadlineExceededException(
-                "Decision exceeded deadline during HTTP request",
-                nil,
-                callDeadline
-            )
+            throw DecisionDeadlineExceededException("Decision exceeded deadline during HTTP request", nil, callDeadline)
         }
         if let deadline = callDeadline && DateTimeOffset.UtcNow >= deadline {
             throw DecisionDeadlineExceededException(
@@ -298,10 +338,7 @@ public class SystemOneHttpBackend : ILogitBackend {
         return reqMsg
     }
 
-    private func ResolveAbsoluteDeadline(
-        options DecisionOptions,
-        effectiveDeadline DateTimeOffset?
-    ) DateTimeOffset? {
+    private func ResolveAbsoluteDeadline(options DecisionOptions, effectiveDeadline DateTimeOffset?) DateTimeOffset? {
         let now = DateTimeOffset.UtcNow
         var earliest DateTimeOffset? = effectiveDeadline
         if let t = options.Timeout && t != Timeout.InfiniteTimeSpan {
@@ -346,11 +383,7 @@ public class SystemOneHttpBackend : ILogitBackend {
         return nil
     }
 
-    private func WaitRetryBackoff(
-        delayMs int32,
-        callDeadline DateTimeOffset?,
-        cancellationToken CancellationToken
-    ) {
+    private func WaitRetryBackoff(delayMs int32, callDeadline DateTimeOffset?, cancellationToken CancellationToken) {
         if let deadline = callDeadline {
             let remMs = (deadline - DateTimeOffset.UtcNow).TotalMilliseconds
             if remMs <= 0.0 || remMs <= float64(delayMs) {
@@ -443,7 +476,11 @@ public class SystemOneHttpBackend : ILogitBackend {
         request DecisionRequest,
         cancellationToken CancellationToken = default(CancellationToken)
     ) BatchScoreResult {
-        let response = await DecidePassthroughAsyncCore(request, batch.EffectiveDeadline, cancellationToken).ConfigureAwait(false)
+        let response = await DecidePassthroughAsyncCore(
+            request,
+            batch.EffectiveDeadline,
+            cancellationToken
+        ).ConfigureAwait(false)
         return SystemOneHttpBackend.ConvertResponseToBatchScore(response, batch)
     }
 
@@ -471,6 +508,7 @@ public class SystemOneHttpBackend : ILogitBackend {
                 return nil, nil
             }
         }
+
         public func ResolveEndpointUrl(baseOrFullUrl string) string {
             let trimmed = baseOrFullUrl.TrimEnd('/')
             if trimmed.EndsWith("/v1/systemone") || trimmed.EndsWith("/v1/classifier") {
@@ -553,8 +591,16 @@ public class SystemOneHttpBackend : ILogitBackend {
                     sb.Append("\"type\":\"noul\",\"instructions\":")
                     sb.Append(CanonicalJson.EscapeString(q.Instructions))
                     sb.Append(",\"criteria\":")
-                    let hasTrue = if let tc = q.TrueCriterion { tc.Length > 0 } else { false }
-                    let hasFalse = if let fc = q.FalseCriterion { fc.Length > 0 } else { false }
+                    let hasTrue = if let tc = q.TrueCriterion {
+                        tc.Length > 0
+                    } else {
+                        false
+                    }
+                    let hasFalse = if let fc = q.FalseCriterion {
+                        fc.Length > 0
+                    } else {
+                        false
+                    }
                     if hasTrue || hasFalse {
                         sb.Append('{')
                         var wroteField = false
@@ -584,6 +630,15 @@ public class SystemOneHttpBackend : ILogitBackend {
 
         // Deserializes a TypeSafe Jev /v1/systemone JSON wire response into a DecisionResponse.
         public func ParseSystemOneResponse(jsonText string, request DecisionRequest) DecisionResponse {
+            let (resp, _) = ParseSystemOneResponseWithMetadata(jsonText, request)
+            return resp
+        }
+
+        // Deserializes a /v1/systemone JSON wire response and reports whether usage.cached_tokens was explicitly present.
+        internal func ParseSystemOneResponseWithMetadata(jsonText string, request DecisionRequest)(
+            response DecisionResponse,
+            hasCachedTokensField bool
+        ) {
             using let doc = JsonDocument.Parse(jsonText)
             let root = doc.RootElement
 
@@ -598,6 +653,7 @@ public class SystemOneHttpBackend : ILogitBackend {
             var inputTokens = 0
             var outputTokens = 0
             var cachedTokens = 0
+            var hasCachedTokensField = false
             if root.TryGetProperty("usage", out let usageElem) && usageElem.ValueKind == JsonValueKind.Object {
                 if usageElem.TryGetProperty("input_tokens", out let inElem) && inElem.TryGetInt32(out let inTok) {
                     inputTokens = inTok
@@ -605,8 +661,11 @@ public class SystemOneHttpBackend : ILogitBackend {
                 if usageElem.TryGetProperty("output_tokens", out let outElem) && outElem.TryGetInt32(out let outTok) {
                     outputTokens = outTok
                 }
-                if usageElem.TryGetProperty("cached_tokens", out let cacheElem) && cacheElem.TryGetInt32(out let cacheTok) {
+                if usageElem.TryGetProperty("cached_tokens", out let cacheElem) && cacheElem.TryGetInt32(
+                    out let cacheTok
+                ) {
                     cachedTokens = cacheTok
+                    hasCachedTokensField = true
                 }
             }
 
@@ -623,8 +682,14 @@ public class SystemOneHttpBackend : ILogitBackend {
                 for i in 0 ... qCount {
                     let nq = request.Questions[i]
                     let q = nq.Definition
-                    if !answersElem.TryGetProperty(nq.Id, out let ansElem) || ansElem.ValueKind != JsonValueKind.Object {
-                        throw DecisionValidationException(502, "answers.${nq.Id}", "SystemOne response missing answer for question '${nq.Id}'")
+                    if !answersElem.TryGetProperty(nq.Id, out let ansElem) ||
+                        ansElem.ValueKind != JsonValueKind
+                        .Object {
+                        throw DecisionValidationException(
+                            502,
+                            "answers.${nq.Id}",
+                            "SystemOne response missing answer for question '${nq.Id}'"
+                        )
                     }
 
                     let parsedAnswer = ParseSingleAnswer(ansElem, q)
@@ -664,19 +729,18 @@ public class SystemOneHttpBackend : ILogitBackend {
                 Math.Max(1, namedAnswers.Length),
                 minObservedMass
             )
-            return resp
+            return resp, hasCachedTokensField
         }
 
-    
-    private func IsRatingDigit(key string) bool {
-        if key.Length != 1 {
-            return false
+        private func IsRatingDigit(key string) bool {
+            if key.Length != 1 {
+                return false
+            }
+            let ch = key[0]
+            return ch >= '1' && ch <= '9'
         }
-        let ch = key[0]
-        return ch >= '1' && ch <= '9'
-    }
 
-    // Converts a parsed DecisionResponse into a BatchScoreResult with log-probabilities matching branch.Labels.
+        // Converts a parsed DecisionResponse into a BatchScoreResult with log-probabilities matching branch.Labels.
         public func ConvertResponseToBatchScore(response DecisionResponse, batch PlannedPromptBatch) BatchScoreResult {
             let branchCount = batch.Branches.Length
             let branchResults = [branchCount]BranchLogitResult
@@ -730,8 +794,16 @@ public class SystemOneHttpBackend : ILogitBackend {
                 brRes.PermutationIndex = branch.PermutationIndex
                 brRes.LabelLogits = logits
                 brRes.ObservedLabelMass = observedMass
-                brRes.InputTokens = if bIdx == 0 { response.Usage.InputTokens } else { 0 }
-                brRes.CachedTokens = if bIdx == 0 { response.Usage.CachedTokens } else { 0 }
+                brRes.InputTokens = if bIdx == 0 {
+                    response.Usage.InputTokens
+                } else {
+                    0
+                }
+                brRes.CachedTokens = if bIdx == 0 {
+                    response.Usage.CachedTokens
+                } else {
+                    0
+                }
                 branchResults[bIdx] = brRes
             }
 
@@ -765,7 +837,9 @@ public class SystemOneHttpBackend : ILogitBackend {
 
                 let probMap = map[string, float64]{}
                 let orderList = List[string]()
-                if ansElem.TryGetProperty("probabilities", out let probsElem) && probsElem.ValueKind == JsonValueKind.Object {
+                if ansElem.TryGetProperty("probabilities", out let probsElem) &&
+                    probsElem.ValueKind == JsonValueKind
+                    .Object {
                     for prop in probsElem.EnumerateObject() {
                         if prop.Value.TryGetDouble(out let pVal) {
                             probMap[prop.Name] = pVal
@@ -774,7 +848,11 @@ public class SystemOneHttpBackend : ILogitBackend {
                     }
                 }
 
-                let optionCount = if q.Choices.Length > 0 { q.Choices.Length } else { orderList.Count }
+                let optionCount = if q.Choices.Length > 0 {
+                    q.Choices.Length
+                } else {
+                    orderList.Count
+                }
                 let orderKeys = [optionCount]string
                 let probsArr = [optionCount]float64
                 if q.Choices.Length > 0 {
@@ -817,7 +895,9 @@ public class SystemOneHttpBackend : ILogitBackend {
 
             if isScore {
                 let probMap = map[string, float64]{}
-                if ansElem.TryGetProperty("probabilities", out let probsElem) && probsElem.ValueKind == JsonValueKind.Object {
+                if ansElem.TryGetProperty("probabilities", out let probsElem) &&
+                    probsElem.ValueKind == JsonValueKind
+                    .Object {
                     for prop in probsElem.EnumerateObject() {
                         if prop.Value.TryGetDouble(out let pVal) {
                             probMap[prop.Name] = pVal
@@ -836,7 +916,11 @@ public class SystemOneHttpBackend : ILogitBackend {
                     }
                 }
 
-                let levelCount = if q.Rubric.Length > 0 { q.Rubric.Length } else { Math.Max(probMap.Count, legendMap.Count) }
+                let levelCount = if q.Rubric.Length > 0 {
+                    q.Rubric.Length
+                } else {
+                    Math.Max(probMap.Count, legendMap.Count)
+                }
                 let probsArr = [levelCount]float64
                 for i in 0 ... levelCount {
                     let key = i.ToString()

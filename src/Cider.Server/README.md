@@ -36,6 +36,10 @@ GPU selection (llama.cpp backend): `--gpu-layers N` (default `-1`, all), `--llam
 `--llama-device Vulkan1`, `--require-gpu` (fail instead of falling back to the CPU), and `--list-devices` to print the
 loaded backends and devices. The startup banner prints where the model was placed.
 
+Prompt policy & cross-request prefix cache: `--policy v1|state-first-v1|tev1|decider` (use `state-first-v1` to share
+the evaluated `System + State` KV prefix across consecutive requests with different questions), `--fence-nonce process|<hex>|auto`,
+`--no-prefix-cache`, `--prefix-cache-entries N`, and `--prefix-cache-max-mb N`.
+
 ## Endpoints & Wire Contract
 
 - `POST /v1/systemone` and `POST /v1/classifier`: Evaluates `choice`, `score`, and `noul` questions over a shared `state` or `messages` payload.

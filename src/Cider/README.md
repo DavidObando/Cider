@@ -47,7 +47,7 @@ Console.WriteLine("Refund P(yes): ${resp.GetAnswer("refund")?.NoulValue}")
 ## Features
 
 - **Three Decision Primitives**: `Choice` (up to 255 options), `Score` (up to 50 ordered rubric levels), and `Noul` (calibrated binary probability in `[0, 1]`).
-- **Pluggable Prompt Policies**: `PromptStructureV1` (Simple-Jev v1), `Tev1` (Together AI Tev1), and `Decider` (`Mapika/decider`).
+- **Pluggable Prompt Policies**: `PromptStructureV1` (Simple-Jev v1), `StateFirstV1` (state-first V1 layout for cross-request KV/prefix reuse across different questions), `Tev1` (Together AI Tev1), and `Decider` (`Mapika/decider`).
 - **Position-Bias Cancellation**: `Permutations = 2` evaluates forward and reversed option orders and averages probabilities.
 - **Anti-Injection State Fencing & Label-Mass Guard**: Random 64-bit hex `<state-{nonce}>` boundary tags and `MinLabelMass` enforcement.
 - **Calibration Math**: Jev 1.13 `ChoiceConfidence` & `ScoreConfidence`, `EntropyConfidence`, `ExpectedCalibrationError` (ECE), `BrierScore`, `NegativeLogLikelihood`, and `FitTemperature`.

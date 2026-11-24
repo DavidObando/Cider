@@ -7,7 +7,8 @@ import System.Collections.Generic
 public enum PromptPolicy {
     PromptStructureV1,
     Tev1,
-    Decider
+    Decider,
+    StateFirstV1
 }
 
 // Scoring mode for binary Noul questions.
@@ -246,12 +247,7 @@ public class DecisionDeadlineExceededException : TimeoutException {
     public var Budget TimeSpan? = nil
     public var Deadline DateTimeOffset? = nil
 
-    public init(
-        message string,
-        budget TimeSpan? = nil,
-        deadline DateTimeOffset? = nil,
-        innerException Exception? = nil
-    )
+    public init(message string, budget TimeSpan? = nil, deadline DateTimeOffset? = nil, innerException Exception? = nil)
     : base(message, innerException) {
         Budget = budget
         Deadline = deadline

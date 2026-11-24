@@ -32,17 +32,22 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
     private var isHybridOrRecurrent bool = false
     private var vocabLogits[]float32 = []float32{}
     private let labelTokenCache map[string, int32] = map[string, int32]{}
+    private let prefixTracker PrefixTokenTracker = PrefixTokenTracker()
+    private let prefixStateCache PrefixStateCache = PrefixStateCache(8, 256L * 1024L * 1024L)
+    private var enableCrossRequestPrefixCache int32 = 1
+    private var lastPrefixTokensEvaluated int32 = 0
+    private var lastPrefixTokensReused int32 = 0
     private var disposed bool = false
     private var nativeDecodeAbortCount int32 = 0
     private var lastNativeDecodeStatus int32 = 0
     // Optional internal hook invoked right before each branch suffix decode (branchIndex, branchCount).
-    internal var OnBranchDecodeStarting ((int32, int32) -> void)? = nil
+    internal var OnBranchDecodeStarting((int32, int32) -> void)? = nil
 
     internal prop NativeDecodeAbortCount int32 -> Volatile.Read(in nativeDecodeAbortCount)
     internal prop LastNativeDecodeStatus int32 -> Volatile.Read(in lastNativeDecodeStatus)
 
     // Optional internal observer invoked when native llama.cpp polls abort_callback during llama_decode.
-    internal prop OnNativeAbortCallbackPoll (() -> void)? {
+    internal prop OnNativeAbortCallbackPoll(() -> void)? {
         get {
             let ptr = abortFlagPtr
             if ptr != IntPtr.Zero && LlamaCppBackend.pollObservers.TryGetValue(ptr, out let observer) {
@@ -73,7 +78,8 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         nCtx uint32 = 8192U,
         nBatch uint32 = 2048U,
         modelsRoot string? = nil,
-        device LlamaDeviceOptions? = nil
+        device LlamaDeviceOptions? = nil,
+        enableCrossRequestPrefixCache bool = true
     ) {
         if !LlamaCppInterop.IsAvailable() {
             throw InvalidOperationException("libllama native library is not available on this machine")
@@ -89,6 +95,11 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
 
         modelPath = validPath
         modelName = modelOrPath
+        this.enableCrossRequestPrefixCache = if enableCrossRequestPrefixCache {
+            1
+        } else {
+            0
+        }
         contextSize = if nCtx > 0U {
             nCtx
         } else {
@@ -106,14 +117,13 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         Marshal.WriteInt32(abortFlagPtr, 0)
         Interlocked.MemoryBarrier()
 
-        var cParams = LlamaCppInterop.llama_context_default_params()
-        cParams.n_ctx = contextSize
-        cParams.n_batch = batchSize
-        cParams.n_ubatch = batchSize
-        cParams.n_seq_max = 1U
-        cParams.no_perf = uint8(1)
-        cParams.abort_callback = LlamaCppBackend.abortCallbackPtr
-        cParams.abort_callback_data = abortFlagPtr
+        let cParams = LlamaCppBackend.BuildContextParams(
+            LlamaCppInterop.llama_context_default_params(),
+            contextSize,
+            batchSize,
+            LlamaCppBackend.abortCallbackPtr,
+            abortFlagPtr
+        )
 
         let options = device ?? LlamaDeviceOptions.Auto(nGpuLayers)
         var loaded LlamaLoadedModel
@@ -172,6 +182,7 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                         observer()
                     } catch (Exception) {
                         // Never allow managed exceptions to cross the C ABI boundary.
+
                     }
                     Interlocked.MemoryBarrier()
                 }
@@ -185,13 +196,36 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
 
         public func IsAvailable() bool -> LlamaCppInterop.IsAvailable()
 
+        // Configures llama_context_params for single-sequence prefix reuse, enabling full-size SWA
+        // storage (swa_full = 1) so sliding-window attention layers never overwrite older prefix cells
+        // across llama_memory_seq_rm rewinds.
+        internal func BuildContextParams(
+            baseParams LlamaContextParams,
+            contextSize uint32,
+            batchSize uint32,
+            abortCallback nint,
+            abortFlagPtr nint
+        ) LlamaContextParams {
+            var cParams = baseParams
+            cParams.n_ctx = contextSize
+            cParams.n_batch = batchSize
+            cParams.n_ubatch = batchSize
+            cParams.n_seq_max = 1U
+            cParams.no_perf = uint8(1)
+            cParams.swa_full = uint8(1)
+            cParams.abort_callback = abortCallback
+            cParams.abort_callback_data = abortFlagPtr
+            return cParams
+        }
+
         public func TryCreate(
             modelOrPath string,
             nGpuLayers int32 = -1,
             nCtx uint32 = 8192U,
             nBatch uint32 = 2048U,
             modelsRoot string? = nil,
-            device LlamaDeviceOptions? = nil
+            device LlamaDeviceOptions? = nil,
+            enableCrossRequestPrefixCache bool = true
         ) LlamaCppBackend? {
             if !LlamaCppInterop.IsAvailable() {
                 return nil
@@ -200,7 +234,15 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                 return nil
             }
             try {
-                return LlamaCppBackend(modelOrPath, nGpuLayers, nCtx, nBatch, modelsRoot, device)
+                return LlamaCppBackend(
+                    modelOrPath,
+                    nGpuLayers,
+                    nCtx,
+                    nBatch,
+                    modelsRoot,
+                    device,
+                    enableCrossRequestPrefixCache
+                )
             } catch (Exception) {
                 return nil
             }
@@ -213,6 +255,81 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
     public prop IsHybridOrRecurrent bool -> isHybridOrRecurrent
     // GPU layers in effect: the requested count when the model was offloaded, 0 on the CPU.
     public prop NGpuLayers int32 -> gpuLayers
+
+    // Controls whether evaluated prefix KV memory (pure attention) or saved sequence snapshots
+    // (hybrid/recurrent SSM) are retained and reused across consecutive requests.
+    public prop EnableCrossRequestPrefixCache bool {
+        get -> Volatile.Read(in enableCrossRequestPrefixCache) != 0
+        set -> Volatile.Write(
+            ref enableCrossRequestPrefixCache,
+            if value {
+                1
+            } else {
+                0
+            }
+        )
+    }
+
+    // Maximum number of hybrid/recurrent prefix state snapshots retained across requests (LRU).
+    public prop PrefixCacheMaxEntries int32 {
+        get -> prefixStateCache.MaxEntries
+        set {
+            EnsureNotDisposed()
+            gate.Wait()
+            try {
+                EnsureNotDisposed()
+                prefixStateCache.MaxEntries = value
+            } finally {
+                gate.Release()
+            }
+        }
+    }
+
+    // Maximum total byte budget for hybrid/recurrent prefix state snapshots retained across requests.
+    public prop PrefixCacheMaxBytes int64 {
+        get -> prefixStateCache.MaxBytes
+        set {
+            EnsureNotDisposed()
+            gate.Wait()
+            try {
+                EnsureNotDisposed()
+                prefixStateCache.MaxBytes = value
+            } finally {
+                gate.Release()
+            }
+        }
+    }
+
+    // Number of prefix tokens currently resident in seq_id=0 KV memory (pure-attention models).
+    public prop ResidentTokenCount int32 -> prefixTracker.ResidentCount
+
+    // Number of hybrid/recurrent prefix snapshots currently held in the LRU cache.
+    public prop PrefixCacheEntryCount int32 -> prefixStateCache.Count
+
+    // Total bytes currently held by hybrid/recurrent prefix snapshots in the LRU cache.
+    public prop PrefixCacheBytes int64 -> prefixStateCache.TotalBytes
+
+    // Number of shared-prefix tokens decoded during the most recent ScoreBatch call (0 on full cross-request hit).
+    public prop LastPrefixTokensEvaluated int32 -> Volatile.Read(in lastPrefixTokensEvaluated)
+
+    // Number of shared-prefix tokens reused from prior request state during the most recent ScoreBatch call.
+    public prop LastPrefixTokensReused int32 -> Volatile.Read(in lastPrefixTokensReused)
+
+    // Clears all resident KV state and cached hybrid/recurrent prefix snapshots.
+    public func ClearPrefixCache() {
+        EnsureNotDisposed()
+        gate.Wait()
+        try {
+            EnsureNotDisposed()
+            prefixTracker.Reset()
+            prefixStateCache.Clear()
+            if memPtr != IntPtr.Zero {
+                LlamaCppInterop.llama_memory_clear(memPtr, false)
+            }
+        } finally {
+            gate.Release()
+        }
+    }
 
     // Devices the model was placed on, and why it fell back to the CPU if it did.
     public prop Placement LlamaPlacement -> placement
@@ -335,25 +452,23 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         WriteAbortFlag(0)
         var reg CancellationTokenRegistration = default
         var needsMemoryCleanup = false
-        var prefixStatePtr nint = IntPtr.Zero
-        var prefixStateSize nuint = nuint(0)
+        let reuseAcrossRequests = Volatile.Read(in enableCrossRequestPrefixCache) != 0
+        var prefixSnapshotBytes[]?uint8 = nil
 
         try {
             // Recheck disposal immediately after clearing the abort flag so a concurrent Dispose()
             // that raced before WriteAbortFlag(0) cannot have its abort signal silently erased.
             EnsureNotDisposed()
             if cancellationToken.CanBeCanceled {
-                reg = cancellationToken.Register(() -> {
-                    if Interlocked.Read(in activeRequestGen) == gen {
-                        WriteAbortFlag(1)
+                reg = cancellationToken.Register(
+                    () -> {
+                        if Interlocked.Read(in activeRequestGen) == gen {
+                            WriteAbortFlag(1)
+                        }
                     }
-                })
+                )
             }
             cancellationToken.ThrowIfCancellationRequested()
-
-            if memPtr != IntPtr.Zero {
-                LlamaCppInterop.llama_memory_clear(memPtr, false)
-            }
 
             let prefixTokens = Tokenize(batch.SharedPrefix, true, true)
             let prefixLen = prefixTokens.Length
@@ -363,32 +478,140 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
             let needPrefixLogits = firstSuffixTokens.Length == 0
             cancellationToken.ThrowIfCancellationRequested()
 
-            if prefixLen > 0 {
-                DecodeTokens(prefixTokens, 0, 0, needPrefixLogits, cancellationToken)
-            }
-            cancellationToken.ThrowIfCancellationRequested()
+            var reusedPrefixLen = 0
+            var evaluatedPrefixLen = 0
 
-            if branchCount > 1 && isHybridOrRecurrent && prefixLen > 0 {
-                let reqSize = LlamaCppInterop.llama_state_seq_get_size_ext(
-                    ctxPtr,
-                    0,
-                    LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
-                )
-                cancellationToken.ThrowIfCancellationRequested()
-                if reqSize > nuint(0) {
-                    prefixStatePtr = Marshal.AllocHGlobal(nint(reqSize))
-                    prefixStateSize = LlamaCppInterop.llama_state_seq_get_data_ext(
-                        ctxPtr,
-                        prefixStatePtr,
-                        reqSize,
+            if !isHybridOrRecurrent {
+                if reuseAcrossRequests {
+                    let plan = prefixTracker.PlanReuse(prefixTokens, needPrefixLogits)
+                    prefixTracker.Reset()
+                    var effectiveLcp = plan.ReusedTokens
+                    if plan.NeedsFullClear {
+                        if memPtr != IntPtr.Zero {
+                            LlamaCppInterop.llama_memory_clear(memPtr, false)
+                        }
+                        effectiveLcp = 0
+                    } else if plan.NeedsTruncate {
+                        let rmOk = if memPtr != IntPtr.Zero {
+                            LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, effectiveLcp, -1) != uint8(0)
+                        } else {
+                            false
+                        }
+                        if !rmOk || !HasContiguousPrefixInMemory(effectiveLcp) {
+                            if memPtr != IntPtr.Zero {
+                                LlamaCppInterop.llama_memory_clear(memPtr, false)
+                            }
+                            effectiveLcp = 0
+                        }
+                    } else if effectiveLcp > 0 && !HasContiguousPrefixInMemory(effectiveLcp) {
+                        if memPtr != IntPtr.Zero {
+                            LlamaCppInterop.llama_memory_clear(memPtr, false)
+                        }
+                        effectiveLcp = 0
+                    }
+
+                    let deltaCount = prefixLen - effectiveLcp
+                    reusedPrefixLen = effectiveLcp
+                    evaluatedPrefixLen = deltaCount
+                    if deltaCount > 0 {
+                        DecodeTokensRange(
+                            prefixTokens,
+                            effectiveLcp,
+                            deltaCount,
+                            effectiveLcp,
+                            0,
+                            needPrefixLogits,
+                            cancellationToken
+                        )
+                    }
+                } else {
+                    prefixTracker.Reset()
+                    if memPtr != IntPtr.Zero {
+                        LlamaCppInterop.llama_memory_clear(memPtr, false)
+                    }
+                    reusedPrefixLen = 0
+                    evaluatedPrefixLen = prefixLen
+                    if prefixLen > 0 {
+                        DecodeTokensRange(prefixTokens, 0, prefixLen, 0, 0, needPrefixLogits, cancellationToken)
+                    }
+                }
+            } else {
+                prefixTracker.Reset()
+                var restoredLen = 0
+                var exactCacheHit = false
+
+                if reuseAcrossRequests && prefixLen > 0 {
+                    let maxMatchLen = if needPrefixLogits {
+                        prefixLen - 1
+                    } else {
+                        prefixLen
+                    }
+                    let (found, matchedLen, cachedBytes) = prefixStateCache.TryFindBestMatch(prefixTokens, maxMatchLen)
+                    if found && matchedLen > 0 && cachedBytes.Length > 0 {
+                        if TryRestoreSequenceStateBytes(cachedBytes) {
+                            restoredLen = matchedLen
+                            if matchedLen == prefixLen {
+                                exactCacheHit = true
+                                prefixSnapshotBytes = cachedBytes
+                            }
+                        } else {
+                            if matchedLen == prefixLen {
+                                prefixStateCache.Remove(prefixTokens)
+                            }
+                            if memPtr != IntPtr.Zero {
+                                LlamaCppInterop.llama_memory_clear(memPtr, false)
+                            }
+                            restoredLen = 0
+                        }
+                    } else {
+                        if memPtr != IntPtr.Zero {
+                            LlamaCppInterop.llama_memory_clear(memPtr, false)
+                        }
+                    }
+                } else {
+                    if memPtr != IntPtr.Zero {
+                        LlamaCppInterop.llama_memory_clear(memPtr, false)
+                    }
+                }
+
+                let deltaCount = prefixLen - restoredLen
+                reusedPrefixLen = restoredLen
+                evaluatedPrefixLen = deltaCount
+                if deltaCount > 0 {
+                    DecodeTokensRange(
+                        prefixTokens,
+                        restoredLen,
+                        deltaCount,
+                        restoredLen,
                         0,
-                        LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
+                        needPrefixLogits,
+                        cancellationToken
                     )
+                }
+                cancellationToken.ThrowIfCancellationRequested()
+
+                if prefixLen > 0 && !exactCacheHit && prefixStateCache.ShouldAttemptCapture(
+                    branchCount,
+                    reuseAcrossRequests
+                ) {
+                    let captured = TryCaptureSequenceStateBytes(branchCount, reuseAcrossRequests)
+                    cancellationToken.ThrowIfCancellationRequested()
+                    if let snap = captured && snap.Length > 0 {
+                        prefixSnapshotBytes = snap
+                        if reuseAcrossRequests && prefixStateCache.CanAccept(int64(snap.Length)) {
+                            prefixStateCache.Put(prefixTokens, snap)
+                        }
+                    }
                 }
             }
 
+            Volatile.Write(ref lastPrefixTokensReused, reusedPrefixLen)
+            Volatile.Write(ref lastPrefixTokensEvaluated, evaluatedPrefixLen)
+            cancellationToken.ThrowIfCancellationRequested()
+
             var totalInput = 0
             var totalCached = 0
+            var lastBranchSuffixLen = 0
 
             // Evaluate one question suffix per llama_decode on seq_id=0 (n_seq_max=1), rewinding
             // KV memory (pure attention) or restoring the saved sequence checkpoint (hybrid SSM)
@@ -403,43 +626,82 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                     Tokenize(branch.QuestionSuffix, false, true)
                 }
 
+                var branchReusedPrefix = if b == 0 {
+                    reusedPrefixLen
+                } else {
+                    prefixLen
+                }
+
                 if b > 0 {
+                    let branchNeedsPrefixLogits = suffixTokens.Length == 0 && prefixLen > 0
                     if !isHybridOrRecurrent {
+                        let rewindPos = if branchNeedsPrefixLogits {
+                            prefixLen - 1
+                        } else {
+                            prefixLen
+                        }
                         let rmOk = if memPtr != IntPtr.Zero {
-                            LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, prefixLen, -1) != uint8(0)
+                            LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, rewindPos, -1) != uint8(0) &&
+                                HasContiguousPrefixInMemory(rewindPos)
                         } else {
                             false
                         }
-                        if !rmOk {
+                        if rmOk {
+                            if branchNeedsPrefixLogits {
+                                DecodeTokensRange(
+                                    prefixTokens,
+                                    prefixLen - 1,
+                                    1,
+                                    prefixLen - 1,
+                                    0,
+                                    true,
+                                    cancellationToken
+                                )
+                                branchReusedPrefix = prefixLen - 1
+                            }
+                        } else {
                             if memPtr != IntPtr.Zero {
                                 LlamaCppInterop.llama_memory_clear(memPtr, false)
                             }
+                            branchReusedPrefix = 0
                             if prefixLen > 0 {
-                                DecodeTokens(prefixTokens, 0, 0, false, cancellationToken)
+                                DecodeTokensRange(
+                                    prefixTokens,
+                                    0,
+                                    prefixLen,
+                                    0,
+                                    0,
+                                    branchNeedsPrefixLogits,
+                                    cancellationToken
+                                )
                             }
                         }
-                    } else if prefixStatePtr != IntPtr.Zero && prefixStateSize > nuint(0) {
-                        let restored = LlamaCppInterop.llama_state_seq_set_data_ext(
-                            ctxPtr,
-                            prefixStatePtr,
-                            prefixStateSize,
-                            0,
-                            LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
-                        )
-                        if restored == nuint(0) {
+                    } else if !branchNeedsPrefixLogits && prefixSnapshotBytes != nil {
+                        let restored = TryRestoreSequenceStateBytes(prefixSnapshotBytes)
+                        if !restored {
                             if memPtr != IntPtr.Zero {
                                 LlamaCppInterop.llama_memory_clear(memPtr, false)
                             }
+                            branchReusedPrefix = 0
                             if prefixLen > 0 {
-                                DecodeTokens(prefixTokens, 0, 0, false, cancellationToken)
+                                DecodeTokensRange(prefixTokens, 0, prefixLen, 0, 0, false, cancellationToken)
                             }
                         }
                     } else {
                         if memPtr != IntPtr.Zero {
                             LlamaCppInterop.llama_memory_clear(memPtr, false)
                         }
+                        branchReusedPrefix = 0
                         if prefixLen > 0 {
-                            DecodeTokens(prefixTokens, 0, 0, false, cancellationToken)
+                            DecodeTokensRange(
+                                prefixTokens,
+                                0,
+                                prefixLen,
+                                0,
+                                0,
+                                branchNeedsPrefixLogits,
+                                cancellationToken
+                            )
                         }
                     }
                 }
@@ -450,8 +712,9 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                 }
                 cancellationToken.ThrowIfCancellationRequested()
                 if suffixTokens.Length > 0 {
-                    DecodeTokens(suffixTokens, prefixLen, 0, true, cancellationToken)
+                    DecodeTokensRange(suffixTokens, 0, suffixTokens.Length, prefixLen, 0, true, cancellationToken)
                 }
+                lastBranchSuffixLen = suffixTokens.Length
                 cancellationToken.ThrowIfCancellationRequested()
 
                 var logitsPtr = LlamaCppInterop.llama_get_logits_ith(ctxPtr, -1)
@@ -489,11 +752,7 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                 let observedMass = DecisionMath.ComputeLabelMass(labelLogits, fullVocabLse)
 
                 let inTokens = prefixLen + suffixTokens.Length
-                let cachedTokens = if b == 0 {
-                    0
-                } else {
-                    prefixLen
-                }
+                let cachedTokens = branchReusedPrefix
                 totalInput = totalInput + inTokens
                 totalCached = totalCached + cachedTokens
 
@@ -505,6 +764,29 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                 branchRes.InputTokens = inTokens
                 branchRes.CachedTokens = cachedTokens
                 branchResults[b] = branchRes
+            }
+
+            // Retain exact shared prefix KV state in seq_id=0 for the next request (pure-attention models),
+            // verifying that the full contiguous prefix [0 .. prefixLen - 1] remains resident in memory.
+            if !isHybridOrRecurrent && reuseAcrossRequests && prefixLen > 0 {
+                let retained = if lastBranchSuffixLen > 0 {
+                    memPtr != IntPtr.Zero && LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, prefixLen, -1) != uint8(
+                        0
+                    ) &&
+                        HasContiguousPrefixInMemory(prefixLen)
+                } else {
+                    HasContiguousPrefixInMemory(prefixLen)
+                }
+                if retained {
+                    prefixTracker.SetResidentTokens(prefixTokens)
+                } else {
+                    prefixTracker.Reset()
+                    if memPtr != IntPtr.Zero {
+                        LlamaCppInterop.llama_memory_clear(memPtr, false)
+                    }
+                }
+            } else {
+                prefixTracker.Reset()
             }
 
             let batchRes = BatchScoreResult()
@@ -522,14 +804,13 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
             Interlocked.Increment(ref activeRequestGen)
             reg.Dispose()
 
-            if prefixStatePtr != IntPtr.Zero {
-                Marshal.FreeHGlobal(prefixStatePtr)
-            }
-
-            if needsMemoryCleanup && !disposed && ctxPtr != IntPtr.Zero {
-                SynchronizeContext()
-                if memPtr != IntPtr.Zero {
-                    LlamaCppInterop.llama_memory_clear(memPtr, true)
+            if needsMemoryCleanup {
+                prefixTracker.Reset()
+                if !disposed && ctxPtr != IntPtr.Zero {
+                    SynchronizeContext()
+                    if memPtr != IntPtr.Zero {
+                        LlamaCppInterop.llama_memory_clear(memPtr, true)
+                    }
                 }
             }
 
@@ -539,15 +820,87 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         }
     }
 
-    private func DecodeTokens(
+    private func HasContiguousPrefixInMemory(expectedLen int32) bool {
+        if expectedLen <= 0 {
+            return true
+        }
+        if memPtr == IntPtr.Zero {
+            return false
+        }
+        let posMin = LlamaCppInterop.llama_memory_seq_pos_min(memPtr, 0)
+        let posMax = LlamaCppInterop.llama_memory_seq_pos_max(memPtr, 0)
+        return PrefixTokenTracker.IsContiguousPrefixResident(expectedLen, posMin, posMax)
+    }
+
+    private func TryCaptureSequenceStateBytes(branchCount int32, reuseAcrossRequests bool)[]?uint8 {
+        if ctxPtr == IntPtr.Zero {
+            return nil
+        }
+        let flags = LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
+        let reqSize = LlamaCppInterop.llama_state_seq_get_size_ext(ctxPtr, 0, flags)
+        if reqSize == nuint(0) || reqSize > nuint(Int32.MaxValue) || !prefixStateCache.ShouldCopySnapshot(
+            branchCount,
+            reuseAcrossRequests,
+            int64(reqSize)
+        ) {
+            return nil
+        }
+        let data = GC.AllocateUninitializedArray[uint8](int32(reqSize), pinned: false)
+        let handle = GCHandle.Alloc(data, GCHandleType.Pinned)
+        try {
+            let written = LlamaCppInterop.llama_state_seq_get_data_ext(
+                ctxPtr,
+                handle.AddrOfPinnedObject(),
+                reqSize,
+                0,
+                flags
+            )
+            if written == nuint(0) {
+                return nil
+            }
+            if written == reqSize {
+                return data
+            }
+            let trimmed = [int32(written)]uint8
+            Buffer.BlockCopy(data, 0, trimmed, 0, int32(written))
+            return trimmed
+        } finally {
+            handle.Free()
+        }
+    }
+
+    private func TryRestoreSequenceStateBytes(data[]uint8) bool {
+        if data.Length == 0 || ctxPtr == IntPtr.Zero {
+            return false
+        }
+        if memPtr != IntPtr.Zero {
+            LlamaCppInterop.llama_memory_clear(memPtr, false)
+        }
+        let handle = GCHandle.Alloc(data, GCHandleType.Pinned)
+        try {
+            let restored = LlamaCppInterop.llama_state_seq_set_data_ext(
+                ctxPtr,
+                handle.AddrOfPinnedObject(),
+                nuint(data.Length),
+                0,
+                LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
+            )
+            return restored > nuint(0)
+        } finally {
+            handle.Free()
+        }
+    }
+
+    private func DecodeTokensRange(
         tokens[]int32,
+        tokenOffset int32,
+        tokenCount int32,
         startPos int32,
         seqId int32,
         outputLastLogits bool,
         cancellationToken CancellationToken
     ) {
-        let total = tokens.Length
-        if total == 0 {
+        if tokenCount <= 0 {
             return
         }
 
@@ -557,21 +910,21 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
             2048
         }
         var offset = 0
-        while offset < total {
+        while offset < tokenCount {
             cancellationToken.ThrowIfCancellationRequested()
-            let remaining = total - offset
+            let remaining = tokenCount - offset
             let chunkLen = if remaining < maxChunk {
                 remaining
             } else {
                 maxChunk
             }
-            let isFinalChunk = (offset + chunkLen) == total
+            let isFinalChunk = (offset + chunkLen) == tokenCount
 
             var nativeBatch = LlamaCppInterop.llama_batch_init(chunkLen, 0, 1)
             try {
                 nativeBatch.n_tokens = chunkLen
                 for i in 0 ... chunkLen {
-                    Marshal.WriteInt32(nativeBatch.token, i * 4, tokens[offset + i])
+                    Marshal.WriteInt32(nativeBatch.token, i * 4, tokens[tokenOffset + offset + i])
                     Marshal.WriteInt32(nativeBatch.pos, i * 4, startPos + offset + i)
                     Marshal.WriteInt32(nativeBatch.n_seq_id, i * 4, 1)
                     let seqSlotPtr = Marshal.ReadIntPtr(nativeBatch.seq_id, i * IntPtr.Size)
@@ -691,6 +1044,8 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                 return
             }
             disposed = true
+            prefixTracker.Reset()
+            prefixStateCache.Clear()
 
             if ctxPtr != IntPtr.Zero {
                 try {
