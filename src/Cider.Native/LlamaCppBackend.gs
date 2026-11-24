@@ -24,7 +24,8 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
     private let placement LlamaPlacement
     private let contextSize uint32
     private let batchSize uint32
-    private let threadsPerContext int32
+    private let effectiveThreads int32
+    private let effectiveThreadsBatch int32
     private var actualContextSize int32 = 0
     private var modelPtr nint = IntPtr.Zero
     private var vocabPtr nint = IntPtr.Zero
@@ -83,6 +84,13 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
     internal func GetSlotResidentTokenCount(slotIndex int32) int32 ->
     contextPool.GetSlot(slotIndex).PrefixTracker.ResidentCount
 
+    // Returns the native llama_n_threads and llama_n_threads_batch reported by a specific context slot.
+    internal func GetSlotNativeThreads(slotIndex int32)(threads int32, threadsBatch int32) {
+        EnsureNotDisposed()
+        let slot = contextPool.GetSlot(slotIndex)
+        return LlamaCppInterop.ReadContextThreadCounts(slot.CtxPtr, effectiveThreads, effectiveThreadsBatch)
+    }
+
     public init(
         modelOrPath string,
         nGpuLayers int32 = -1,
@@ -91,10 +99,18 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
         modelsRoot string? = nil,
         device LlamaDeviceOptions? = nil,
         enableCrossRequestPrefixCache bool = true,
-        maxConcurrency int32 = 1
+        maxConcurrency int32 = 1,
+        threads int32 = 0,
+        threadsBatch int32 = 0
     ) {
         if maxConcurrency < 1 {
             throw ArgumentOutOfRangeException("maxConcurrency", maxConcurrency, "maxConcurrency must be at least 1")
+        }
+        if threads < 0 {
+            throw ArgumentOutOfRangeException("threads", threads, "threads must be >= 0")
+        }
+        if threadsBatch < 0 {
+            throw ArgumentOutOfRangeException("threadsBatch", threadsBatch, "threadsBatch must be >= 0")
         }
         if !LlamaCppInterop.IsAvailable() {
             throw InvalidOperationException("libllama native library is not available on this machine")
@@ -148,7 +164,10 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
                     batchSize,
                     LlamaCppBackend.abortCallbackPtr,
                     ctrl.AbortFlagPtr,
-                    maxConcurrency
+                    maxConcurrency,
+                    0,
+                    threads,
+                    threadsBatch
                 )
             }
         } catch (Exception) {
@@ -157,8 +176,6 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             }
             rethrow
         }
-
-        threadsPerContext = contextParamsPerSlot[0].n_threads
 
         let options = device ?? LlamaDeviceOptions.Auto(nGpuLayers)
         var loaded LlamaLoadedModel
@@ -175,6 +192,8 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
         let createdContexts = loaded.Contexts
         modelPtr = loadedModel
         placement = loaded.Placement
+        effectiveThreads = placement.Threads
+        effectiveThreadsBatch = placement.ThreadsBatch
         gpuLayers = if placement.UsesGpu {
             options.GpuLayers
         } else {
@@ -284,10 +303,56 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             return Math.Min(resolvedBase, fairShare)
         }
 
+        // Resolves (n_threads, n_threads_batch) for a context slot:
+        //   (0, 0)       -> default llama.cpp counts (fairly divided across pool slots when maxConcurrency > 1)
+        //   (T > 0, 0)   -> (T, T)
+        //   (0, B > 0)   -> (default n_threads respecting pool budget, B)
+        //   (T > 0, B>0) -> (T, B)
+        internal func ResolveSlotThreads(
+            baseThreads int32,
+            baseThreadsBatch int32,
+            requestedThreads int32,
+            requestedThreadsBatch int32,
+            processorCount int32,
+            maxConcurrency int32
+        )(threads int32, threadsBatch int32) {
+            if requestedThreads < 0 {
+                throw ArgumentOutOfRangeException("threads", requestedThreads, "threads must be >= 0")
+            }
+            if requestedThreadsBatch < 0 {
+                throw ArgumentOutOfRangeException("threadsBatch", requestedThreadsBatch, "threadsBatch must be >= 0")
+            }
+            let cores = if processorCount > 0 {
+                processorCount
+            } else {
+                Environment.ProcessorCount
+            }
+            let defaultThreads = if maxConcurrency > 1 {
+                LlamaCppBackend.ComputeDefaultSlotThreads(baseThreads, cores, maxConcurrency)
+            } else {
+                baseThreads
+            }
+            let defaultThreadsBatch = if maxConcurrency > 1 {
+                LlamaCppBackend.ComputeDefaultSlotThreads(baseThreadsBatch, cores, maxConcurrency)
+            } else {
+                baseThreadsBatch
+            }
+
+            if requestedThreads > 0 && requestedThreadsBatch > 0 {
+                return requestedThreads, requestedThreadsBatch
+            }
+            if requestedThreads > 0 {
+                return requestedThreads, requestedThreads
+            }
+            if requestedThreadsBatch > 0 {
+                return defaultThreads, requestedThreadsBatch
+            }
+            return defaultThreads, defaultThreadsBatch
+        }
+
         // Configures llama_context_params for single-sequence prefix reuse, enabling full-size SWA
         // storage (swa_full = 1) so sliding-window attention layers never overwrite older prefix cells
-        // across llama_memory_seq_rm rewinds, and dividing default CPU threads across pool slots when
-        // maxConcurrency > 1 to avoid thread oversubscription.
+        // across llama_memory_seq_rm rewinds, and applying explicit or pool-budgeted CPU thread counts.
         internal func BuildContextParams(
             baseParams LlamaContextParams,
             contextSize uint32,
@@ -295,7 +360,9 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             abortCallback nint,
             abortFlagPtr nint,
             maxConcurrency int32 = 1,
-            processorCount int32 = 0
+            processorCount int32 = 0,
+            threads int32 = 0,
+            threadsBatch int32 = 0
         ) LlamaContextParams {
             var cParams = baseParams
             cParams.n_ctx = contextSize
@@ -306,24 +373,32 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             cParams.swa_full = uint8(1)
             cParams.abort_callback = abortCallback
             cParams.abort_callback_data = abortFlagPtr
-            if maxConcurrency > 1 {
-                let cores = if processorCount > 0 {
-                    processorCount
-                } else {
-                    Environment.ProcessorCount
-                }
-                cParams.n_threads = LlamaCppBackend.ComputeDefaultSlotThreads(
-                    baseParams.n_threads,
-                    cores,
-                    maxConcurrency
-                )
-                cParams.n_threads_batch = LlamaCppBackend.ComputeDefaultSlotThreads(
-                    baseParams.n_threads_batch,
-                    cores,
-                    maxConcurrency
-                )
-            }
+            let (resolvedThreads, resolvedThreadsBatch) = LlamaCppBackend.ResolveSlotThreads(
+                baseParams.n_threads,
+                baseParams.n_threads_batch,
+                threads,
+                threadsBatch,
+                processorCount,
+                maxConcurrency
+            )
+            cParams.n_threads = resolvedThreads
+            cParams.n_threads_batch = resolvedThreadsBatch
             return cParams
+        }
+
+        internal func FormatDiagnostics(
+            placement LlamaPlacement,
+            maxConcurrency int32,
+            contextWindowTokens int32,
+            threads int32,
+            threadsBatch int32
+        ) string {
+            let withThreads = if placement.Threads == threads && placement.ThreadsBatch == threadsBatch {
+                placement
+            } else {
+                placement.WithThreads(threads, threadsBatch)
+            }
+            return "${withThreads.Describe()} (context pool: $maxConcurrency, n_ctx: $contextWindowTokens)"
         }
 
         public func TryCreate(
@@ -334,9 +409,11 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             modelsRoot string? = nil,
             device LlamaDeviceOptions? = nil,
             enableCrossRequestPrefixCache bool = true,
-            maxConcurrency int32 = 1
+            maxConcurrency int32 = 1,
+            threads int32 = 0,
+            threadsBatch int32 = 0
         ) LlamaCppBackend? {
-            if maxConcurrency < 1 {
+            if maxConcurrency < 1 || threads < 0 || threadsBatch < 0 {
                 return nil
             }
             if !LlamaCppInterop.IsAvailable() {
@@ -354,7 +431,9 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
                     modelsRoot,
                     device,
                     enableCrossRequestPrefixCache,
-                    maxConcurrency
+                    maxConcurrency,
+                    threads,
+                    threadsBatch
                 )
             } catch (Exception) {
                 return nil
@@ -373,8 +452,22 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
     public prop MaxConcurrency int32 -> contextPool.Capacity
     // Number of context slots currently executing a decision.
     public prop ActiveContexts int32 -> contextPool.ActiveCount
-    // Effective CPU thread count configured per context slot.
-    public prop ThreadsPerContext int32 -> threadsPerContext
+    // Effective native generation thread count (llama_n_threads) reported per context slot.
+    public prop Threads int32 -> effectiveThreads
+    // Effective native prompt/batch thread count (llama_n_threads_batch) reported per context slot.
+    public prop ThreadsBatch int32 -> effectiveThreadsBatch
+    // Effective CPU thread count configured per context slot (alias for Threads).
+    public prop ThreadsPerContext int32 -> effectiveThreads
+
+    // One-line diagnostic summary including device placement, effective thread counts, pool size, and n_ctx.
+    public func DescribeDiagnostics() string ->
+    LlamaCppBackend.FormatDiagnostics(
+        placement,
+        MaxConcurrency,
+        ContextWindowTokens,
+        effectiveThreads,
+        effectiveThreadsBatch
+    )
 
     // Controls whether evaluated prefix KV memory (pure attention) or saved sequence snapshots
     // (hybrid/recurrent SSM) are retained and reused across consecutive requests.

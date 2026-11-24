@@ -120,6 +120,9 @@ public class LlamaPlacement {
     // True when the ggml device registry cannot be queried (for example a system libllama with
     // backends linked in): llama.cpp then picks the devices itself, as it did before Cider chose them.
     public let LlamaChoosesDevices bool
+    // Effective native thread counts reported by the initialized llama_context (0 before a context is loaded).
+    public let Threads int32
+    public let ThreadsBatch int32
 
     public init(
         requestedBackend string,
@@ -127,7 +130,9 @@ public class LlamaPlacement {
         requestedGpuLayers int32,
         devices[]LlamaDeviceInfo,
         fallbackReason string?,
-        llamaChoosesDevices bool = false
+        llamaChoosesDevices bool = false,
+        threads int32 = 0,
+        threadsBatch int32 = 0
     ) {
         RequestedBackend = requestedBackend
         RequestedDevice = requestedDevice
@@ -135,7 +140,20 @@ public class LlamaPlacement {
         Devices = devices
         FallbackReason = fallbackReason
         LlamaChoosesDevices = llamaChoosesDevices
+        Threads = threads
+        ThreadsBatch = threadsBatch
     }
+
+    public func WithThreads(threads int32, threadsBatch int32) LlamaPlacement -> LlamaPlacement(
+        RequestedBackend,
+        RequestedDevice,
+        RequestedGpuLayers,
+        Devices,
+        FallbackReason,
+        LlamaChoosesDevices,
+        threads,
+        threadsBatch
+    )
 
     public prop UsesGpu bool {
         get {
@@ -198,6 +216,13 @@ public class LlamaPlacement {
             sb.Append(", gpu layers $layers")
         } else {
             sb.Append("cpu")
+        }
+        if Threads > 0 && ThreadsBatch > 0 {
+            sb.Append(", threads $Threads, threads_batch $ThreadsBatch")
+        } else if Threads > 0 {
+            sb.Append(", threads $Threads")
+        } else if ThreadsBatch > 0 {
+            sb.Append(", threads_batch $ThreadsBatch")
         }
         if let reason = FallbackReason {
             sb.Append(" [fallback: $reason]")
@@ -693,7 +718,12 @@ public class LlamaLoadedModel {
             let placement = LlamaRuntime.Select(options)
             let (model, contexts, error) = LlamaLoadedModel.TryLoadPool(path, placement, contextParamsPerSlot)
             if model != IntPtr.Zero {
-                return LlamaLoadedModel(model, contexts, placement)
+                let (actualThreads, actualThreadsBatch) = LlamaCppInterop.ReadContextThreadCounts(
+                    contexts[0],
+                    contextParamsPerSlot[0].n_threads,
+                    contextParamsPerSlot[0].n_threads_batch
+                )
+                return LlamaLoadedModel(model, contexts, placement.WithThreads(actualThreads, actualThreadsBatch))
             }
             if !placement.UsesGpu || (options?.RequireGpu ?? false) {
                 throw InvalidOperationException(error)
@@ -711,7 +741,12 @@ public class LlamaLoadedModel {
             if model2 == IntPtr.Zero {
                 throw InvalidOperationException(error2)
             }
-            return LlamaLoadedModel(model2, contexts2, cpu)
+            let (actualThreads2, actualThreadsBatch2) = LlamaCppInterop.ReadContextThreadCounts(
+                contexts2[0],
+                contextParamsPerSlot[0].n_threads,
+                contextParamsPerSlot[0].n_threads_batch
+            )
+            return LlamaLoadedModel(model2, contexts2, cpu.WithThreads(actualThreads2, actualThreadsBatch2))
         }
     }
 }

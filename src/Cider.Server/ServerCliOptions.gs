@@ -30,6 +30,9 @@ public class ServerCliOptions {
     public var FenceNonce string? = nil
     public var ContextSize int32 = 0
     public var ContextPoolSize int32 = 1
+    public var Threads int32 = 0
+    public var ThreadsBatch int32 = 0
+    public var ShowHelp bool = false
     public var StateTruncation StateTruncationPolicy = StateTruncationPolicy.Reject
     public var StateTruncationHeadRatio float64 = 0.5
 
@@ -63,12 +66,18 @@ public class ServerCliOptions {
         }
     }
 
-    // Rejects explicit --context-size or --state-truncation flags when the chosen backend cannot count tokens.
+    // Rejects backend-incompatible flags cleanly before starting the server.
     public func ValidateForBackend(backend ILogitBackend) {
         let hasExplicitBudget = ContextSize > 0 || StateTruncation != StateTruncationPolicy.Reject
         if hasExplicitBudget && !(backend is ITokenCountingBackend) {
             throw NotSupportedException(
                 "Backend '${backend.Name()}' does not support --context-size or --state-truncation (requires an ITokenCountingBackend such as llamacpp, managed, or deterministic)"
+            )
+        }
+        let hasExplicitThreads = Threads > 0 || ThreadsBatch > 0
+        if hasExplicitThreads && !(backend is LlamaCppBackend) && !(SelfTest && BackendKind == "llamacpp") {
+            throw NotSupportedException(
+                "Backend '${backend.Name()}' does not support --threads or --threads-batch (requires --backend llamacpp)"
             )
         }
     }
@@ -190,6 +199,55 @@ public class ServerCliOptions {
                     }
                     opts.ContextPoolSize = parsedPool
                     i = i + 2
+                } else if arg == "--threads" {
+                    if i + 1 >= args.Length {
+                        throw ArgumentOutOfRangeException(
+                            "threads",
+                            "Missing value for --threads; expected an integer >= 1"
+                        )
+                    }
+                    let rawThreads = args[i + 1]
+                    if !Int32.TryParse(
+                        rawThreads,
+                        NumberStyles.Integer,
+                        CultureInfo.InvariantCulture,
+                        out let parsedThreads
+                    ) ||
+                        parsedThreads < 1 {
+                        throw ArgumentOutOfRangeException(
+                            "threads",
+                            rawThreads,
+                            "--threads must be an integer >= 1 (got '$rawThreads')"
+                        )
+                    }
+                    opts.Threads = parsedThreads
+                    i = i + 2
+                } else if arg == "--threads-batch" {
+                    if i + 1 >= args.Length {
+                        throw ArgumentOutOfRangeException(
+                            "threadsBatch",
+                            "Missing value for --threads-batch; expected an integer >= 1"
+                        )
+                    }
+                    let rawThreadsBatch = args[i + 1]
+                    if !Int32.TryParse(
+                        rawThreadsBatch,
+                        NumberStyles.Integer,
+                        CultureInfo.InvariantCulture,
+                        out let parsedThreadsBatch
+                    ) ||
+                        parsedThreadsBatch < 1 {
+                        throw ArgumentOutOfRangeException(
+                            "threadsBatch",
+                            rawThreadsBatch,
+                            "--threads-batch must be an integer >= 1 (got '$rawThreadsBatch')"
+                        )
+                    }
+                    opts.ThreadsBatch = parsedThreadsBatch
+                    i = i + 2
+                } else if arg == "--help" || arg == "-h" {
+                    opts.ShowHelp = true
+                    i = i + 1
                 } else if arg == "--state-truncation" && i + 1 < args.Length {
                     let pol = args[i + 1].Trim().ToLowerInvariant()
                     if pol == "middle" || pol == "keep-head-and-tail" || pol == "truncate-middle" {
@@ -222,5 +280,41 @@ public class ServerCliOptions {
             }
             return opts
         }
+
+        public func HelpText() string -> `Usage: cider-server [options]
+
+Server options:
+  --port N                         HTTP port to listen on (default: 8080)
+  --model NAME                     Served model identifier (default: jev-1.13.0)
+  --backend KIND                   Backend: ollama | llamacpp | managed | deterministic (default: ollama)
+  --ollama-url URL                 Ollama base URL (default: http://127.0.0.1:11434)
+  --gguf PATH_OR_TAG               GGUF file path or Ollama model tag for llamacpp/managed
+  --max-inflight N                 Maximum concurrent HTTP requests (default: 8)
+  --request-timeout-ms N           Default per-request timeout in ms (default: 0, disabled)
+  --api-key KEY                    Optional Bearer API key
+  --enforce-model-id               Reject requests whose model field does not match --model
+  --self-test                      Run built-in smoke test and exit
+  -h, --help                       Show this help message and exit
+
+llama.cpp backend options:
+  --gpu-layers N                   GPU layers to offload (-1 = all, 0 = CPU only; default: -1)
+  --llama-backend NAME             auto | cpu | vulkan | cuda | metal (default: auto)
+  --llama-device DEVICES           Comma-separated ggml device names (e.g. Vulkan1)
+  --require-gpu                    Fail instead of falling back to CPU
+  --list-devices                   Print registered ggml backends/devices and exit
+  --context-pool-size N            Independent llama_context slots sharing one model (alias: --concurrency; default: 1)
+  --threads N                      CPU threads per context for decoding/generation (llama.cpp n_threads; >= 1)
+  --threads-batch N                CPU threads per context for prompt/batch processing (llama.cpp n_threads_batch; >= 1)
+
+Prompt, cache, and budgeting options:
+  --policy NAME                    v1 | state-first-v1 | tev1 | decider (default: v1)
+  --fence-nonce VALUE              process | <hex> | auto
+  --no-prefix-cache                Disable cross-request prefix state reuse
+  --prefix-cache-entries N         Max hybrid/recurrent prefix snapshots (0 disables)
+  --prefix-cache-max-mb N          Max hybrid/recurrent prefix cache size in MiB (0 disables)
+  --context-size N                 Context window token budget (alias: --n-ctx; default: 8192 for llamacpp)
+  --state-truncation POLICY        reject | middle | head | tail (default: reject)
+  --state-truncation-head-ratio R  Fraction of state kept at head under middle truncation (0..1; default: 0.5)
+`
     }
 }
