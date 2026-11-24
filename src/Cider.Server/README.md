@@ -40,13 +40,16 @@ Prompt policy & cross-request prefix cache: `--policy v1|state-first-v1|tev1|dec
 the evaluated `System + State` KV prefix across consecutive requests with different questions), `--fence-nonce process|<hex>|auto`,
 `--no-prefix-cache`, `--prefix-cache-entries N`, and `--prefix-cache-max-mb N`.
 
+Context window & state budgeting: `--context-size N` (alias `--n-ctx N`, default `8192` for `llamacpp`),
+`--state-truncation reject|middle|head|tail` (default `reject`), and `--state-truncation-head-ratio <0..1>` (default `0.5`).
+
 ## Endpoints & Wire Contract
 
 - `POST /v1/systemone` and `POST /v1/classifier`: Evaluates `choice`, `score`, and `noul` questions over a shared `state` or `messages` payload.
 - `GET /v1/models`: Returns the served model inventory in OpenAI list format.
 - `GET /health`: Health probe returning `{"status":"ok","model":"..."}`.
-- **Diagnostic Headers**: `x-systemone-label-mass`, `x-systemone-branches`, and `x-systemone-cached-tokens`.
-- **Error Semantics**: Returns Jev 1.13-compatible `400` / `422` validation `detail` arrays, `401` on invalid Bearer token, `499` on cancelled requests, `502` on low label mass, `504` when a request exceeds `--request-timeout-ms` or the `X-SystemOne-Timeout-Ms` header, and `529` (`Retry-After: 1`) when concurrent requests exceed `--max-inflight`.
+- **Diagnostic Headers**: `x-systemone-label-mass`, `x-systemone-branches`, `x-systemone-cached-tokens`, `x-systemone-state-tokens-used`, `x-systemone-state-tokens-dropped`, `x-systemone-state-truncated`, and `x-systemone-context-window-tokens` (when bounded).
+- **Error Semantics**: Returns Jev 1.13-compatible `400` / `422` validation `detail` arrays, `401` on invalid Bearer token, `413` (`code: "state_too_large"` with token budget counts) when the planned prompt exceeds the context window under `reject` (or fixed overhead exceeds the window), `499` on cancelled requests, `502` on low label mass, `504` when a request exceeds `--request-timeout-ms` or the `X-SystemOne-Timeout-Ms` header, and `529` (`Retry-After: 1`) when concurrent requests exceed `--max-inflight`.
 
 ## License
 

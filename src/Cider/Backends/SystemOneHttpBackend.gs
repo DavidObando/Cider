@@ -134,14 +134,12 @@ public class SystemOneHttpBackend : ILogitBackend {
                             respText,
                             request
                         )
-                        if !hasCachedTokensField {
-                            ApplyDiagnosticResponseHeaders(parsed, response)
-                        }
+                        ApplyDiagnosticResponseHeaders(parsed, response, hasCachedTokensField)
                         ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                         return parsed
                     }
 
-                    ThrowIfUpstreamCancelledOrTimedOut(statusCode, respText, callDeadline, cancellationToken)
+                    ThrowIfUpstreamStructuredError(statusCode, respText, callDeadline, cancellationToken)
                     ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
 
                     if SystemOneHttpBackend.IsRetryableStatusCode(statusCode) && attempt + 1 < maxAttempts {
@@ -226,14 +224,12 @@ public class SystemOneHttpBackend : ILogitBackend {
                             respText,
                             request
                         )
-                        if !hasCachedTokensField {
-                            ApplyDiagnosticResponseHeaders(parsed, response)
-                        }
+                        ApplyDiagnosticResponseHeaders(parsed, response, hasCachedTokensField)
                         ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                         return parsed
                     }
 
-                    ThrowIfUpstreamCancelledOrTimedOut(statusCode, respText, callDeadline, cancellationToken)
+                    ThrowIfUpstreamStructuredError(statusCode, respText, callDeadline, cancellationToken)
                     ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
 
                     if SystemOneHttpBackend.IsRetryableStatusCode(statusCode) && attempt + 1 < maxAttempts {
@@ -264,8 +260,12 @@ public class SystemOneHttpBackend : ILogitBackend {
         }
     }
 
-    private func ApplyDiagnosticResponseHeaders(parsed DecisionResponse, response HttpResponseMessage) {
-        if response.Headers.TryGetValues("x-systemone-cached-tokens", out let values) {
+    private func ApplyDiagnosticResponseHeaders(
+        parsed DecisionResponse,
+        response HttpResponseMessage,
+        hasCachedTokensField bool
+    ) {
+        if !hasCachedTokensField && response.Headers.TryGetValues("x-systemone-cached-tokens", out let values) {
             for raw in values {
                 if Int32.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out let cached) &&
                     cached >= 0 {
@@ -274,6 +274,67 @@ public class SystemOneHttpBackend : ILogitBackend {
                 }
             }
         }
+
+        var hasStateBudgetHeader = false
+        var usedTokens = parsed.StateBudget.StateTokensUsed
+        var droppedTokens = parsed.StateBudget.StateTokensDropped
+        var ctxWindow = parsed.StateBudget.ContextWindowTokens
+        var truncated = parsed.StateBudget.StateTruncated
+
+        if TryGetNonNegativeIntHeader(response, "x-systemone-state-tokens-used", out let usedVal) {
+            usedTokens = usedVal
+            hasStateBudgetHeader = true
+        }
+        if TryGetNonNegativeIntHeader(response, "x-systemone-state-tokens-dropped", out let droppedVal) {
+            droppedTokens = droppedVal
+            hasStateBudgetHeader = true
+        }
+        if TryGetNonNegativeIntHeader(response, "x-systemone-context-window-tokens", out let ctxVal) {
+            ctxWindow = ctxVal
+            hasStateBudgetHeader = true
+        }
+        if response.Headers.TryGetValues("x-systemone-state-truncated", out let truncVals) {
+            for raw in truncVals {
+                let norm = raw.Trim().ToLowerInvariant()
+                if norm == "true" || norm == "1" {
+                    truncated = true
+                    hasStateBudgetHeader = true
+                    break
+                }
+                if norm == "false" || norm == "0" {
+                    truncated = false
+                    hasStateBudgetHeader = true
+                    break
+                }
+            }
+        }
+
+        if hasStateBudgetHeader {
+            parsed.StateBudget = StateBudgetInfo(
+                ctxWindow,
+                usedTokens + droppedTokens,
+                usedTokens,
+                droppedTokens,
+                truncated || droppedTokens > 0,
+                parsed.StateBudget.Policy,
+                parsed.StateBudget.PromptTokensBeforeTruncation,
+                parsed.StateBudget.PromptTokensAfterBudgeting
+            )
+        }
+    }
+
+    private func TryGetNonNegativeIntHeader(response HttpResponseMessage, headerName string, out value int32) bool {
+        value = 0
+        if response.Headers.TryGetValues(headerName, out let values) {
+            for raw in values {
+                if Int32.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out let parsedVal) &&
+                    parsedVal >= 0 {
+                    value = parsedVal
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func ThrowIfLocalCancelledOrExpired(
@@ -431,13 +492,19 @@ public class SystemOneHttpBackend : ILogitBackend {
         }
     }
 
-    private func ThrowIfUpstreamCancelledOrTimedOut(
+    private func ThrowIfUpstreamStructuredError(
         statusCode int32,
         respText string,
         callDeadline DateTimeOffset?,
         cancellationToken CancellationToken
     ) {
         let (code, errMsg) = SystemOneHttpBackend.TryParseStructuredError(respText)
+        if statusCode == 413 && code == "state_too_large" || code == "state_too_large" {
+            let (ctxTok, reqTok, origStateTok, availStateTok) = SystemOneHttpBackend.TryParseStateTooLargeDetails(
+                respText
+            )
+            throw StateTooLargeException(ctxTok, reqTok, origStateTok, availStateTok, errMsg)
+        }
         if statusCode == 504 && code == "deadline_exceeded" {
             let msg = if let m = errMsg && m.Length > 0 {
                 m
@@ -485,6 +552,43 @@ public class SystemOneHttpBackend : ILogitBackend {
     }
 
     shared {
+        public func TryParseStateTooLargeDetails(respText string)(
+            contextWindowTokens int32,
+            requiredTokens int32,
+            originalStateTokens int32,
+            availableStateTokens int32
+        ) {
+            if string.IsNullOrWhiteSpace(respText) {
+                return 0, 0, 0, 0
+            }
+            try {
+                using let doc = JsonDocument.Parse(respText)
+                let root = doc.RootElement
+                if root.ValueKind != JsonValueKind.Object {
+                    return 0, 0, 0, 0
+                }
+                var ctxTok = 0
+                var reqTok = 0
+                var origStateTok = 0
+                var availStateTok = 0
+                if root.TryGetProperty("context_window_tokens", out let cElem) && cElem.TryGetInt32(out let cVal) {
+                    ctxTok = cVal
+                }
+                if root.TryGetProperty("required_tokens", out let rElem) && rElem.TryGetInt32(out let rVal) {
+                    reqTok = rVal
+                }
+                if root.TryGetProperty("original_state_tokens", out let oElem) && oElem.TryGetInt32(out let oVal) {
+                    origStateTok = oVal
+                }
+                if root.TryGetProperty("available_state_tokens", out let aElem) && aElem.TryGetInt32(out let aVal) {
+                    availStateTok = aVal
+                }
+                return ctxTok, reqTok, origStateTok, availStateTok
+            } catch (JsonException) {
+                return 0, 0, 0, 0
+            }
+        }
+
         public func TryParseStructuredError(respText string)(code string?, message string?) {
             if string.IsNullOrWhiteSpace(respText) {
                 return nil, nil
@@ -812,6 +916,7 @@ public class SystemOneHttpBackend : ILogitBackend {
             scoreRes.BranchResults = branchResults
             scoreRes.TotalInputTokens = response.Usage.InputTokens
             scoreRes.TotalCachedTokens = response.Usage.CachedTokens
+            scoreRes.StateBudget = response.StateBudget
             return scoreRes
         }
 

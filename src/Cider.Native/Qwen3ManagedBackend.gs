@@ -29,12 +29,13 @@ public class ManagedTransformerLayer {
 
 // Pure managed G# ILogitBackend that loads GGUF v3 weights directly and scores PlannedPromptBatch
 // branches via GgufTokenizer, transformer/embedding projection, and SelectiveLmHead K-row dot products.
-public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
+public class Qwen3ManagedBackend : ILogitBackend, ITokenCountingBackend, IDisposable {
     private var ggufFile GgufFile
     private var ownsGgufFile bool = false
     private var tokenizer GgufTokenizer
     private var embdDim int32 = 0
     private var vocabSize int32 = 0
+    private var contextWindowTokens int32 = 0
     private var rmsEpsilon float32 = 1e-6F
 
     private var tokenEmbdBytes[]uint8 = []uint8{}
@@ -140,6 +141,13 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
             tokenizer.VocabSize
         }
 
+        let detectedCtx = gguf.GetInt64("$arch.context_length", gguf.GetInt64("qwen3.context_length", 0L))
+        contextWindowTokens = if detectedCtx > 0L {
+            int32(Math.Min(detectedCtx, int64(Int32.MaxValue)))
+        } else {
+            0
+        }
+
         let eps = gguf.GetFloat64(
             "$arch.attention.layer_norm_rms_epsilon",
             gguf.GetFloat64("qwen3.attention.layer_norm_rms_epsilon", 1e-6)
@@ -210,12 +218,27 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
     public prop Tokenizer GgufTokenizer -> tokenizer
     public prop EmbeddingDimension int32 -> embdDim
     public prop VocabSize int32 -> vocabSize
+    public prop ContextWindowTokens int32 {
+        get -> contextWindowTokens
+        set -> contextWindowTokens = if value > 0 {
+            value
+        } else {
+            0
+        }
+    }
     public prop OutputWeightType GgmlType -> outputWeightType
     public prop LayerCount int32 -> layers.Length
 
     public func Name() string -> "qwen3-managed"
 
     public func (ILogitBackend) Name() string -> "qwen3-managed"
+
+    public func CountTokens(text string, addSpecial bool = false, parseSpecial bool = true) int32 {
+        if text.Length == 0 {
+            return 0
+        }
+        return tokenizer.Encode(text, parseSpecial).Length
+    }
 
     // Scores all branches in a PlannedPromptBatch using shared-prefix tokenization and SelectiveLmHead.
     public func ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
@@ -273,6 +296,9 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
                 .Length > 0 {
                 suffixTokens = tokenizer.Encode(branch.QuestionSuffix, true)
                 branchTokenCount = sharedCount + suffixTokens.Length
+                if contextWindowTokens > 0 && branchTokenCount > contextWindowTokens {
+                    throw StateTooLargeException(contextWindowTokens, branchTokenCount)
+                }
                 let suffixSum = SumTokenEmbeddings(suffixTokens, cancellationToken)
                 let combined = [embdDim]float32
                 for d in 0 ... embdDim {
@@ -292,6 +318,9 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
                     tokenizer.Encode(promptText, true)
                 }
                 branchTokenCount = fullTokens.Length
+                if contextWindowTokens > 0 && branchTokenCount > contextWindowTokens {
+                    throw StateTooLargeException(contextWindowTokens, branchTokenCount)
+                }
                 normHidden = ComputeNormalizedHiddenState(fullTokens, cancellationToken)
             }
 
@@ -303,11 +332,7 @@ public class Qwen3ManagedBackend : ILogitBackend, IDisposable {
             for i in 0 ... labelCount {
                 let resolvedId = tokenizer.ResolveSingleTokenLabel(branch.Labels[i].LabelToken)
                 if !seenTokenIds.Add(resolvedId) {
-                    throw DecisionValidationException(
-                        422,
-                        "labels",
-                        "Duplicate token ID resolved for branch labels"
-                    )
+                    throw DecisionValidationException(422, "labels", "Duplicate token ID resolved for branch labels")
                 }
                 candidateIds[i] = resolvedId
             }

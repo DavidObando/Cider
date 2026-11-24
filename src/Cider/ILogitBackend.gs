@@ -50,6 +50,19 @@ public class BatchScoreResult {
     public var BranchResults[]BranchLogitResult = []BranchLogitResult{}
     public var TotalInputTokens int32 = 0
     public var TotalCachedTokens int32 = 0
+    // Optional state budget reported by a remote backend (e.g. SystemOneHttpBackend diagnostic headers).
+    public var StateBudget StateBudgetInfo? = nil
+}
+
+// Optional token-counting and context-window capability implemented by tokenizer-backed ILogitBackends.
+public interface ITokenCountingBackend {
+    // Maximum context window in tokens supported by the backend, or 0 when unknown/unbounded.
+    prop ContextWindowTokens int32 {
+        get;
+    }
+
+    // Counts exact tokens for the given text using the backend's tokenizer.
+    func CountTokens(text string, addSpecial bool = false, parseSpecial bool = true) int32;
 }
 
 internal shared class LogitBackendDefaults {

@@ -3,6 +3,7 @@ package Cider.Server
 import Cider
 import Cider.Native
 import System
+import System.Globalization
 
 // Parsed CLI configuration for cider-server, using negative sentinels (-1) for omitted cache limits
 // so explicit 0 values (--prefix-cache-entries 0 / --prefix-cache-max-mb 0) propagate cleanly.
@@ -27,6 +28,9 @@ public class ServerCliOptions {
     public var PrefixCacheEntries int32 = -1
     public var PrefixCacheMaxMb int32 = -1
     public var FenceNonce string? = nil
+    public var ContextSize int32 = 0
+    public var StateTruncation StateTruncationPolicy = StateTruncationPolicy.Reject
+    public var StateTruncationHeadRatio float64 = 0.5
 
     public func ApplyPrefixCacheLimits(cache PrefixStateCache) {
         if PrefixCacheEntries >= 0 {
@@ -43,6 +47,18 @@ public class ServerCliOptions {
         }
         if PrefixCacheMaxMb >= 0 {
             llama.PrefixCacheMaxBytes = int64(PrefixCacheMaxMb) * 1024L * 1024L
+        }
+    }
+
+    public func ApplyToDecisionOptions(options DecisionOptions) {
+        options.Policy = Policy
+        if let fn = FenceNonce {
+            options.FenceNonce = fn
+        }
+        options.StateTruncation = StateTruncation
+        options.StateTruncationHeadRatio = StateTruncationHeadRatio
+        if ContextSize > 0 {
+            options.MaxContextTokens = ContextSize
         }
     }
 
@@ -133,6 +149,34 @@ public class ServerCliOptions {
                         CanonicalJson.GenerateFenceNonce()
                     } else {
                         fn
+                    }
+                    i = i + 2
+                } else if (arg == "--context-size" || arg == "--n-ctx") && i + 1 < args.Length {
+                    if Int32.TryParse(args[i + 1], out let parsedCtx) && parsedCtx > 0 {
+                        opts.ContextSize = parsedCtx
+                    }
+                    i = i + 2
+                } else if arg == "--state-truncation" && i + 1 < args.Length {
+                    let pol = args[i + 1].Trim().ToLowerInvariant()
+                    if pol == "middle" || pol == "keep-head-and-tail" || pol == "truncate-middle" {
+                        opts.StateTruncation = StateTruncationPolicy.KeepHeadAndTail
+                    } else if pol == "head" || pol == "keep-head" {
+                        opts.StateTruncation = StateTruncationPolicy.KeepHead
+                    } else if pol == "tail" || pol == "keep-tail" {
+                        opts.StateTruncation = StateTruncationPolicy.KeepTail
+                    } else if pol == "reject" {
+                        opts.StateTruncation = StateTruncationPolicy.Reject
+                    }
+                    i = i + 2
+                } else if arg == "--state-truncation-head-ratio" && i + 1 < args.Length {
+                    if Double.TryParse(
+                        args[i + 1],
+                        NumberStyles.Float,
+                        CultureInfo.InvariantCulture,
+                        out let parsedRatio
+                    ) &&
+                        !Double.IsNaN(parsedRatio) {
+                        opts.StateTruncationHeadRatio = Math.Clamp(parsedRatio, 0.0, 1.0)
                     }
                     i = i + 2
                 } else if arg == "--self-test" {

@@ -13,14 +13,16 @@ import System.Threading.Tasks
 // In-process libllama (CPU, Metal, Vulkan or CUDA) execution backend that loads GGUF weights once,
 // evaluates the shared state prefix once on seq_id=0, reuses/branches prefix KV or
 // recurrent state across question branches, and reads exact vocabulary logits via float*.
-public class LlamaCppBackend : ILogitBackend, IDisposable {
+public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable {
     private let gate SemaphoreSlim = SemaphoreSlim(1, 1)
+    private let vocabLock ReaderWriterLockSlim = ReaderWriterLockSlim()
     private let modelPath string
     private let modelName string
     private let gpuLayers int32
     private let placement LlamaPlacement
     private let contextSize uint32
     private let batchSize uint32
+    private var actualContextSize int32 = 0
     private var modelPtr nint = IntPtr.Zero
     private var ctxPtr nint = IntPtr.Zero
     private var vocabPtr nint = IntPtr.Zero
@@ -105,10 +107,15 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         } else {
             8192U
         }
-        batchSize = if nBatch > 0U {
+        let requestedBatch = if nBatch > 0U {
             nBatch
         } else {
             2048U
+        }
+        batchSize = if requestedBatch > contextSize {
+            contextSize
+        } else {
+            requestedBatch
         }
 
         LlamaCppInterop.EnsureBackendInitialized()
@@ -149,6 +156,13 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         vocabPtr = LlamaCppInterop.llama_model_get_vocab(loadedModel)
         memPtr = LlamaCppInterop.llama_get_memory(createdCtx)
         nVocab = LlamaCppInterop.llama_vocab_n_tokens(vocabPtr)
+        let nativeCtx = LlamaCppInterop.llama_n_ctx(createdCtx)
+        let resolvedCtx = if nativeCtx > 0U {
+            nativeCtx
+        } else {
+            contextSize
+        }
+        actualContextSize = int32(Math.Min(resolvedCtx, uint32(Int32.MaxValue)))
         isHybridOrRecurrent = LlamaCppInterop.llama_model_is_hybrid(loadedModel) != uint8(0) ||
             LlamaCppInterop.llama_model_is_recurrent(loadedModel) != uint8(0)
 
@@ -252,6 +266,7 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
     public prop ModelPath string -> modelPath
     public prop ModelName string -> modelName
     public prop VocabSize int32 -> nVocab
+    public prop ContextWindowTokens int32 -> actualContextSize
     public prop IsHybridOrRecurrent bool -> isHybridOrRecurrent
     // GPU layers in effect: the requested count when the model was offloaded, 0 on the CPU.
     public prop NGpuLayers int32 -> gpuLayers
@@ -360,8 +375,24 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
 
     // Tokenizes UTF-8 text into model vocabulary token IDs using llama_tokenize.
     public func Tokenize(text string, addSpecial bool = false, parseSpecial bool = true)[]int32 {
-        EnsureNotDisposed()
-        return LlamaVocabulary(vocabPtr).Tokenize(text, addSpecial, parseSpecial)
+        vocabLock.EnterReadLock()
+        try {
+            EnsureNotDisposed()
+            return LlamaVocabulary(vocabPtr).Tokenize(text, addSpecial, parseSpecial)
+        } finally {
+            vocabLock.ExitReadLock()
+        }
+    }
+
+    // Counts exact tokens for UTF-8 text using llama_tokenize without allocating a token buffer.
+    public func CountTokens(text string, addSpecial bool = false, parseSpecial bool = true) int32 {
+        vocabLock.EnterReadLock()
+        try {
+            EnsureNotDisposed()
+            return LlamaVocabulary(vocabPtr).CountTokens(text, addSpecial, parseSpecial)
+        } finally {
+            vocabLock.ExitReadLock()
+        }
     }
 
     // Resolves a single-token option label (e.g. "A", "B", "0", "1") to its vocabulary token ID.
@@ -451,6 +482,7 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         let gen = Interlocked.Increment(ref activeRequestGen)
         WriteAbortFlag(0)
         var reg CancellationTokenRegistration = default
+        var touchedNativeMemory = false
         var needsMemoryCleanup = false
         let reuseAcrossRequests = Volatile.Read(in enableCrossRequestPrefixCache) != 0
         var prefixSnapshotBytes[]?uint8 = nil
@@ -474,10 +506,27 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
             let prefixLen = prefixTokens.Length
             cancellationToken.ThrowIfCancellationRequested()
 
-            let firstSuffixTokens = Tokenize(batch.Branches[0].QuestionSuffix, false, true)
+            let branchSuffixTokens = [branchCount][]int32
+            var maxTotalTokens = prefixLen
+            for b in 0 ... branchCount {
+                cancellationToken.ThrowIfCancellationRequested()
+                let sTok = Tokenize(batch.Branches[b].QuestionSuffix, false, true)
+                branchSuffixTokens[b] = sTok
+                let total = prefixLen + sTok.Length
+                if total > maxTotalTokens {
+                    maxTotalTokens = total
+                }
+            }
+
+            if actualContextSize > 0 && maxTotalTokens > actualContextSize {
+                throw StateTooLargeException(actualContextSize, maxTotalTokens)
+            }
+
+            let firstSuffixTokens = branchSuffixTokens[0]
             let needPrefixLogits = firstSuffixTokens.Length == 0
             cancellationToken.ThrowIfCancellationRequested()
 
+            touchedNativeMemory = true
             var reusedPrefixLen = 0
             var evaluatedPrefixLen = 0
 
@@ -620,11 +669,7 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
             for b in 0 ... branchCount {
                 cancellationToken.ThrowIfCancellationRequested()
                 let branch = batch.Branches[b]
-                let suffixTokens = if b == 0 {
-                    firstSuffixTokens
-                } else {
-                    Tokenize(branch.QuestionSuffix, false, true)
-                }
+                let suffixTokens = branchSuffixTokens[b]
 
                 var branchReusedPrefix = if b == 0 {
                     reusedPrefixLen
@@ -796,7 +841,9 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
             batchRes.TotalCachedTokens = totalCached
             return batchRes
         } catch (Exception) {
-            needsMemoryCleanup = true
+            if touchedNativeMemory {
+                needsMemoryCleanup = true
+            }
             rethrow
         } finally {
             // Invalidate generation before disposing the registration so any concurrent callback becomes a no-op,
@@ -1040,33 +1087,38 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         WriteAbortFlag(1)
         gate.Wait()
         try {
-            if disposed {
-                return
-            }
-            disposed = true
-            prefixTracker.Reset()
-            prefixStateCache.Clear()
-
-            if ctxPtr != IntPtr.Zero {
-                try {
-                    LlamaCppInterop.llama_set_abort_callback(ctxPtr, IntPtr.Zero, IntPtr.Zero)
-                } catch (EntryPointNotFoundException) { }
-                LlamaCppInterop.llama_free(ctxPtr)
-                ctxPtr = IntPtr.Zero
-            }
-            if modelPtr != IntPtr.Zero {
-                LlamaCppInterop.llama_model_free(modelPtr)
-                modelPtr = IntPtr.Zero
-            }
-            vocabPtr = IntPtr.Zero
-            memPtr = IntPtr.Zero
-            if abortFlagPtr != IntPtr.Zero {
-                LlamaCppBackend.pollObservers.TryRemove(abortFlagPtr, out let _)
-                if LlamaCppBackend.pollObservers.IsEmpty {
-                    Volatile.Write(ref LlamaCppBackend.hasNativePollObserver, 0)
+            vocabLock.EnterWriteLock()
+            try {
+                if disposed {
+                    return
                 }
-                Marshal.FreeHGlobal(abortFlagPtr)
-                abortFlagPtr = IntPtr.Zero
+                disposed = true
+                prefixTracker.Reset()
+                prefixStateCache.Clear()
+
+                if ctxPtr != IntPtr.Zero {
+                    try {
+                        LlamaCppInterop.llama_set_abort_callback(ctxPtr, IntPtr.Zero, IntPtr.Zero)
+                    } catch (EntryPointNotFoundException) { }
+                    LlamaCppInterop.llama_free(ctxPtr)
+                    ctxPtr = IntPtr.Zero
+                }
+                if modelPtr != IntPtr.Zero {
+                    LlamaCppInterop.llama_model_free(modelPtr)
+                    modelPtr = IntPtr.Zero
+                }
+                vocabPtr = IntPtr.Zero
+                memPtr = IntPtr.Zero
+                if abortFlagPtr != IntPtr.Zero {
+                    LlamaCppBackend.pollObservers.TryRemove(abortFlagPtr, out let _)
+                    if LlamaCppBackend.pollObservers.IsEmpty {
+                        Volatile.Write(ref LlamaCppBackend.hasNativePollObserver, 0)
+                    }
+                    Marshal.FreeHGlobal(abortFlagPtr)
+                    abortFlagPtr = IntPtr.Zero
+                }
+            } finally {
+                vocabLock.ExitWriteLock()
             }
         } finally {
             gate.Release()

@@ -21,6 +21,24 @@ public class DecisionClient {
 
     public prop Backend ILogitBackend -> backend
 
+    // Counts exact prompt tokens for a planned DecisionRequest against the effective context window.
+    // Throws NotSupportedException if the configured backend does not implement ITokenCountingBackend.
+    public func CountPromptTokens(request DecisionRequest) PromptTokenCount {
+        if backend is ITokenCountingBackend tokenizer {
+            return StateBudgeter.CountPromptTokens(request, tokenizer)
+        }
+        throw NotSupportedException("Backend '${backend.Name()}' does not support prompt token counting")
+    }
+
+    // Attempts to count exact prompt tokens for a planned DecisionRequest; returns nil if the backend
+    // does not implement ITokenCountingBackend.
+    public func TryCountPromptTokens(request DecisionRequest) PromptTokenCount? {
+        if backend is ITokenCountingBackend tokenizer {
+            return StateBudgeter.CountPromptTokens(request, tokenizer)
+        }
+        return nil
+    }
+
     // Evaluates a DecisionRequest and returns calibrated probabilities and confidences.
     public func Decide(request DecisionRequest) DecisionResponse {
         return DecideCore(request, nil, CancellationToken.None)
@@ -113,6 +131,8 @@ public class DecisionClient {
             return DecisionOutcome.Cancelled(ex, sw.Elapsed)
         } catch (ex LowLabelMassException) {
             return DecisionOutcome.NoAnswer(ex, sw.Elapsed)
+        } catch (ex StateTooLargeException) {
+            return DecisionOutcome.StateTooLarge(ex, sw.Elapsed)
         } catch (ex Exception) {
             return DecisionOutcome.Failed(ex, sw.Elapsed)
         }
@@ -135,6 +155,8 @@ public class DecisionClient {
             return DecisionOutcome.Cancelled(ex, sw.Elapsed)
         } catch (ex LowLabelMassException) {
             return DecisionOutcome.NoAnswer(ex, sw.Elapsed)
+        } catch (ex StateTooLargeException) {
+            return DecisionOutcome.StateTooLarge(ex, sw.Elapsed)
         } catch (ex Exception) {
             return DecisionOutcome.Failed(ex, sw.Elapsed)
         }
@@ -149,11 +171,7 @@ public class DecisionClient {
 
         let (hasDeadline, remaining, budget, deadline) = ResolveDeadlineBudget(request.Options, explicitTimeout)
         if hasDeadline && remaining <= TimeSpan.Zero {
-            throw DecisionDeadlineExceededException(
-                FormatDeadlineMessage(budget, deadline, true),
-                budget,
-                deadline
-            )
+            throw DecisionDeadlineExceededException(FormatDeadlineMessage(budget, deadline, true), budget, deadline)
         }
 
         let effectiveDeadline DateTimeOffset? = if hasDeadline {
@@ -179,12 +197,15 @@ public class DecisionClient {
             }
 
             ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
-            let batch = PromptPlanner.Plan(request)
-            batch.EffectiveDeadline = effectiveDeadline
-            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
-
+            var batch PlannedPromptBatch
+            var localBudget StateBudgetInfo? = nil
             var scoreResult BatchScoreResult
             try {
+                let (plannedBatch, budgetInfo) = PlanForExecution(request, effectiveToken)
+                batch = plannedBatch
+                localBudget = budgetInfo
+                batch.EffectiveDeadline = effectiveDeadline
+                ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
                 scoreResult = backend.ScoreBatch(batch, request, effectiveToken)
             } catch (ex OperationCanceledException) {
                 if cancellationToken.IsCancellationRequested {
@@ -205,7 +226,7 @@ public class DecisionClient {
             }
 
             ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
-            let resp = BuildResponse(batch, request, scoreResult)
+            let resp = BuildResponse(batch, request, scoreResult, localBudget)
             ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
             return resp
         } finally {
@@ -223,11 +244,7 @@ public class DecisionClient {
 
         let (hasDeadline, remaining, budget, deadline) = ResolveDeadlineBudget(request.Options, explicitTimeout)
         if hasDeadline && remaining <= TimeSpan.Zero {
-            throw DecisionDeadlineExceededException(
-                FormatDeadlineMessage(budget, deadline, true),
-                budget,
-                deadline
-            )
+            throw DecisionDeadlineExceededException(FormatDeadlineMessage(budget, deadline, true), budget, deadline)
         }
 
         let effectiveDeadline DateTimeOffset? = if hasDeadline {
@@ -253,12 +270,15 @@ public class DecisionClient {
             }
 
             ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
-            let batch = PromptPlanner.Plan(request)
-            batch.EffectiveDeadline = effectiveDeadline
-            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
-
+            var batch PlannedPromptBatch
+            var localBudget StateBudgetInfo? = nil
             var scoreResult BatchScoreResult
             try {
+                let (plannedBatch, budgetInfo) = PlanForExecution(request, effectiveToken)
+                batch = plannedBatch
+                localBudget = budgetInfo
+                batch.EffectiveDeadline = effectiveDeadline
+                ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
                 scoreResult = await backend.ScoreBatchAsync(batch, request, effectiveToken).ConfigureAwait(false)
             } catch (ex OperationCanceledException) {
                 if cancellationToken.IsCancellationRequested {
@@ -279,7 +299,7 @@ public class DecisionClient {
             }
 
             ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
-            let resp = BuildResponse(batch, request, scoreResult)
+            let resp = BuildResponse(batch, request, scoreResult, localBudget)
             ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
             return resp
         } finally {
@@ -288,10 +308,19 @@ public class DecisionClient {
         }
     }
 
-    private func ResolveDeadlineBudget(
-        options DecisionOptions,
-        explicitTimeout TimeSpan?
-    )(
+    private func PlanForExecution(request DecisionRequest, cancellationToken CancellationToken)(
+        batch PlannedPromptBatch,
+        budget StateBudgetInfo?
+    ) {
+        if backend is ITokenCountingBackend tokenizer {
+            let (planned, info) = StateBudgeter.PlanWithBudget(request, tokenizer, cancellationToken)
+            return planned, info
+        }
+        StateBudgeter.ValidateBudgetOptions(request.Options)
+        return PromptPlanner.Plan(request), nil
+    }
+
+    private func ResolveDeadlineBudget(options DecisionOptions, explicitTimeout TimeSpan?)(
         hasDeadline bool,
         remaining TimeSpan,
         budget TimeSpan?,
@@ -344,18 +373,10 @@ public class DecisionClient {
             throw OperationCanceledException(callerToken)
         }
         if let dt = deadlineTimer && dt.IsExpired {
-            throw DecisionDeadlineExceededException(
-                FormatDeadlineMessage(budget, deadline, false),
-                budget,
-                deadline
-            )
+            throw DecisionDeadlineExceededException(FormatDeadlineMessage(budget, deadline, false), budget, deadline)
         }
         if let eff = effectiveDeadline && DateTimeOffset.UtcNow >= eff {
-            throw DecisionDeadlineExceededException(
-                FormatDeadlineMessage(budget, deadline, false),
-                budget,
-                deadline
-            )
+            throw DecisionDeadlineExceededException(FormatDeadlineMessage(budget, deadline, false), budget, deadline)
         }
     }
 
@@ -377,7 +398,8 @@ public class DecisionClient {
     private func BuildResponse(
         batch PlannedPromptBatch,
         request DecisionRequest,
-        scoreResult BatchScoreResult
+        scoreResult BatchScoreResult,
+        localBudget StateBudgetInfo?
     ) DecisionResponse {
         let qCount = request.Questions.Length
         let namedAnswers = [qCount]NamedAnswer
@@ -456,6 +478,7 @@ public class DecisionClient {
             batch.Branches.Length,
             minLabelMass
         )
+        resp.StateBudget = localBudget ?? scoreResult.StateBudget ?? StateBudgetInfo()
         return resp
     }
 

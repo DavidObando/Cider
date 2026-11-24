@@ -134,11 +134,7 @@ public class SystemOneServer : IDisposable {
         requestBody string,
         cancellationToken CancellationToken,
         requestTimeout TimeSpan? = nil
-    )(
-        statusCode int32,
-        headers map[string, string],
-        responseBody string
-    ) {
+    )(statusCode int32, headers map[string, string], responseBody string) {
         let headers = map[string, string]{"Content-Type": "application/json"}
 
         // 1. Optional Bearer API key authentication check
@@ -236,11 +232,7 @@ public class SystemOneServer : IDisposable {
         headers map[string, string],
         cancellationToken CancellationToken,
         requestTimeout TimeSpan?
-    )(
-        statusCode int32,
-        respHeaders map[string, string],
-        responseBody string
-    ) {
+    )(statusCode int32, respHeaders map[string, string], responseBody string) {
         let normMethod = NormalizeMethod(method)
         let normPath = NormalizePath(path)
 
@@ -340,11 +332,7 @@ public class SystemOneServer : IDisposable {
         headers map[string, string],
         cancellationToken CancellationToken,
         requestTimeout TimeSpan?
-    )(
-        statusCode int32,
-        respHeaders map[string, string],
-        responseBody string
-    ) {
+    )(statusCode int32, respHeaders map[string, string], responseBody string) {
         let (parseStatus, parseErrorJson, decisionReq) = SystemOneServer.TryParseDecisionRequest(
             requestBody,
             ServedModelId,
@@ -359,15 +347,7 @@ public class SystemOneServer : IDisposable {
         ApplyEffectiveTimeout(req, requestTimeout)
         try {
             let decisionResp = Client.Decide(req, cancellationToken)
-            headers["x-systemone-label-mass"] = decisionResp
-                .Usage
-                .MinObservedLabelMass
-                .ToString("F4", CultureInfo.InvariantCulture)
-            headers["x-systemone-branches"] = decisionResp.Usage.Branches.ToString(CultureInfo.InvariantCulture)
-            headers["x-systemone-cached-tokens"] = decisionResp
-                .Usage
-                .CachedTokens
-                .ToString(CultureInfo.InvariantCulture)
+            PopulateDiagnosticHeaders(headers, decisionResp)
 
             let effectiveModel = if ServedModelId.Length > 0 {
                 ServedModelId
@@ -376,8 +356,11 @@ public class SystemOneServer : IDisposable {
             }
             let json = SystemOneServer.FormatDecisionResponseJson(decisionResp, effectiveModel)
             return 200, headers, json
+        } catch (ex StateTooLargeException) {
+            return 413, headers, SystemOneServer.FormatStateTooLargeJson(ex)
         } catch (ex DecisionDeadlineExceededException) {
-            return 504, headers, "{\"error\":" + CanonicalJson.EscapeString(ex.Message) + ",\"code\":\"deadline_exceeded\"}"
+            return 504, headers, "{\"error\":" + CanonicalJson.EscapeString(ex.Message) +
+                ",\"code\":\"deadline_exceeded\"}"
         } catch (OperationCanceledException) {
             return 499, headers, "{\"error\":\"Decision cancelled\",\"code\":\"cancelled\"}"
         } catch (ex DecisionValidationException) {
@@ -414,15 +397,7 @@ public class SystemOneServer : IDisposable {
         ApplyEffectiveTimeout(req, requestTimeout)
         try {
             let decisionResp = await Client.DecideAsync(req, cancellationToken).ConfigureAwait(false)
-            headers["x-systemone-label-mass"] = decisionResp
-                .Usage
-                .MinObservedLabelMass
-                .ToString("F4", CultureInfo.InvariantCulture)
-            headers["x-systemone-branches"] = decisionResp.Usage.Branches.ToString(CultureInfo.InvariantCulture)
-            headers["x-systemone-cached-tokens"] = decisionResp
-                .Usage
-                .CachedTokens
-                .ToString(CultureInfo.InvariantCulture)
+            PopulateDiagnosticHeaders(headers, decisionResp)
 
             let effectiveModel = if ServedModelId.Length > 0 {
                 ServedModelId
@@ -431,6 +406,8 @@ public class SystemOneServer : IDisposable {
             }
             let json = SystemOneServer.FormatDecisionResponseJson(decisionResp, effectiveModel)
             return RawHttpResponse(200, headers, json)
+        } catch (ex StateTooLargeException) {
+            return RawHttpResponse(413, headers, SystemOneServer.FormatStateTooLargeJson(ex))
         } catch (ex DecisionDeadlineExceededException) {
             return RawHttpResponse(
                 504,
@@ -450,6 +427,34 @@ public class SystemOneServer : IDisposable {
             return RawHttpResponse(502, headers, SystemOneServer.FormatLowLabelMassJson(ex))
         } catch (ex Exception) {
             return RawHttpResponse(500, headers, "{\"error\":" + CanonicalJson.EscapeString(ex.Message) + "}")
+        }
+    }
+
+    private func PopulateDiagnosticHeaders(headers map[string, string], decisionResp DecisionResponse) {
+        headers["x-systemone-label-mass"] = decisionResp
+            .Usage
+            .MinObservedLabelMass
+            .ToString("F4", CultureInfo.InvariantCulture)
+        headers["x-systemone-branches"] = decisionResp.Usage.Branches.ToString(CultureInfo.InvariantCulture)
+        headers["x-systemone-cached-tokens"] = decisionResp.Usage.CachedTokens.ToString(CultureInfo.InvariantCulture)
+        headers["x-systemone-state-tokens-used"] = decisionResp
+            .StateBudget
+            .StateTokensUsed
+            .ToString(CultureInfo.InvariantCulture)
+        headers["x-systemone-state-tokens-dropped"] = decisionResp
+            .StateBudget
+            .StateTokensDropped
+            .ToString(CultureInfo.InvariantCulture)
+        headers["x-systemone-state-truncated"] = if decisionResp.StateBudget.StateTruncated {
+            "true"
+        } else {
+            "false"
+        }
+        if decisionResp.StateBudget.ContextWindowTokens > 0 {
+            headers["x-systemone-context-window-tokens"] = decisionResp
+                .StateBudget
+                .ContextWindowTokens
+                .ToString(CultureInfo.InvariantCulture)
         }
     }
 
@@ -643,11 +648,7 @@ public class SystemOneServer : IDisposable {
     }
 
     shared {
-        public func TryParseTimeoutHeaderValue(rawHeader string?)(
-            isValid bool,
-            timeout TimeSpan?,
-            errorJson string
-        ) {
+        public func TryParseTimeoutHeaderValue(rawHeader string?)(isValid bool, timeout TimeSpan?, errorJson string) {
             guard let raw = rawHeader else {
                 return true, nil, ""
             }
@@ -655,21 +656,27 @@ public class SystemOneServer : IDisposable {
             if trimmed.Length == 0 {
                 return true, nil, ""
             }
-            if !Double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out let ms) ||
-                Double.IsNaN(ms) ||
-                Double.IsInfinity(ms) {
+            if !Double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out let ms) || Double.IsNaN(
+                ms
+            ) ||
+                Double
+                .IsInfinity(ms) {
                 return false, nil, "{\"error\":\"Invalid X-SystemOne-Timeout-Ms header\",\"code\":\"invalid_timeout\"}"
             }
             if ms <= 0.0 {
                 return true, TimeSpan.Zero, ""
             }
             if ms > 922337203685477.0 {
-                return false, nil, "{\"error\":\"X-SystemOne-Timeout-Ms header is out of range\",\"code\":\"invalid_timeout\"}"
+                return false,
+                nil,
+                "{\"error\":\"X-SystemOne-Timeout-Ms header is out of range\",\"code\":\"invalid_timeout\"}"
             }
             try {
                 return true, TimeSpan.FromMilliseconds(ms), ""
             } catch (OverflowException) {
-                return false, nil, "{\"error\":\"X-SystemOne-Timeout-Ms header is out of range\",\"code\":\"invalid_timeout\"}"
+                return false,
+                nil,
+                "{\"error\":\"X-SystemOne-Timeout-Ms header is out of range\",\"code\":\"invalid_timeout\"}"
             } catch (ArgumentException) {
                 return false, nil, "{\"error\":\"Invalid X-SystemOne-Timeout-Ms header\",\"code\":\"invalid_timeout\"}"
             }
@@ -746,6 +753,22 @@ public class SystemOneServer : IDisposable {
             sb.Append(CanonicalJson.EscapeString(ex.QuestionId))
             sb.Append(",\"label_mass\":")
             sb.Append(FormatJsonNumber(ex.ObservedMass))
+            sb.Append('}')
+            return sb.ToString()
+        }
+
+        public func FormatStateTooLargeJson(ex StateTooLargeException) string {
+            let sb = StringBuilder()
+            sb.Append("{\"error\":")
+            sb.Append(CanonicalJson.EscapeString(ex.Message))
+            sb.Append(",\"code\":\"state_too_large\",\"context_window_tokens\":")
+            sb.Append(ex.ContextWindowTokens.ToString(CultureInfo.InvariantCulture))
+            sb.Append(",\"required_tokens\":")
+            sb.Append(ex.RequiredTokens.ToString(CultureInfo.InvariantCulture))
+            sb.Append(",\"original_state_tokens\":")
+            sb.Append(ex.OriginalStateTokens.ToString(CultureInfo.InvariantCulture))
+            sb.Append(",\"available_state_tokens\":")
+            sb.Append(ex.AvailableStateTokens.ToString(CultureInfo.InvariantCulture))
             sb.Append('}')
             return sb.ToString()
         }
@@ -1297,6 +1320,10 @@ public class SystemOneServer : IDisposable {
                 dst.FenceNonce = s.FenceNonce
                 dst.Timeout = s.Timeout
                 dst.Deadline = s.Deadline
+                dst.StateTruncation = s.StateTruncation
+                dst.StateTruncationHeadRatio = s.StateTruncationHeadRatio
+                dst.StateTruncationMarker = s.StateTruncationMarker
+                dst.MaxContextTokens = s.MaxContextTokens
             }
             return dst
         }

@@ -165,21 +165,34 @@ public shared class PromptPlanner {
         return []LabelBinding{LabelBinding("A", "true", trueDesc), LabelBinding("B", "false", falseDesc)}
     }
 
-    // Plans all prompt branches for a validated DecisionRequest.
-    public func Plan(request DecisionRequest) PlannedPromptBatch {
-        ValidateRequest(request)
-
-        let rawNonce = request.Options.FenceNonce ?? ""
-        let nonce = if rawNonce == "auto" {
+    // Resolves the configured FenceNonce ("auto" generates a fresh random 64-bit hex nonce).
+    public func ResolveFenceNonce(options DecisionOptions) string {
+        let rawNonce = options.FenceNonce ?? ""
+        return if rawNonce == "auto" {
             CanonicalJson.GenerateFenceNonce()
         } else {
             rawNonce
         }
+    }
 
+    // Plans all prompt branches for a validated DecisionRequest.
+    public func Plan(request DecisionRequest) PlannedPromptBatch {
+        ValidateRequest(request)
+
+        let nonce = ResolveFenceNonce(request.Options)
         let stateText = RenderStateText(request.State, nonce)
+        return PlanWithResolvedState(request, nonce, stateText)
+    }
+
+    // Plans all prompt branches using a pre-resolved nonce and already-fenced state text.
+    internal func PlanWithResolvedState(
+        request DecisionRequest,
+        nonce string,
+        fencedStateText string
+    ) PlannedPromptBatch {
         let policy = request.Options.Policy
         let noulMode = request.Options.NoulMode
-        let sharedPrefix = BuildSharedPrefix(request, stateText, policy)
+        let sharedPrefix = BuildSharedPrefix(request, fencedStateText, policy)
 
         let branchList = List[PlannedQuestionBranch]()
         for i in 0 ... request.Questions.Length {
@@ -284,7 +297,7 @@ public shared class PromptPlanner {
         return CanonicalJson.FenceState(rendered, nonce)
     }
 
-    private func RenderMessagesJson(messages[]ChatMessage) string {
+    internal func RenderMessagesJson(messages[]ChatMessage) string {
         let sb = StringBuilder()
         sb.Append('[')
         for i in 0 ... messages.Length {
@@ -302,7 +315,7 @@ public shared class PromptPlanner {
         return sb.ToString()
     }
 
-    private func BuildSharedPrefix(request DecisionRequest, stateText string, policy PromptPolicy) string {
+    internal func BuildSharedPrefix(request DecisionRequest, stateText string, policy PromptPolicy) string {
         if policy == PromptPolicy.Tev1 {
             return "<|im_start|>system\n" +
                 Tev1SystemText +

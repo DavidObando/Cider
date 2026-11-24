@@ -51,7 +51,8 @@ Console.WriteLine("Refund P(yes): ${resp.GetAnswer("refund")?.NoulValue}")
 - **Position-Bias Cancellation**: `Permutations = 2` evaluates forward and reversed option orders and averages probabilities.
 - **Anti-Injection State Fencing & Label-Mass Guard**: Random 64-bit hex `<state-{nonce}>` boundary tags and `MinLabelMass` enforcement.
 - **Calibration Math**: Jev 1.13 `ChoiceConfidence` & `ScoreConfidence`, `EntropyConfidence`, `ExpectedCalibrationError` (ECE), `BrierScore`, `NegativeLogLikelihood`, and `FitTemperature`.
-- **Cancellation & Deadlines**: `DecideAsync(..., ct)`, per-request `DecisionOptions.Timeout` / `Deadline`, and non-throwing `TryDecideAsync` / `TryDecideOutcome` returning `DecisionOutcome` (`Succeeded`, `Cancelled`, `DeadlineExceeded`, `NoAnswer`, `Failed`).
+- **Cancellation & Deadlines**: `DecideAsync(..., ct)`, per-request `DecisionOptions.Timeout` / `Deadline`, and non-throwing `TryDecideAsync` / `TryDecideOutcome` returning `DecisionOutcome` (`Succeeded`, `Cancelled`, `DeadlineExceeded`, `NoAnswer`, `StateTooLarge`, `Failed`).
+- **State Token Budgeting & Truncation**: `CountPromptTokens(request)` for exact pre-flight token accounting, opt-in `StateTruncationPolicy` (`Reject` [default], `KeepHeadAndTail`, `KeepHead`, `KeepTail`) that truncates only inside the cryptographic state fence, typed `StateTooLargeException`, and `DecisionResponse.StateBudget` reporting `StateTokensUsed` and `StateTokensDropped`.
 
 ## License
 
