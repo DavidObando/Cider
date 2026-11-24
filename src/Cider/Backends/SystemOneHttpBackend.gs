@@ -351,21 +351,17 @@ public class SystemOneHttpBackend : ILogitBackend {
         callDeadline DateTimeOffset?,
         cancellationToken CancellationToken
     ) {
-        var waitMs = delayMs
         if let deadline = callDeadline {
             let remMs = (deadline - DateTimeOffset.UtcNow).TotalMilliseconds
-            if remMs <= 0.0 {
+            if remMs <= 0.0 || remMs <= float64(delayMs) {
                 throw DecisionDeadlineExceededException(
                     "Decision exceeded deadline ${deadline:O} before retry",
                     nil,
                     deadline
                 )
             }
-            if remMs < float64(waitMs) {
-                waitMs = Math.Max(1, int32(Math.Ceiling(remMs)))
-            }
         }
-        if cancellationToken.WaitHandle.WaitOne(waitMs) {
+        if cancellationToken.WaitHandle.WaitOne(delayMs) {
             cancellationToken.ThrowIfCancellationRequested()
         }
         if let deadline = callDeadline && DateTimeOffset.UtcNow >= deadline {
@@ -382,21 +378,17 @@ public class SystemOneHttpBackend : ILogitBackend {
         callDeadline DateTimeOffset?,
         cancellationToken CancellationToken
     ) {
-        var waitMs = delayMs
         if let deadline = callDeadline {
             let remMs = (deadline - DateTimeOffset.UtcNow).TotalMilliseconds
-            if remMs <= 0.0 {
+            if remMs <= 0.0 || remMs <= float64(delayMs) {
                 throw DecisionDeadlineExceededException(
                     "Decision exceeded deadline ${deadline:O} before retry",
                     nil,
                     deadline
                 )
             }
-            if remMs < float64(waitMs) {
-                waitMs = Math.Max(1, int32(Math.Ceiling(remMs)))
-            }
         }
-        await Task.Delay(waitMs, cancellationToken).ConfigureAwait(false)
+        await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false)
         if let deadline = callDeadline && DateTimeOffset.UtcNow >= deadline {
             throw DecisionDeadlineExceededException(
                 "Decision exceeded deadline ${deadline:O} during retry backoff",
