@@ -1025,4 +1025,123 @@ public class CancellationAndDeadlineTests {
         Assert.Equal(400, int32(badResp.StatusCode))
         Assert.Contains("invalid_timeout", badBody)
     }
+
+    @Fact
+    public async func SystemOneHttpBackend_RetryBackoffExceedingRemainingBudget_FailsFastWithoutSecondAttempt_AsyncAndSync() {
+        let okJson = "{\"model\":\"jev-1.13.0\",\"answers\":{\"team\":{\"type\":\"choice\",\"choice\":\"billing\",\"confidence\":0.9,\"probabilities\":{\"billing\":0.95,\"tech\":0.05}}},\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}"
+
+        // 1. Async path (TryDecideAsync): backoff (5000ms) exceeds remaining budget (1000ms) -> fails fast without sleeping to deadline or sending attempt 2.
+        using let asyncHandler = ScriptedHttpMessageHandler()
+        asyncHandler.Responses.Add((HttpStatusCode.ServiceUnavailable, "{\"error\":\"busy\"}", 0))
+        asyncHandler.Responses.Add((HttpStatusCode.OK, okJson, 0))
+        using let asyncHttp = HttpClient(asyncHandler)
+        let asyncBackend = SystemOneHttpBackend(asyncHttp, "http://127.0.0.1:19999/v1/systemone", nil, 2)
+        asyncBackend.RetryBaseDelayMs = 5000
+        let asyncClient = DecisionClient(asyncBackend, "jev-latest")
+
+        let asyncReq = CancellationAndDeadlineTests.MakeChoiceRequest()
+        asyncReq.Options.Timeout = TimeSpan.FromMilliseconds(1000.0)
+        let swAsync = Stopwatch.StartNew()
+        let asyncOutcome = await asyncClient.TryDecideAsync(asyncReq)
+        swAsync.Stop()
+
+        Assert.Equal(DecisionStatus.DeadlineExceeded, asyncOutcome.Status)
+        Assert.Equal(1, asyncHandler.CallCount)
+        Assert.True(swAsync.ElapsedMilliseconds < 500L, "Async retry backoff should fail fast, took ${swAsync.ElapsedMilliseconds} ms")
+
+        // 2. Sync path (TryDecideOutcome): backoff (5000ms) exceeds remaining budget (1000ms) -> fails fast without sleeping to deadline or sending attempt 2.
+        using let syncHandler = ScriptedHttpMessageHandler()
+        syncHandler.Responses.Add((HttpStatusCode.ServiceUnavailable, "{\"error\":\"busy\"}", 0))
+        syncHandler.Responses.Add((HttpStatusCode.OK, okJson, 0))
+        using let syncHttp = HttpClient(syncHandler)
+        let syncBackend = SystemOneHttpBackend(syncHttp, "http://127.0.0.1:19999/v1/systemone", nil, 2)
+        syncBackend.RetryBaseDelayMs = 5000
+        let syncClient = DecisionClient(syncBackend, "jev-latest")
+
+        let syncReq = CancellationAndDeadlineTests.MakeChoiceRequest()
+        syncReq.Options.Timeout = TimeSpan.FromMilliseconds(1000.0)
+        let swSync = Stopwatch.StartNew()
+        let syncOutcome = syncClient.TryDecideOutcome(syncReq)
+        swSync.Stop()
+
+        Assert.Equal(DecisionStatus.DeadlineExceeded, syncOutcome.Status)
+        Assert.Equal(1, syncHandler.CallCount)
+        Assert.True(swSync.ElapsedMilliseconds < 500L, "Sync retry backoff should fail fast, took ${swSync.ElapsedMilliseconds} ms")
+
+        // 3. Tight-margin stress loop (async & sync): verify no sub-ms tick wake-up ever cuts backoff short and fires attempt 2.
+        for _ in 0 ... 10 {
+            using let tightAsyncHandler = ScriptedHttpMessageHandler()
+            tightAsyncHandler.Responses.Add((HttpStatusCode.ServiceUnavailable, "{\"error\":\"busy\"}", 10))
+            tightAsyncHandler.Responses.Add((HttpStatusCode.OK, okJson, 0))
+            using let tightAsyncHttp = HttpClient(tightAsyncHandler)
+            let tightAsyncBackend = SystemOneHttpBackend(tightAsyncHttp, "http://127.0.0.1:19999/v1/systemone", nil, 2)
+            tightAsyncBackend.RetryBaseDelayMs = 60
+            let tightAsyncClient = DecisionClient(tightAsyncBackend, "jev-latest")
+            let tightAsyncReq = CancellationAndDeadlineTests.MakeChoiceRequest()
+            tightAsyncReq.Options.Timeout = TimeSpan.FromMilliseconds(55.0)
+
+            let tightAsyncOutcome = await tightAsyncClient.TryDecideAsync(tightAsyncReq)
+            Assert.Equal(DecisionStatus.DeadlineExceeded, tightAsyncOutcome.Status)
+            Assert.Equal(1, tightAsyncHandler.CallCount)
+
+            using let tightSyncHandler = ScriptedHttpMessageHandler()
+            tightSyncHandler.Responses.Add((HttpStatusCode.ServiceUnavailable, "{\"error\":\"busy\"}", 10))
+            tightSyncHandler.Responses.Add((HttpStatusCode.OK, okJson, 0))
+            using let tightSyncHttp = HttpClient(tightSyncHandler)
+            let tightSyncBackend = SystemOneHttpBackend(tightSyncHttp, "http://127.0.0.1:19999/v1/systemone", nil, 2)
+            tightSyncBackend.RetryBaseDelayMs = 60
+            let tightSyncClient = DecisionClient(tightSyncBackend, "jev-latest")
+            let tightSyncReq = CancellationAndDeadlineTests.MakeChoiceRequest()
+            tightSyncReq.Options.Timeout = TimeSpan.FromMilliseconds(55.0)
+
+            let tightSyncOutcome = tightSyncClient.TryDecideOutcome(tightSyncReq)
+            Assert.Equal(DecisionStatus.DeadlineExceeded, tightSyncOutcome.Status)
+            Assert.Equal(1, tightSyncHandler.CallCount)
+        }
+    }
+
+    @Fact
+    public async func OllamaRawBackend_RetryBackoffExceedingRemainingBudget_FailsFastWithoutSecondAttempt_AsyncAndSync() {
+        let ollamaOkJson = "{\"model\":\"qwen3:0.6b\",\"prompt_eval_count\":10,\"logprobs\":[{\"token\":\"A\",\"logprob\":-0.1,\"top_logprobs\":[{\"token\":\"A\",\"logprob\":-0.1},{\"token\":\"B\",\"logprob\":-2.5}]}]}"
+
+        // 1. Async path (TryDecideAsync)
+        using let asyncHandler = ScriptedHttpMessageHandler()
+        asyncHandler.Responses.Add((HttpStatusCode.ServiceUnavailable, "{\"error\":\"busy\"}", 0))
+        asyncHandler.Responses.Add((HttpStatusCode.OK, ollamaOkJson, 0))
+        using let asyncHttp = HttpClient(asyncHandler)
+        let asyncBackend = OllamaRawBackend(asyncHttp, "http://127.0.0.1:11434", 20, 1)
+        asyncBackend.MaxRetries = 2
+        asyncBackend.RetryBaseDelayMs = 5000
+        let asyncClient = DecisionClient(asyncBackend, "qwen3:0.6b")
+
+        let asyncReq = CancellationAndDeadlineTests.MakeChoiceRequest()
+        asyncReq.Options.Timeout = TimeSpan.FromMilliseconds(1000.0)
+        let swAsync = Stopwatch.StartNew()
+        let asyncOutcome = await asyncClient.TryDecideAsync(asyncReq)
+        swAsync.Stop()
+
+        Assert.Equal(DecisionStatus.DeadlineExceeded, asyncOutcome.Status)
+        Assert.Equal(1, asyncHandler.CallCount)
+        Assert.True(swAsync.ElapsedMilliseconds < 500L, "Ollama async retry backoff should fail fast, took ${swAsync.ElapsedMilliseconds} ms")
+
+        // 2. Sync path (TryDecideOutcome)
+        using let syncHandler = ScriptedHttpMessageHandler()
+        syncHandler.Responses.Add((HttpStatusCode.ServiceUnavailable, "{\"error\":\"busy\"}", 0))
+        syncHandler.Responses.Add((HttpStatusCode.OK, ollamaOkJson, 0))
+        using let syncHttp = HttpClient(syncHandler)
+        let syncBackend = OllamaRawBackend(syncHttp, "http://127.0.0.1:11434", 20, 1)
+        syncBackend.MaxRetries = 2
+        syncBackend.RetryBaseDelayMs = 5000
+        let syncClient = DecisionClient(syncBackend, "qwen3:0.6b")
+
+        let syncReq = CancellationAndDeadlineTests.MakeChoiceRequest()
+        syncReq.Options.Timeout = TimeSpan.FromMilliseconds(1000.0)
+        let swSync = Stopwatch.StartNew()
+        let syncOutcome = syncClient.TryDecideOutcome(syncReq)
+        swSync.Stop()
+
+        Assert.Equal(DecisionStatus.DeadlineExceeded, syncOutcome.Status)
+        Assert.Equal(1, syncHandler.CallCount)
+        Assert.True(swSync.ElapsedMilliseconds < 500L, "Ollama sync retry backoff should fail fast, took ${swSync.ElapsedMilliseconds} ms")
+    }
 }

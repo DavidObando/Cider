@@ -70,14 +70,14 @@ public class OllamaRawBackend : ILogitBackend {
         }
 
         // Evaluate branch 0 first to warm Ollama's KV prefix cache on pure-attention Qwen3 models.
-        let (firstResult, firstModel) = EvaluateBranch(batch.Branches[0], modelName, cancellationToken)
+        let (firstResult, firstModel) = EvaluateBranch(batch.Branches[0], modelName, batch.EffectiveDeadline, cancellationToken)
         results[0] = firstResult
 
         if branchCount > 1 {
             if MaxConcurrency <= 1 {
                 for bIdx in 1 ... branchCount {
                     cancellationToken.ThrowIfCancellationRequested()
-                    let (branchRes, _) = EvaluateBranch(batch.Branches[bIdx], modelName, cancellationToken)
+                    let (branchRes, _) = EvaluateBranch(batch.Branches[bIdx], modelName, batch.EffectiveDeadline, cancellationToken)
                     results[bIdx] = branchRes
                 }
             } else {
@@ -88,14 +88,14 @@ public class OllamaRawBackend : ILogitBackend {
                     let waveEnd = Math.Min(waveStart + maxConc, branchCount)
                     if waveEnd - waveStart == 1 {
                         let idx = waveStart
-                        let (branchRes, _) = EvaluateBranch(batch.Branches[idx], modelName, cancellationToken)
+                        let (branchRes, _) = EvaluateBranch(batch.Branches[idx], modelName, batch.EffectiveDeadline, cancellationToken)
                         results[idx] = branchRes
                     } else {
                         let waveCount = waveEnd - waveStart
                         let tasks = [waveCount]Task[(BranchLogitResult, string)]
                         for offset in 0 ... waveCount {
                             let idx = waveStart + offset
-                            tasks[offset] = Task.Run(() -> EvaluateBranch(batch.Branches[idx], modelName, cancellationToken))
+                            tasks[offset] = Task.Run(() -> EvaluateBranch(batch.Branches[idx], modelName, batch.EffectiveDeadline, cancellationToken))
                         }
                         Task.WhenAll(tasks).GetAwaiter().GetResult()
                         for offset in 0 ... waveCount {
@@ -141,14 +141,14 @@ public class OllamaRawBackend : ILogitBackend {
         }
 
         // Evaluate branch 0 first to warm Ollama's KV prefix cache on pure-attention Qwen3 models.
-        let (firstResult, firstModel) = await EvaluateBranchAsync(batch.Branches[0], modelName, cancellationToken).ConfigureAwait(false)
+        let (firstResult, firstModel) = await EvaluateBranchAsync(batch.Branches[0], modelName, batch.EffectiveDeadline, cancellationToken).ConfigureAwait(false)
         results[0] = firstResult
 
         if branchCount > 1 {
             if MaxConcurrency <= 1 {
                 for bIdx in 1 ... branchCount {
                     cancellationToken.ThrowIfCancellationRequested()
-                    let (branchRes, _) = await EvaluateBranchAsync(batch.Branches[bIdx], modelName, cancellationToken).ConfigureAwait(false)
+                    let (branchRes, _) = await EvaluateBranchAsync(batch.Branches[bIdx], modelName, batch.EffectiveDeadline, cancellationToken).ConfigureAwait(false)
                     results[bIdx] = branchRes
                 }
             } else {
@@ -159,14 +159,14 @@ public class OllamaRawBackend : ILogitBackend {
                     let waveEnd = Math.Min(waveStart + maxConc, branchCount)
                     if waveEnd - waveStart == 1 {
                         let idx = waveStart
-                        let (branchRes, _) = await EvaluateBranchAsync(batch.Branches[idx], modelName, cancellationToken).ConfigureAwait(false)
+                        let (branchRes, _) = await EvaluateBranchAsync(batch.Branches[idx], modelName, batch.EffectiveDeadline, cancellationToken).ConfigureAwait(false)
                         results[idx] = branchRes
                     } else {
                         let waveCount = waveEnd - waveStart
                         let tasks = [waveCount]Task[(BranchLogitResult, string)]
                         for offset in 0 ... waveCount {
                             let idx = waveStart + offset
-                            tasks[offset] = EvaluateBranchAsync(batch.Branches[idx], modelName, cancellationToken)
+                            tasks[offset] = EvaluateBranchAsync(batch.Branches[idx], modelName, batch.EffectiveDeadline, cancellationToken)
                         }
                         let waveResults = await Task.WhenAll(tasks).ConfigureAwait(false)
                         for offset in 0 ... waveCount {
@@ -197,6 +197,7 @@ public class OllamaRawBackend : ILogitBackend {
     private func EvaluateBranch(
         branch PlannedQuestionBranch,
         modelName string,
+        effectiveDeadline DateTimeOffset?,
         cancellationToken CancellationToken
     )(result BranchLogitResult, modelVersion string) {
         let url = BaseUrl.TrimEnd('/') + "/api/generate"
@@ -222,9 +223,7 @@ public class OllamaRawBackend : ILogitBackend {
             let canRetry = attempt + 1 < maxAttempts && (statusCode == 429 || statusCode == 529 || statusCode == 502 || statusCode == 503 || statusCode == 504)
             if canRetry {
                 let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
-                if cancellationToken.WaitHandle.WaitOne(delayMs) {
-                    cancellationToken.ThrowIfCancellationRequested()
-                }
+                WaitRetryBackoff(delayMs, effectiveDeadline, cancellationToken)
             } else {
                 throw HttpRequestException("Ollama /api/generate returned HTTP $statusCode: $respText")
             }
@@ -236,6 +235,7 @@ public class OllamaRawBackend : ILogitBackend {
     private async func EvaluateBranchAsync(
         branch PlannedQuestionBranch,
         modelName string,
+        effectiveDeadline DateTimeOffset?,
         cancellationToken CancellationToken
     )(result BranchLogitResult, modelVersion string) {
         let url = BaseUrl.TrimEnd('/') + "/api/generate"
@@ -259,13 +259,67 @@ public class OllamaRawBackend : ILogitBackend {
             let canRetry = attempt + 1 < maxAttempts && (statusCode == 429 || statusCode == 529 || statusCode == 502 || statusCode == 503 || statusCode == 504)
             if canRetry {
                 let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
-                await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false)
+                await WaitRetryBackoffAsync(delayMs, effectiveDeadline, cancellationToken).ConfigureAwait(false)
             } else {
                 throw HttpRequestException("Ollama /api/generate returned HTTP $statusCode: $respText")
             }
         }
 
         throw HttpRequestException("Ollama /api/generate failed after $maxAttempts attempts")
+    }
+
+    private func WaitRetryBackoff(
+        delayMs int32,
+        effectiveDeadline DateTimeOffset?,
+        cancellationToken CancellationToken
+    ) {
+        cancellationToken.ThrowIfCancellationRequested()
+        if let deadline = effectiveDeadline {
+            let remMs = (deadline - DateTimeOffset.UtcNow).TotalMilliseconds
+            if remMs <= 0.0 || remMs <= float64(delayMs) {
+                throw DecisionDeadlineExceededException(
+                    "Decision exceeded deadline ${deadline:O} before retry",
+                    nil,
+                    deadline
+                )
+            }
+        }
+        if cancellationToken.WaitHandle.WaitOne(delayMs) {
+            cancellationToken.ThrowIfCancellationRequested()
+        }
+        if let deadline = effectiveDeadline && DateTimeOffset.UtcNow >= deadline {
+            throw DecisionDeadlineExceededException(
+                "Decision exceeded deadline ${deadline:O} during retry backoff",
+                nil,
+                deadline
+            )
+        }
+    }
+
+    private async func WaitRetryBackoffAsync(
+        delayMs int32,
+        effectiveDeadline DateTimeOffset?,
+        cancellationToken CancellationToken
+    ) {
+        cancellationToken.ThrowIfCancellationRequested()
+        if let deadline = effectiveDeadline {
+            let remMs = (deadline - DateTimeOffset.UtcNow).TotalMilliseconds
+            if remMs <= 0.0 || remMs <= float64(delayMs) {
+                throw DecisionDeadlineExceededException(
+                    "Decision exceeded deadline ${deadline:O} before retry",
+                    nil,
+                    deadline
+                )
+            }
+        }
+        await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false)
+        if let deadline = effectiveDeadline && DateTimeOffset.UtcNow >= deadline {
+            throw DecisionDeadlineExceededException(
+                "Decision exceeded deadline ${deadline:O} during retry backoff",
+                nil,
+                deadline
+            )
+        }
     }
 
     shared {
