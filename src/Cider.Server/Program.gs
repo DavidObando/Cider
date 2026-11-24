@@ -46,9 +46,15 @@ func Main(args[]string) {
     }
     var llamaCpp LlamaCppBackend? = nil
     if !opts.SelfTest && opts.BackendKind == "llamacpp" {
+        let nCtx = if opts.ContextSize > 0 {
+            uint32(opts.ContextSize)
+        } else {
+            8192U
+        }
         let llama = LlamaCppBackend(
             targetModel,
             nGpuLayers: opts.GpuLayers,
+            nCtx: nCtx,
             device: deviceOptions,
             enableCrossRequestPrefixCache: opts.EnablePrefixCache
         )
@@ -69,11 +75,16 @@ func Main(args[]string) {
         OllamaRawBackend(opts.OllamaUrl)
     }
 
-    let client = DecisionClient(backend, opts.ServedModel)
-    client.DefaultOptions.Policy = opts.Policy
-    if let fn = opts.FenceNonce {
-        client.DefaultOptions.FenceNonce = fn
+    try {
+        opts.ValidateForBackend(backend)
+    } catch (ex NotSupportedException) {
+        Console.Error.WriteLine(ex.Message)
+        Environment.ExitCode = 1
+        return
     }
+
+    let client = DecisionClient(backend, opts.ServedModel)
+    opts.ApplyToDecisionOptions(client.DefaultOptions)
     using let server = SystemOneServer(client, opts.ServedModel)
     server.EnforceModelId = opts.EnforceModelId
     server.ApiKey = opts.ApiKey

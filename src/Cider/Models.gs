@@ -17,6 +17,14 @@ public enum NoulScoringMode {
     RatingTokens1To9
 }
 
+// Truncation policy applied to the rendered state section when a planned prompt exceeds the context window.
+public enum StateTruncationPolicy {
+    Reject,
+    KeepHeadAndTail,
+    KeepHead,
+    KeepTail
+}
+
 // Role + text message for chat-history state inputs.
 public data class ChatMessage(Role string, Content string)
 
@@ -137,6 +145,14 @@ public class DecisionOptions {
     public var Timeout TimeSpan? = nil
     // Optional absolute UTC deadline for a decision. If both Timeout and Deadline are set, the earlier one applies.
     public var Deadline DateTimeOffset? = nil
+    // Policy applied when the planned prompt exceeds the context window (default Reject).
+    public var StateTruncation StateTruncationPolicy = StateTruncationPolicy.Reject
+    // Fraction of the state token budget assigned to the head when StateTruncation is KeepHeadAndTail (default 0.5).
+    public var StateTruncationHeadRatio float64 = 0.5
+    // Marker inserted where state tokens were dropped during truncation.
+    public var StateTruncationMarker string = "\n...[truncated]...\n"
+    // Optional caller-specified context window ceiling in tokens (takes the smaller of this and the backend's window).
+    public var MaxContextTokens int32? = nil
 }
 
 // A complete System One decision request.
@@ -191,6 +207,34 @@ public data class DecisionUsage(
     MinObservedLabelMass float64 = 1.0
 )
 
+// Token count breakdown for a planned System One decision prompt against a context window.
+// When DecisionOptions.FenceNonce is "auto", callers can assign ResolvedFenceNonce back into
+// DecisionOptions.FenceNonce to guarantee exact preflight-to-execution token parity.
+public data class PromptTokenCount(
+    ContextWindowTokens int32,
+    SharedPrefixTokens int32,
+    MaxBranchSuffixTokens int32,
+    MaxTotalTokens int32,
+    FixedOverheadTokens int32,
+    StateTokens int32,
+    AvailableStateTokens int32,
+    BranchCount int32,
+    FitsContextWindow bool,
+    ResolvedFenceNonce string = ""
+)
+
+// State token budgeting and truncation summary reported on DecisionResponse.
+public data class StateBudgetInfo(
+    ContextWindowTokens int32 = 0,
+    OriginalStateTokens int32 = 0,
+    StateTokensUsed int32 = 0,
+    StateTokensDropped int32 = 0,
+    StateTruncated bool = false,
+    Policy StateTruncationPolicy = StateTruncationPolicy.Reject,
+    PromptTokensBeforeTruncation int32 = 0,
+    PromptTokensAfterBudgeting int32 = 0
+)
+
 // Named answer entry preserving question declaration order.
 public data class NamedAnswer(Id string, Result Answer)
 
@@ -200,6 +244,7 @@ public class DecisionResponse {
     public var Answers[]NamedAnswer = []NamedAnswer{}
     public var AnswerMap map[string, Answer] = map[string, Answer]{}
     public var Usage DecisionUsage = DecisionUsage(0, 0, 0, 1, 1.0)
+    public var StateBudget StateBudgetInfo = StateBudgetInfo()
 
     public func GetAnswer(id string) Answer? {
         if AnswerMap.TryGetValue(id, out let ans) {
@@ -254,17 +299,44 @@ public class DecisionDeadlineExceededException : TimeoutException {
     }
 }
 
+// Thrown when a planned decision prompt exceeds the effective context window and cannot be truncated to fit.
+public class StateTooLargeException : Exception {
+    public var ContextWindowTokens int32 = 0
+    public var RequiredTokens int32 = 0
+    public var OriginalStateTokens int32 = 0
+    public var AvailableStateTokens int32 = 0
+
+    public init(
+        contextWindowTokens int32,
+        requiredTokens int32,
+        originalStateTokens int32 = 0,
+        availableStateTokens int32 = 0,
+        message string? = nil
+    )
+    : base(
+        message ??
+            "Decision prompt requires $requiredTokens tokens, exceeding context window of $contextWindowTokens tokens (state: $originalStateTokens tokens, available for state: $availableStateTokens tokens)"
+    ) {
+        ContextWindowTokens = contextWindowTokens
+        RequiredTokens = requiredTokens
+        OriginalStateTokens = originalStateTokens
+        AvailableStateTokens = availableStateTokens
+    }
+}
+
 // Structured classification for non-throwing DecisionClient evaluation results.
 public enum DecisionStatus {
     Succeeded,
     Cancelled,
     DeadlineExceeded,
     NoAnswer,
-    Failed
+    Failed,
+    StateTooLarge
 }
 
-// Outcome returned by TryDecideAsync and TryDecideOutcome that distinguishes caller cancellation
-// and deadline expiration from insufficient label mass (NoAnswer) and other failures.
+// Outcome returned by TryDecideAsync and TryDecideOutcome that distinguishes caller cancellation,
+// deadline expiration, insufficient label mass (NoAnswer), context-window overflow (StateTooLarge),
+// and other failures.
 public class DecisionOutcome {
     public let Status DecisionStatus
     public let Response DecisionResponse?
@@ -288,6 +360,8 @@ public class DecisionOutcome {
     public prop IsDeadlineExceeded bool -> Status == DecisionStatus.DeadlineExceeded
     public prop IsNoAnswer bool -> Status == DecisionStatus.NoAnswer
     public prop IsFailed bool -> Status == DecisionStatus.Failed
+    public prop IsStateTooLarge bool -> Status == DecisionStatus.StateTooLarge
+    public prop StateBudget StateBudgetInfo? -> Response?.StateBudget
 
     shared {
         public func Succeeded(response DecisionResponse, elapsed TimeSpan = default(TimeSpan)) DecisionOutcome ->
@@ -301,6 +375,9 @@ public class DecisionOutcome {
 
         public func NoAnswer(error LowLabelMassException, elapsed TimeSpan = default(TimeSpan)) DecisionOutcome ->
         DecisionOutcome(DecisionStatus.NoAnswer, nil, error, elapsed)
+
+        public func StateTooLarge(error StateTooLargeException, elapsed TimeSpan = default(TimeSpan)) DecisionOutcome ->
+        DecisionOutcome(DecisionStatus.StateTooLarge, nil, error, elapsed)
 
         public func Failed(error Exception, elapsed TimeSpan = default(TimeSpan)) DecisionOutcome ->
         DecisionOutcome(DecisionStatus.Failed, nil, error, elapsed)

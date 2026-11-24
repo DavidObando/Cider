@@ -3,6 +3,7 @@ package Cider
 import System
 import System.Collections.Generic
 import System.Text
+import System.Threading
 
 // Validates DecisionRequests, assigns single-token option labels, and renders prompts across PromptPolicy modes.
 public shared class PromptPlanner {
@@ -165,24 +166,46 @@ public shared class PromptPlanner {
         return []LabelBinding{LabelBinding("A", "true", trueDesc), LabelBinding("B", "false", falseDesc)}
     }
 
-    // Plans all prompt branches for a validated DecisionRequest.
-    public func Plan(request DecisionRequest) PlannedPromptBatch {
-        ValidateRequest(request)
-
-        let rawNonce = request.Options.FenceNonce ?? ""
-        let nonce = if rawNonce == "auto" {
+    // Resolves the configured FenceNonce ("auto" generates a fresh random 64-bit hex nonce).
+    public func ResolveFenceNonce(options DecisionOptions) string {
+        let rawNonce = options.FenceNonce ?? ""
+        return if rawNonce == "auto" {
             CanonicalJson.GenerateFenceNonce()
         } else {
             rawNonce
         }
+    }
 
+    // Plans all prompt branches for a validated DecisionRequest.
+    public func Plan(request DecisionRequest) PlannedPromptBatch {
+        ValidateRequest(request)
+
+        let nonce = ResolveFenceNonce(request.Options)
         let stateText = RenderStateText(request.State, nonce)
+        return PlanWithResolvedState(request, nonce, stateText)
+    }
+
+    // Plans all prompt branches using a pre-resolved nonce and already-fenced state text.
+    internal func PlanWithResolvedState(
+        request DecisionRequest,
+        nonce string,
+        fencedStateText string
+    ) PlannedPromptBatch {
+        let sharedPrefix = BuildSharedPrefix(request, fencedStateText, request.Options.Policy)
+        let branches = PlanQuestionBranches(request, CancellationToken.None)
+        return FinalizeBatch(request, nonce, sharedPrefix, branches, CancellationToken.None)
+    }
+
+    // Plans question suffixes and label bindings without duplicating SharedPrefix into FullPrompt strings.
+    internal func PlanQuestionBranches(
+        request DecisionRequest,
+        cancellationToken CancellationToken = default(CancellationToken)
+    )[]PlannedQuestionBranch {
         let policy = request.Options.Policy
         let noulMode = request.Options.NoulMode
-        let sharedPrefix = BuildSharedPrefix(request, stateText, policy)
-
         let branchList = List[PlannedQuestionBranch]()
         for i in 0 ... request.Questions.Length {
+            cancellationToken.ThrowIfCancellationRequested()
             let nq = request.Questions[i]
             let q = nq.Definition
             let requestedPerms = if request.Options.Permutations >= 1 {
@@ -206,6 +229,7 @@ public shared class PromptPlanner {
 
             let useCyclicChoice = q.Kind == QuestionKind.Choice && permCount > 2
             for permIdx in 0 ... permCount {
+                cancellationToken.ThrowIfCancellationRequested()
                 let reversed = !useCyclicChoice && permIdx == 1
                 let labels = if useCyclicChoice {
                     AssignChoiceLabelsCyclic(q.Choices, permIdx)
@@ -225,10 +249,8 @@ public shared class PromptPlanner {
                     0
                 }
                 branch.ReversedOrder = reversed
-                branch.SharedPrefix = sharedPrefix
                 branch.QuestionSuffix = suffix
                 branch.AssistantPrefill = prefill
-                branch.FullPrompt = sharedPrefix + suffix
                 branch.Labels = labels
                 branchList.Add(branch)
             }
@@ -238,10 +260,27 @@ public shared class PromptPlanner {
         for i in 0 ... branchList.Count {
             branches[i] = branchList[i]
         }
+        return branches
+    }
+
+    // Attaches the final budgeted SharedPrefix and materializes FullPrompt on each pre-planned branch.
+    internal func FinalizeBatch(
+        request DecisionRequest,
+        nonce string,
+        sharedPrefix string,
+        branches[]PlannedQuestionBranch,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) PlannedPromptBatch {
+        for i in 0 ... branches.Length {
+            cancellationToken.ThrowIfCancellationRequested()
+            let br = branches[i]
+            br.SharedPrefix = sharedPrefix
+            br.FullPrompt = sharedPrefix + br.QuestionSuffix
+        }
 
         let batch = PlannedPromptBatch()
         batch.Model = request.Model
-        batch.Policy = policy
+        batch.Policy = request.Options.Policy
         batch.FenceNonce = nonce
         batch.SharedPrefix = sharedPrefix
         batch.Branches = branches
@@ -284,7 +323,7 @@ public shared class PromptPlanner {
         return CanonicalJson.FenceState(rendered, nonce)
     }
 
-    private func RenderMessagesJson(messages[]ChatMessage) string {
+    internal func RenderMessagesJson(messages[]ChatMessage) string {
         let sb = StringBuilder()
         sb.Append('[')
         for i in 0 ... messages.Length {
@@ -302,7 +341,7 @@ public shared class PromptPlanner {
         return sb.ToString()
     }
 
-    private func BuildSharedPrefix(request DecisionRequest, stateText string, policy PromptPolicy) string {
+    internal func BuildSharedPrefix(request DecisionRequest, stateText string, policy PromptPolicy) string {
         if policy == PromptPolicy.Tev1 {
             return "<|im_start|>system\n" +
                 Tev1SystemText +

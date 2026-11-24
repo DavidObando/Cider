@@ -30,6 +30,40 @@ public class LlamaVocabulary {
 
     public func IsControl(token int32) bool -> LlamaCppInterop.llama_vocab_is_control(vocabPtr, token) != uint8(0)
 
+    // Counts exact tokens for UTF-8 text via llama_tokenize without allocating a token ID buffer.
+    public func CountTokens(text string, addSpecial bool = false, parseSpecial bool = true) int32 {
+        if text.Length == 0 && !addSpecial {
+            return 0
+        }
+        let utf8Bytes = Encoding.UTF8.GetBytes(text)
+        let byteLen = utf8Bytes.Length
+        let textPtr = Marshal.AllocHGlobal(
+            if byteLen > 0 {
+                byteLen
+            } else {
+                1
+            }
+        )
+        try {
+            if byteLen > 0 {
+                Marshal.Copy(utf8Bytes, 0, textPtr, byteLen)
+            } else {
+                Marshal.WriteByte(textPtr, 0, uint8(0))
+            }
+            let n = LlamaCppInterop.llama_tokenize(vocabPtr, textPtr, byteLen, IntPtr.Zero, 0, addSpecial, parseSpecial)
+            if n == Int32.MinValue {
+                throw OverflowException("llama_tokenize token count overflowed int32")
+            }
+            return if n < 0 {
+                -n
+            } else {
+                n
+            }
+        } finally {
+            Marshal.FreeHGlobal(textPtr)
+        }
+    }
+
     // Tokenizes UTF-8 text with llama_tokenize. parseSpecial maps special-token text such as
     // "<|im_start|>" to its token id.
     public func Tokenize(text string, addSpecial bool = false, parseSpecial bool = true)[]int32 {
