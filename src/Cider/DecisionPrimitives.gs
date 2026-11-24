@@ -127,30 +127,78 @@ public shared class DecisionMath {
             return result
         }
 
-        let invTemp = if temperature > 0.0 {
-            1.0 / temperature
+        let effTemp = if temperature > 0.0 && !Double.IsNaN(temperature) && !Double.IsInfinity(temperature) {
+            temperature
         } else {
             1.0
         }
-        var maxScaled = Double.NegativeInfinity
+
+        // For effTemp > 1.0, scale operands before subtracting so large finite logits/biases
+        // (e.g. biases = [1e308, -1e308], T = 1e308) do not overflow before division reduces magnitude.
+        // For effTemp <= 1.0, subtract max shifted logit before dividing so subnormal temperatures
+        // (where 1.0 / T overflows to +Infinity) yield finite argmax probabilities instead of NaN.
+        if effTemp > 1.0 {
+            let scaled = [count]float64
+            var maxScaled = Double.NegativeInfinity
+            for i in 0 ... count {
+                var bias = 0.0
+                if let biases = labelBiases && i < biases.Length {
+                    bias = biases[i]
+                }
+                let s = (logits[i] / effTemp) - (bias / effTemp)
+                scaled[i] = s
+                if s > maxScaled {
+                    maxScaled = s
+                }
+            }
+
+            var sum = 0.0
+            for i in 0 ... count {
+                let diff = if scaled[i] == maxScaled {
+                    0.0
+                } else {
+                    scaled[i] - maxScaled
+                }
+                let expVal = Math.Exp(diff)
+                result[i] = expVal
+                sum = sum + expVal
+            }
+
+            if sum > 0.0 {
+                for i in 0 ... count {
+                    result[i] = result[i] / sum
+                }
+            }
+            return result
+        }
+
+        let shifted = [count]float64
+        var maxShifted = Double.NegativeInfinity
         for i in 0 ... count {
             var bias = 0.0
             if let biases = labelBiases && i < biases.Length {
                 bias = biases[i]
             }
-            let scaled = (logits[i] - bias) * invTemp
-            if scaled > maxScaled {
-                maxScaled = scaled
+            let s = logits[i] - bias
+            shifted[i] = s
+            if s > maxShifted {
+                maxShifted = s
             }
         }
 
         var sum = 0.0
         for i in 0 ... count {
-            var bias = 0.0
-            if let biases = labelBiases && i < biases.Length {
-                bias = biases[i]
+            let diff = if shifted[i] == maxShifted {
+                0.0
+            } else {
+                shifted[i] - maxShifted
             }
-            let expVal = Math.Exp((logits[i] - bias) * invTemp - maxScaled)
+            let scaledDiff = if diff == 0.0 {
+                0.0
+            } else {
+                diff / effTemp
+            }
+            let expVal = Math.Exp(scaledDiff)
             result[i] = expVal
             sum = sum + expVal
         }

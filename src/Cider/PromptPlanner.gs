@@ -166,14 +166,16 @@ public shared class PromptPlanner {
         return []LabelBinding{LabelBinding("A", "true", trueDesc), LabelBinding("B", "false", falseDesc)}
     }
 
-    // Resolves the configured FenceNonce ("auto" generates a fresh random 64-bit hex nonce).
+    // Resolves the configured FenceNonce ("auto" generates a fresh random 64-bit hex nonce; "none" disables fencing).
     public func ResolveFenceNonce(options DecisionOptions) string {
         let rawNonce = options.FenceNonce ?? ""
-        return if rawNonce == "auto" {
-            CanonicalJson.GenerateFenceNonce()
-        } else {
-            rawNonce
+        if rawNonce.Length == 0 || rawNonce.Equals("none", StringComparison.OrdinalIgnoreCase) {
+            return ""
         }
+        if rawNonce.Equals("auto", StringComparison.OrdinalIgnoreCase) {
+            return CanonicalJson.GenerateFenceNonce()
+        }
+        return rawNonce
     }
 
     // Plans all prompt branches for a validated DecisionRequest.

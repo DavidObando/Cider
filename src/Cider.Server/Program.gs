@@ -4,6 +4,8 @@ import Cider
 import Cider.Native
 import System
 import System.Collections.Generic
+import System.IO
+import System.Runtime.InteropServices
 import System.Threading
 
 func Main(args[]string) {
@@ -19,6 +21,24 @@ func Main(args[]string) {
     if opts.ShowHelp {
         Console.Write(ServerCliOptions.HelpText())
         return
+    }
+
+    try {
+        opts.ResolveApiKey()
+    } catch (ex ArgumentException) {
+        Console.Error.WriteLine(ex.Message)
+        Environment.ExitCode = 1
+        return
+    } catch (ex IOException) {
+        Console.Error.WriteLine("Failed to read API key: ${ex.Message}")
+        Environment.ExitCode = 1
+        return
+    }
+
+    if opts.ApiKeyFromArgv {
+        Console.Error.WriteLine(
+            "Warning: --api-key exposes the secret in process listings (argv) and is deprecated; prefer --api-key-file, --api-key-stdin, or CIDER_API_KEY."
+        )
     }
 
     if opts.ListDevices || (opts.SelfTest && opts.BackendKind == "llamacpp") {
@@ -127,9 +147,45 @@ func Main(args[]string) {
     if let llama = llamaCpp {
         Console.WriteLine("llama.cpp placement: ${llama.DescribeDiagnostics()}")
     }
-    let actualPort = server.Start(opts.Port)
-    Console.WriteLine(
-        "Cider System One Server listening on http://127.0.0.1:$actualPort (model: ${opts.ServedModel}, backend: ${backend.Name()})"
+
+    try {
+        if let sockPath = opts.SocketPath {
+            let bound = server.StartSocket(sockPath)
+            let scheme = if OperatingSystem.IsWindows() {
+                "pipe"
+            } else {
+                "unix"
+            }
+            Console.WriteLine(
+                "Cider System One Server listening on ${scheme}://$bound (model: ${opts.ServedModel}, backend: ${backend.Name()})"
+            )
+        } else {
+            let actualPort = server.Start(opts.Port)
+            Console.WriteLine(
+                "Cider System One Server listening on http://127.0.0.1:$actualPort (model: ${opts.ServedModel}, backend: ${backend.Name()})"
+            )
+        }
+    } catch (ex Exception) {
+        Console.Error.WriteLine("Failed to start server: ${ex.Message}")
+        Environment.ExitCode = 1
+        return
+    }
+
+    using let shutdownEvent = ManualResetEventSlim(false)
+    Console.CancelKeyPress += (_, e) -> {
+        e.Cancel = true
+        shutdownEvent.Set()
+    }
+    using let sigTermReg = PosixSignalRegistration.Create(
+        PosixSignal.SIGTERM,
+        ctx -> {
+            ctx.Cancel = true
+            shutdownEvent.Set()
+        }
     )
-    Thread.Sleep(Timeout.Infinite)
+    AppDomain.CurrentDomain.ProcessExit += (_, _) -> {
+        server.Stop()
+    }
+    shutdownEvent.Wait()
+    server.Stop()
 }

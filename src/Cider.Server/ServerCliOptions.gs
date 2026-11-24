@@ -4,11 +4,14 @@ import Cider
 import Cider.Native
 import System
 import System.Globalization
+import System.IO
+import System.Text
 
 // Parsed CLI configuration for cider-server, using negative sentinels (-1) for omitted cache limits
 // so explicit 0 values (--prefix-cache-entries 0 / --prefix-cache-max-mb 0) propagate cleanly.
 public class ServerCliOptions {
     public var Port int32 = 8080
+    public var SocketPath string? = nil
     public var ServedModel string = "jev-1.13.0"
     public var BackendKind string = "ollama"
     public var OllamaUrl string = "http://127.0.0.1:11434"
@@ -18,6 +21,9 @@ public class ServerCliOptions {
     public var SelfTest bool = false
     public var EnforceModelId bool = false
     public var ApiKey string? = nil
+    public var ApiKeyFile string? = nil
+    public var ApiKeyFromStdin bool = false
+    public var ApiKeyFromArgv bool = false
     public var GpuLayers int32 = -1
     public var LlamaBackend string = "auto"
     public var LlamaDevice string? = nil
@@ -35,6 +41,84 @@ public class ServerCliOptions {
     public var ShowHelp bool = false
     public var StateTruncation StateTruncationPolicy = StateTruncationPolicy.Reject
     public var StateTruncationHeadRatio float64 = 0.5
+
+    // Resolves the server API key from --api-key-file, --api-key-stdin, deprecated --api-key,
+    // or the CIDER_API_KEY environment variable fallback. Rejects conflicting or empty explicit secrets.
+    public func ResolveApiKey(stdinReader TextReader? = nil, envLookup((string) -> string?)? = nil) string? {
+        var explicitSources = 0
+        if ApiKeyFile != nil {
+            explicitSources = explicitSources + 1
+        }
+        if ApiKeyFromStdin {
+            explicitSources = explicitSources + 1
+        }
+        if ApiKeyFromArgv {
+            explicitSources = explicitSources + 1
+        }
+        if explicitSources > 1 {
+            throw ArgumentException(
+                "Conflicting API key sources: specify at most one of --api-key-file, --api-key-stdin, or --api-key"
+            )
+        }
+
+        if let keyFile = ApiKeyFile {
+            if string.IsNullOrWhiteSpace(keyFile) {
+                throw ArgumentException("API key file path must not be empty", "ApiKeyFile")
+            }
+            let raw = File.ReadAllText(keyFile, Encoding.UTF8)
+            let trimmed = raw.TrimEnd('\r', '\n')
+            ValidateExplicitSecret(trimmed, "API key file '$keyFile'")
+            ApiKey = trimmed
+            return trimmed
+        }
+
+        if ApiKeyFromStdin {
+            let reader = stdinReader ?? Console.In
+            let line = reader.ReadLine()
+            let trimmed = if let l = line {
+                l.TrimEnd('\r', '\n')
+            } else {
+                ""
+            }
+            ValidateExplicitSecret(trimmed, "--api-key-stdin")
+            ApiKey = trimmed
+            return trimmed
+        }
+
+        if ApiKeyFromArgv {
+            let raw = ApiKey ?? ""
+            ValidateExplicitSecret(raw, "--api-key")
+            return raw
+        }
+
+        if let existing = ApiKey && existing.Length > 0 {
+            return existing
+        }
+
+        let envRaw = if let lookup = envLookup {
+            lookup("CIDER_API_KEY")
+        } else {
+            Environment.GetEnvironmentVariable("CIDER_API_KEY")
+        }
+        if let envVal = envRaw {
+            let trimmed = envVal.TrimEnd('\r', '\n')
+            if trimmed.Length > 0 {
+                ValidateExplicitSecret(trimmed, "CIDER_API_KEY")
+                ApiKey = trimmed
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    private func ValidateExplicitSecret(secret string, sourceLabel string) {
+        if string.IsNullOrWhiteSpace(secret) {
+            throw ArgumentException("API key from $sourceLabel must not be empty")
+        }
+        if secret.Contains('\r') || secret.Contains('\n') {
+            throw ArgumentException("API key from $sourceLabel must be a single line without CR/LF characters")
+        }
+    }
 
     public func ApplyPrefixCacheLimits(cache PrefixStateCache) {
         if PrefixCacheEntries >= 0 {
@@ -58,6 +142,12 @@ public class ServerCliOptions {
         options.Policy = Policy
         if let fn = FenceNonce {
             options.FenceNonce = fn
+        } else if options.FenceNonce == nil {
+            // Enable cryptographic state fencing by default with a per-process 64-bit hex nonce
+            // so untrusted state is fenced while preserving cross-request KV prefix reuse.
+            let generated = CanonicalJson.GenerateFenceNonce()
+            FenceNonce = generated
+            options.FenceNonce = generated
         }
         options.StateTruncation = StateTruncation
         options.StateTruncationHeadRatio = StateTruncationHeadRatio
@@ -93,6 +183,12 @@ public class ServerCliOptions {
                         opts.Port = parsedPort
                     }
                     i = i + 2
+                } else if arg == "--socket" {
+                    if i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]) {
+                        throw ArgumentException("Missing or empty value for --socket", "socket")
+                    }
+                    opts.SocketPath = args[i + 1].Trim()
+                    i = i + 2
                 } else if arg == "--model" && i + 1 < args.Length {
                     opts.ServedModel = args[i + 1]
                     i = i + 2
@@ -115,9 +211,22 @@ public class ServerCliOptions {
                         opts.RequestTimeoutMs = parsedTimeoutMs
                     }
                     i = i + 2
-                } else if arg == "--api-key" && i + 1 < args.Length {
+                } else if arg == "--api-key" {
+                    if i + 1 >= args.Length {
+                        throw ArgumentException("Missing value for --api-key", "apiKey")
+                    }
                     opts.ApiKey = args[i + 1]
+                    opts.ApiKeyFromArgv = true
                     i = i + 2
+                } else if arg == "--api-key-file" {
+                    if i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]) {
+                        throw ArgumentException("Missing or empty value for --api-key-file", "apiKeyFile")
+                    }
+                    opts.ApiKeyFile = args[i + 1].Trim()
+                    i = i + 2
+                } else if arg == "--api-key-stdin" {
+                    opts.ApiKeyFromStdin = true
+                    i = i + 1
                 } else if arg == "--gpu-layers" && i + 1 < args.Length {
                     if Int32.TryParse(args[i + 1], out let parsedLayers) {
                         opts.GpuLayers = parsedLayers
@@ -163,12 +272,24 @@ public class ServerCliOptions {
                         opts.PrefixCacheMaxMb = parsedMb
                     }
                     i = i + 2
-                } else if arg == "--fence-nonce" && i + 1 < args.Length {
+                } else if arg == "--fence-nonce" {
+                    if i + 1 >= args.Length {
+                        throw ArgumentException("Missing value for --fence-nonce", "fenceNonce")
+                    }
                     let fn = args[i + 1].Trim()
-                    opts.FenceNonce = if fn == "process" {
-                        CanonicalJson.GenerateFenceNonce()
+                    if fn.Equals("process", StringComparison.OrdinalIgnoreCase) {
+                        opts.FenceNonce = CanonicalJson.GenerateFenceNonce()
+                    } else if fn.Equals("auto", StringComparison.OrdinalIgnoreCase) {
+                        opts.FenceNonce = "auto"
+                    } else if fn.Equals("none", StringComparison.OrdinalIgnoreCase) {
+                        opts.FenceNonce = ""
+                    } else if CanonicalJson.IsValidFenceNonce(fn) {
+                        opts.FenceNonce = fn
                     } else {
-                        fn
+                        throw ArgumentException(
+                            "Invalid --fence-nonce '$fn'; expected process, auto, none, or 1..64 ASCII [A-Za-z0-9_-] characters",
+                            "fenceNonce"
+                        )
                     }
                     i = i + 2
                 } else if (arg == "--context-size" || arg == "--n-ctx") && i + 1 < args.Length {
@@ -278,20 +399,42 @@ public class ServerCliOptions {
                     i = i + 1
                 }
             }
+
+            var keySources = 0
+            if opts.ApiKeyFile != nil {
+                keySources = keySources + 1
+            }
+            if opts.ApiKeyFromStdin {
+                keySources = keySources + 1
+            }
+            if opts.ApiKeyFromArgv {
+                keySources = keySources + 1
+            }
+            if keySources > 1 {
+                throw ArgumentException(
+                    "Conflicting API key sources: specify at most one of --api-key-file, --api-key-stdin, or --api-key"
+                )
+            }
+
             return opts
         }
 
         public func HelpText() string -> `Usage: cider-server [options]
 
 Server options:
-  --port N                         HTTP port to listen on (default: 8080)
+  --port N                         HTTP port to listen on over 127.0.0.1 (default: 8080)
+  --socket PATH                    Listen on a user-only Unix domain socket (Linux/macOS, 0600) or
+                                   current-user Windows named pipe instead of TCP loopback
   --model NAME                     Served model identifier (default: jev-1.13.0)
   --backend KIND                   Backend: ollama | llamacpp | managed | deterministic (default: ollama)
   --ollama-url URL                 Ollama base URL (default: http://127.0.0.1:11434)
   --gguf PATH_OR_TAG               GGUF file path or Ollama model tag for llamacpp/managed
   --max-inflight N                 Maximum concurrent HTTP requests (default: 8)
   --request-timeout-ms N           Default per-request timeout in ms (default: 0, disabled)
-  --api-key KEY                    Optional Bearer API key
+  --api-key-file PATH              Read Bearer API key from a file (trims trailing CR/LF)
+  --api-key-stdin                  Read Bearer API key as a single line from stdin
+  --api-key KEY                    (Deprecated: visible in argv) Optional Bearer API key
+                                   Fallback env var: CIDER_API_KEY
   --enforce-model-id               Reject requests whose model field does not match --model
   --self-test                      Run built-in smoke test and exit
   -h, --help                       Show this help message and exit
@@ -308,7 +451,7 @@ llama.cpp backend options:
 
 Prompt, cache, and budgeting options:
   --policy NAME                    v1 | state-first-v1 | tev1 | decider (default: v1)
-  --fence-nonce VALUE              process | <hex> | auto
+  --fence-nonce VALUE              process | auto | none | <token> (default: per-process random 64-bit hex)
   --no-prefix-cache                Disable cross-request prefix state reuse
   --prefix-cache-entries N         Max hybrid/recurrent prefix snapshots (0 disables)
   --prefix-cache-max-mb N          Max hybrid/recurrent prefix cache size in MiB (0 disables)

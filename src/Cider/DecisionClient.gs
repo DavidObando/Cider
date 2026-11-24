@@ -197,6 +197,33 @@ public class DecisionClient {
             }
 
             ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
+            if backend is SystemOneHttpBackend httpBackend {
+                StateBudgeter.ValidateBudgetOptions(request.Options)
+                var passthroughResp DecisionResponse
+                try {
+                    passthroughResp = httpBackend.DecidePassthroughCore(request, effectiveDeadline, effectiveToken)
+                } catch (ex OperationCanceledException) {
+                    if cancellationToken.IsCancellationRequested {
+                        throw OperationCanceledException(ex.Message, ex, cancellationToken)
+                    }
+                    if let dt = deadlineTimer && dt.IsExpired {
+                        throw DecisionDeadlineExceededException(
+                            FormatDeadlineMessage(budget, deadline, false),
+                            budget,
+                            deadline,
+                            ex
+                        )
+                    }
+                    if ex.InnerException is TimeoutException {
+                        throw DecisionDeadlineExceededException(ex.Message, budget, deadline, ex)
+                    }
+                    rethrow
+                }
+                EnforceMinLabelMass(passthroughResp, request.Options.MinLabelMass)
+                ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
+                return passthroughResp
+            }
+
             var batch PlannedPromptBatch
             var localBudget StateBudgetInfo? = nil
             var scoreResult BatchScoreResult
@@ -270,6 +297,38 @@ public class DecisionClient {
             }
 
             ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
+            if backend is SystemOneHttpBackend httpBackend {
+                StateBudgeter.ValidateBudgetOptions(request.Options)
+                var passthroughResp DecisionResponse
+                try {
+                    passthroughResp = await httpBackend.DecidePassthroughAsyncCore(
+                        request,
+                        effectiveDeadline,
+                        effectiveToken
+                    )
+                        .ConfigureAwait(false)
+                } catch (ex OperationCanceledException) {
+                    if cancellationToken.IsCancellationRequested {
+                        throw OperationCanceledException(ex.Message, ex, cancellationToken)
+                    }
+                    if let dt = deadlineTimer && dt.IsExpired {
+                        throw DecisionDeadlineExceededException(
+                            FormatDeadlineMessage(budget, deadline, false),
+                            budget,
+                            deadline,
+                            ex
+                        )
+                    }
+                    if ex.InnerException is TimeoutException {
+                        throw DecisionDeadlineExceededException(ex.Message, budget, deadline, ex)
+                    }
+                    rethrow
+                }
+                EnforceMinLabelMass(passthroughResp, request.Options.MinLabelMass)
+                ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
+                return passthroughResp
+            }
+
             var batch PlannedPromptBatch
             var localBudget StateBudgetInfo? = nil
             var scoreResult BatchScoreResult
@@ -305,6 +364,15 @@ public class DecisionClient {
         } finally {
             linkedCts?.Dispose()
             deadlineTimer?.Dispose()
+        }
+    }
+
+    private func EnforceMinLabelMass(response DecisionResponse, minLabelMass float64) {
+        for i in 0 ... response.Answers.Length {
+            let na = response.Answers[i]
+            if na.Result.LabelMass < minLabelMass {
+                throw LowLabelMassException(na.Id, na.Result.LabelMass, minLabelMass)
+            }
         }
     }
 
