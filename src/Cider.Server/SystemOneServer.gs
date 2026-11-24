@@ -309,7 +309,11 @@ public class SystemOneServer : IDisposable {
     }
 
     private func ApplyEffectiveTimeout(req DecisionRequest, requestTimeout TimeSpan?) {
-        var effective TimeSpan? = req.Options.Timeout
+        var effective TimeSpan? = if let cur = req.Options.Timeout && cur != Timeout.InfiniteTimeSpan {
+            cur
+        } else {
+            nil
+        }
         if let defTimeout = DefaultRequestTimeout && defTimeout != Timeout.InfiniteTimeSpan {
             if let cur = effective {
                 if defTimeout < cur {
@@ -1261,6 +1265,8 @@ public class SystemOneServer : IDisposable {
                 dst.NoulMode = s.NoulMode
                 dst.IncludeRawLogits = s.IncludeRawLogits
                 dst.FenceNonce = s.FenceNonce
+                dst.Timeout = s.Timeout
+                dst.Deadline = s.Deadline
             }
             return dst
         }

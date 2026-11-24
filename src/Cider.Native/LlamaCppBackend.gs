@@ -293,6 +293,9 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         var prefixStateSize nuint = nuint(0)
 
         try {
+            // Recheck disposal immediately after clearing the abort flag so a concurrent Dispose()
+            // that raced before WriteAbortFlag(0) cannot have its abort signal silently erased.
+            EnsureNotDisposed()
             if cancellationToken.CanBeCanceled {
                 reg = cancellationToken.Register(() -> {
                     if Interlocked.Read(in activeRequestGen) == gen {

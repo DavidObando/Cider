@@ -232,5 +232,31 @@ public class LlamaCancellationIntegrationTests {
         Assert.Equal(DecisionStatus.Succeeded, queuedOutcome.Status)
         Assert.NotNull(queuedOutcome.Response)
         LlamaCancellationIntegrationTests.AssertExactMatch(baselineResp, queuedOutcome.Response!!)
+
+        // 5. Concurrent Dispose() aborts an in-flight uncancellable (CancellationToken.None) decode promptly.
+        let disposeBackend = LlamaCppBackend(
+            modelPath,
+            nGpuLayers: 0,
+            nCtx: 4096U,
+            nBatch: 256U,
+            device: LlamaDeviceOptions.Cpu()
+        )
+        let disposeClient = DecisionClient(disposeBackend, "local-test-model")
+        let inFlightUncancellable = disposeClient.TryDecideAsync(largeReq, CancellationToken.None)
+        await Task.Delay(25)
+        let swDispose = Stopwatch.StartNew()
+        disposeBackend.Dispose()
+        let disposeOutcome = await inFlightUncancellable.WaitAsync(TimeSpan.FromSeconds(5.0))
+        swDispose.Stop()
+
+        Assert.False(disposeOutcome.IsSuccess)
+        Assert.True(
+            swDispose.ElapsedMilliseconds < 5000L,
+            "Dispose() with in-flight uncancellable decode took too long: ${swDispose.ElapsedMilliseconds} ms"
+        )
+        let afterDisposeOutcome = await disposeClient.TryDecideAsync(baselineReq)
+        Assert.Equal(DecisionStatus.Failed, afterDisposeOutcome.Status)
+        Assert.IsType[ObjectDisposedException](afterDisposeOutcome.Error)
+        output.WriteLine("Concurrent Dispose() unwind elapsed=${swDispose.ElapsedMilliseconds} ms")
     }
 }

@@ -130,6 +130,13 @@ public class BlockingHttpMessageHandler : HttpMessageHandler {
     public var DelayMs int32 = 10000
     public var ResponseJson string? = nil
 
+    protected override func Send(
+        request HttpRequestMessage,
+        cancellationToken CancellationToken
+    ) HttpResponseMessage {
+        return SendAsync(request, cancellationToken).GetAwaiter().GetResult()
+    }
+
     protected override async func SendAsync(
         request HttpRequestMessage,
         cancellationToken CancellationToken
@@ -150,6 +157,76 @@ public class BlockingHttpMessageHandler : HttpMessageHandler {
         let resp = HttpResponseMessage(HttpStatusCode.OK)
         resp.Content = StringContent(ResponseJson ?? "{}", Encoding.UTF8, "application/json")
         return resp
+    }
+}
+
+// Scripted HttpMessageHandler for testing retries, structured upstream 504/499 translation,
+// and monotonically shrinking X-SystemOne-Timeout-Ms headers across sync and async paths.
+public class ScriptedHttpMessageHandler : HttpMessageHandler {
+    private let lockObj object = Object()
+    public var Responses List[(HttpStatusCode, string, int32)] = List[(HttpStatusCode, string, int32)]()
+    public var CapturedTimeoutHeaders List[string] = List[string]()
+    private var callCount int32 = 0
+
+    public prop CallCount int32 -> Volatile.Read(in callCount)
+
+    protected override func Send(
+        request HttpRequestMessage,
+        cancellationToken CancellationToken
+    ) HttpResponseMessage {
+        return SendAsync(request, cancellationToken).GetAwaiter().GetResult()
+    }
+
+    protected override async func SendAsync(
+        request HttpRequestMessage,
+        cancellationToken CancellationToken
+    ) HttpResponseMessage {
+        let idx = Interlocked.Increment(ref callCount) - 1
+        var headerVal = ""
+        if request.Headers.TryGetValues("X-SystemOne-Timeout-Ms", out let values) {
+            for v in values {
+                headerVal = v
+                break
+            }
+        }
+        lock lockObj {
+            CapturedTimeoutHeaders.Add(headerVal)
+        }
+
+        let item = if idx < Responses.Count {
+            Responses[idx]
+        } else {
+            Responses[Responses.Count - 1]
+        }
+        let (status, body, delayMs) = item
+        if delayMs > 0 {
+            await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false)
+        }
+        cancellationToken.ThrowIfCancellationRequested()
+
+        let resp = HttpResponseMessage(status)
+        resp.Content = StringContent(body, Encoding.UTF8, "application/json")
+        return resp
+    }
+}
+
+// Legacy ILogitBackend that only implements the original two-argument ScoreBatch method
+// and ignores cancellation while sleeping.
+public class LegacySlowLogitBackend : ILogitBackend {
+    private let inner DeterministicLogitBackend = DeterministicLogitBackend()
+    public var DelayMs int32 = 120
+    public var OnEntered (() -> void)? = nil
+
+    public func Name() string -> "legacy-slow"
+
+    public func ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
+        if let cb = OnEntered {
+            cb()
+        }
+        if DelayMs > 0 {
+            Thread.Sleep(DelayMs)
+        }
+        return inner.ScoreBatch(batch, request)
     }
 }
 
@@ -518,7 +595,8 @@ public class CancellationAndDeadlineTests {
 
         Assert.Equal(DecisionStatus.DeadlineExceeded, sysOutcome.Status)
         Assert.NotNull(sysHandler.CapturedTimeoutHeader)
-        Assert.Equal("80", sysHandler.CapturedTimeoutHeader)
+        Assert.True(Int64.TryParse(sysHandler.CapturedTimeoutHeader, out let parsedMs))
+        Assert.True(parsedMs > 0L && parsedMs <= 80L, "Expected timeout header in (0, 80], got $parsedMs")
         Assert.True(sw.ElapsedMilliseconds < 2000L)
 
         // 2. OllamaRawBackend forwards CancellationToken and cancels in-flight HTTP call promptly.
@@ -583,5 +661,177 @@ public class CancellationAndDeadlineTests {
         httpReq.Content = StringContent(reqJson, Encoding.UTF8, "application/json")
         using let httpResp = await httpClient.SendAsync(httpReq)
         Assert.Equal(504, int32(httpResp.StatusCode))
+    }
+
+    @Fact
+    public async func SystemOneServer_PreservesDefaultOptionsDeadlines_AndTreatsInfiniteTimeoutAsUnbounded() {
+        let backend = ControllableLogitBackend()
+        backend.PrefixSteps = 2
+        backend.PrefixStepDelayMs = 4000
+
+        let client = DecisionClient(backend, "jev-1.13.0")
+        let reqJson = SystemOneHttpBackend.SerializeSystemOneRequest(CancellationAndDeadlineTests.MakeChoiceRequest())
+
+        // 1. Client.DefaultOptions.Timeout is cloned and enforced by SystemOneServer.
+        client.DefaultOptions.Timeout = TimeSpan.FromMilliseconds(50.0)
+        client.DefaultOptions.Deadline = nil
+        using let server1 = SystemOneServer(client, "jev-1.13.0")
+        let respDefaultTimeout = await server1.HandleRawRequestAsync("POST", "/v1/systemone", nil, reqJson)
+        Assert.Equal(504, respDefaultTimeout.StatusCode)
+        Assert.Contains("deadline_exceeded", respDefaultTimeout.ResponseBody)
+
+        // 2. Client.DefaultOptions.Deadline (already in the past) is cloned and enforced by SystemOneServer.
+        client.DefaultOptions.Timeout = nil
+        client.DefaultOptions.Deadline = DateTimeOffset.UtcNow.AddMilliseconds(-50.0)
+        using let server2 = SystemOneServer(client, "jev-1.13.0")
+        let respDefaultDeadline = await server2.HandleRawRequestAsync("POST", "/v1/systemone", nil, reqJson)
+        Assert.Equal(504, respDefaultDeadline.StatusCode)
+        Assert.Contains("deadline_exceeded", respDefaultDeadline.ResponseBody)
+
+        // 3. Timeout.InfiniteTimeSpan in Client.DefaultOptions is treated as unbounded,
+        //    so server.DefaultRequestTimeout and per-request header timeout still apply.
+        client.DefaultOptions.Timeout = Timeout.InfiniteTimeSpan
+        client.DefaultOptions.Deadline = nil
+        using let server3 = SystemOneServer(client, "jev-1.13.0")
+        server3.DefaultRequestTimeout = TimeSpan.FromMilliseconds(50.0)
+        let respInfinite = await server3.HandleRawRequestAsync("POST", "/v1/systemone", nil, reqJson)
+        Assert.Equal(504, respInfinite.StatusCode)
+        Assert.Contains("deadline_exceeded", respInfinite.ResponseBody)
+    }
+
+    @Fact
+    public async func SystemOneHttpBackend_TranslatesStructured504And499WithoutRetrying_WhileRetryingPlain504() {
+        let okJson = "{\"model\":\"jev-1.13.0\",\"answers\":{\"team\":{\"type\":\"choice\",\"choice\":\"billing\",\"confidence\":0.9,\"probabilities\":{\"billing\":0.95,\"tech\":0.05}}},\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}"
+
+        // 1. Structured 504 deadline_exceeded -> DecisionDeadlineExceededException (no retries) in async & sync paths.
+        using let h504 = ScriptedHttpMessageHandler()
+        h504.Responses.Add((HttpStatusCode.GatewayTimeout, "{\"error\":\"Decision exceeded timeout\",\"code\":\"deadline_exceeded\"}", 0))
+        using let hc504 = HttpClient(h504)
+        let backend504 = SystemOneHttpBackend(hc504, "http://127.0.0.1:19999/v1/systemone", nil, 3)
+        backend504.RetryBaseDelayMs = 1
+        let client504 = DecisionClient(backend504, "jev-latest")
+
+        let async504Outcome = await client504.TryDecideAsync(CancellationAndDeadlineTests.MakeChoiceRequest())
+        Assert.Equal(DecisionStatus.DeadlineExceeded, async504Outcome.Status)
+        Assert.IsType[DecisionDeadlineExceededException](async504Outcome.Error)
+        Assert.Equal(1, h504.CallCount)
+
+        let sync504Outcome = client504.TryDecideOutcome(CancellationAndDeadlineTests.MakeChoiceRequest())
+        Assert.Equal(DecisionStatus.DeadlineExceeded, sync504Outcome.Status)
+        Assert.IsType[DecisionDeadlineExceededException](sync504Outcome.Error)
+        Assert.Equal(2, h504.CallCount)
+
+        // 2. Structured 499 cancelled -> OperationCanceledException / Cancelled (no retries) in async & sync paths.
+        using let h499 = ScriptedHttpMessageHandler()
+        h499.Responses.Add((HttpStatusCode(499), "{\"error\":\"Decision cancelled\",\"code\":\"cancelled\"}", 0))
+        using let hc499 = HttpClient(h499)
+        let backend499 = SystemOneHttpBackend(hc499, "http://127.0.0.1:19999/v1/systemone", nil, 3)
+        backend499.RetryBaseDelayMs = 1
+        let client499 = DecisionClient(backend499, "jev-latest")
+
+        let async499Outcome = await client499.TryDecideAsync(CancellationAndDeadlineTests.MakeChoiceRequest())
+        Assert.Equal(DecisionStatus.Cancelled, async499Outcome.Status)
+        Assert.IsAssignableFrom[OperationCanceledException](async499Outcome.Error)
+        Assert.Equal(1, h499.CallCount)
+
+        let sync499Outcome = client499.TryDecideOutcome(CancellationAndDeadlineTests.MakeChoiceRequest())
+        Assert.Equal(DecisionStatus.Cancelled, sync499Outcome.Status)
+        Assert.IsAssignableFrom[OperationCanceledException](sync499Outcome.Error)
+        Assert.Equal(2, h499.CallCount)
+
+        // 3. Plain proxy 504 (no structured deadline_exceeded code) still retries and succeeds.
+        using let hPlain504 = ScriptedHttpMessageHandler()
+        hPlain504.Responses.Add((HttpStatusCode.GatewayTimeout, "upstream gateway timeout", 0))
+        hPlain504.Responses.Add((HttpStatusCode.OK, okJson, 0))
+        using let hcPlain = HttpClient(hPlain504)
+        let backendPlain = SystemOneHttpBackend(hcPlain, "http://127.0.0.1:19999/v1/systemone", nil, 2)
+        backendPlain.RetryBaseDelayMs = 1
+        let clientPlain = DecisionClient(backendPlain, "jev-latest")
+
+        let plainOutcome = await clientPlain.TryDecideAsync(CancellationAndDeadlineTests.MakeChoiceRequest())
+        Assert.Equal(DecisionStatus.Succeeded, plainOutcome.Status)
+        Assert.Equal(2, hPlain504.CallCount)
+    }
+
+    @Fact
+    public async func SystemOneHttpBackend_ForwardsExplicitTimeoutWithoutMutatingOptions_AndShrinksRemainingBudgetOnRetries() {
+        let okJson = "{\"model\":\"jev-1.13.0\",\"answers\":{\"team\":{\"type\":\"choice\",\"choice\":\"billing\",\"confidence\":0.9,\"probabilities\":{\"billing\":0.95,\"tech\":0.05}}},\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}"
+
+        using let handler = ScriptedHttpMessageHandler()
+        handler.Responses.Add((HttpStatusCode.ServiceUnavailable, "{\"error\":\"busy\"}", 45))
+        handler.Responses.Add((HttpStatusCode.OK, okJson, 0))
+        using let httpClient = HttpClient(handler)
+        let backend = SystemOneHttpBackend(httpClient, "http://127.0.0.1:19999/v1/systemone", nil, 2)
+        backend.RetryBaseDelayMs = 35
+        let client = DecisionClient(backend, "jev-latest")
+
+        let req = CancellationAndDeadlineTests.MakeChoiceRequest()
+        Assert.Null(req.Options.Timeout)
+        Assert.Null(req.Options.Deadline)
+
+        // Pass explicit timeout argument (500ms); verify Options are not mutated and retry header shrinks.
+        let outcome = await client.TryDecideAsync(req, TimeSpan.FromMilliseconds(500.0))
+        Assert.Equal(DecisionStatus.Succeeded, outcome.Status)
+        Assert.Null(req.Options.Timeout)
+        Assert.Null(req.Options.Deadline)
+        Assert.Equal(2, handler.CapturedTimeoutHeaders.Count)
+
+        Assert.True(Int64.TryParse(handler.CapturedTimeoutHeaders[0], out let firstMs))
+        Assert.True(Int64.TryParse(handler.CapturedTimeoutHeaders[1], out let secondMs))
+        Assert.True(firstMs > 0L && firstMs <= 500L, "Expected first header in (0, 500], got $firstMs")
+        Assert.True(
+            secondMs > 0L && secondMs < firstMs,
+            "Expected retry timeout header to shrink monotonically: first=$firstMs, second=$secondMs"
+        )
+
+        // When relative Options.Timeout is exhausted during attempt 1 + backoff, do not send a doomed retry.
+        using let exhaustedHandler = ScriptedHttpMessageHandler()
+        exhaustedHandler.Responses.Add((HttpStatusCode.ServiceUnavailable, "{\"error\":\"busy\"}", 40))
+        exhaustedHandler.Responses.Add((HttpStatusCode.OK, okJson, 0))
+        using let hcExhausted = HttpClient(exhaustedHandler)
+        let backendExhausted = SystemOneHttpBackend(hcExhausted, "http://127.0.0.1:19999/v1/systemone", nil, 2)
+        backendExhausted.RetryBaseDelayMs = 80
+        let clientExhausted = DecisionClient(backendExhausted, "jev-latest")
+
+        let tightReq = CancellationAndDeadlineTests.MakeChoiceRequest()
+        tightReq.Options.Timeout = TimeSpan.FromMilliseconds(75.0)
+        let exhaustedOutcome = await clientExhausted.TryDecideAsync(tightReq)
+        Assert.Equal(DecisionStatus.DeadlineExceeded, exhaustedOutcome.Status)
+        Assert.Equal(1, exhaustedHandler.CallCount)
+    }
+
+    @Fact
+    public async func LegacyNonCooperativeBackend_RechecksCancellationAndDeadlineAfterScoring() {
+        let backend = LegacySlowLogitBackend()
+        backend.DelayMs = 120
+        let client = DecisionClient(backend, "jev-latest")
+        let req = CancellationAndDeadlineTests.MakeChoiceRequest()
+
+        // 1. Sync Decide / TryDecideOutcome: legacy backend finishes after 40ms deadline -> DeadlineExceeded.
+        let syncOutcome = client.TryDecideOutcome(req, TimeSpan.FromMilliseconds(40.0))
+        Assert.Equal(DecisionStatus.DeadlineExceeded, syncOutcome.Status)
+        Assert.Throws[DecisionDeadlineExceededException](() -> client.Decide(req, TimeSpan.FromMilliseconds(40.0)))
+
+        // 2. Async DecideAsync / TryDecideAsync: legacy backend finishes after 40ms deadline -> DeadlineExceeded.
+        let asyncOutcome = await client.TryDecideAsync(req, TimeSpan.FromMilliseconds(40.0))
+        Assert.Equal(DecisionStatus.DeadlineExceeded, asyncOutcome.Status)
+        await Assert.ThrowsAsync[DecisionDeadlineExceededException](
+            () -> client.DecideAsync(req, TimeSpan.FromMilliseconds(40.0))
+        )
+
+        // 3. Caller cancels while legacy backend is running -> Cancelled (not Succeeded).
+        using let cts = CancellationTokenSource()
+        backend.OnEntered = () -> {
+            cts.Cancel()
+        }
+        let cancelSyncOutcome = client.TryDecideOutcome(req, cts.Token)
+        Assert.Equal(DecisionStatus.Cancelled, cancelSyncOutcome.Status)
+
+        using let cts2 = CancellationTokenSource()
+        backend.OnEntered = () -> {
+            cts2.Cancel()
+        }
+        let cancelAsyncOutcome = await client.TryDecideAsync(req, cts2.Token)
+        Assert.Equal(DecisionStatus.Cancelled, cancelAsyncOutcome.Status)
     }
 }

@@ -156,6 +156,11 @@ public class DecisionClient {
             )
         }
 
+        let effectiveDeadline DateTimeOffset? = if hasDeadline {
+            DateTimeOffset.UtcNow + remaining
+        } else {
+            nil
+        }
         var deadlineCts CancellationTokenSource? = nil
         var linkedCts CancellationTokenSource? = nil
         var effectiveToken = cancellationToken
@@ -173,9 +178,10 @@ public class DecisionClient {
                 }
             }
 
-            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, budget, deadline)
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, effectiveDeadline, budget, deadline)
             let batch = PromptPlanner.Plan(request)
-            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, budget, deadline)
+            batch.EffectiveDeadline = effectiveDeadline
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, effectiveDeadline, budget, deadline)
 
             var scoreResult BatchScoreResult
             try {
@@ -198,7 +204,10 @@ public class DecisionClient {
                 rethrow
             }
 
-            return BuildResponse(batch, request, scoreResult)
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, effectiveDeadline, budget, deadline)
+            let resp = BuildResponse(batch, request, scoreResult)
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, effectiveDeadline, budget, deadline)
+            return resp
         } finally {
             linkedCts?.Dispose()
             deadlineCts?.Dispose()
@@ -221,6 +230,11 @@ public class DecisionClient {
             )
         }
 
+        let effectiveDeadline DateTimeOffset? = if hasDeadline {
+            DateTimeOffset.UtcNow + remaining
+        } else {
+            nil
+        }
         var deadlineCts CancellationTokenSource? = nil
         var linkedCts CancellationTokenSource? = nil
         var effectiveToken = cancellationToken
@@ -238,9 +252,10 @@ public class DecisionClient {
                 }
             }
 
-            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, budget, deadline)
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, effectiveDeadline, budget, deadline)
             let batch = PromptPlanner.Plan(request)
-            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, budget, deadline)
+            batch.EffectiveDeadline = effectiveDeadline
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, effectiveDeadline, budget, deadline)
 
             var scoreResult BatchScoreResult
             try {
@@ -263,7 +278,10 @@ public class DecisionClient {
                 rethrow
             }
 
-            return BuildResponse(batch, request, scoreResult)
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, effectiveDeadline, budget, deadline)
+            let resp = BuildResponse(batch, request, scoreResult)
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, effectiveDeadline, budget, deadline)
+            return resp
         } finally {
             linkedCts?.Dispose()
             deadlineCts?.Dispose()
@@ -318,6 +336,7 @@ public class DecisionClient {
     private func ThrowIfCancelledOrTimedOut(
         callerToken CancellationToken,
         deadlineCts CancellationTokenSource?,
+        effectiveDeadline DateTimeOffset?,
         budget TimeSpan?,
         deadline DateTimeOffset?
     ) {
@@ -325,6 +344,13 @@ public class DecisionClient {
             throw OperationCanceledException(callerToken)
         }
         if let dCts = deadlineCts && dCts.IsCancellationRequested {
+            throw DecisionDeadlineExceededException(
+                FormatDeadlineMessage(budget, deadline, false),
+                budget,
+                deadline
+            )
+        }
+        if let eff = effectiveDeadline && DateTimeOffset.UtcNow >= eff {
             throw DecisionDeadlineExceededException(
                 FormatDeadlineMessage(budget, deadline, false),
                 budget,

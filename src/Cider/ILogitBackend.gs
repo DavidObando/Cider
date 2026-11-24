@@ -28,6 +28,8 @@ public class PlannedPromptBatch {
     public var FenceNonce string = ""
     public var SharedPrefix string = ""
     public var Branches[]PlannedQuestionBranch = []PlannedQuestionBranch{}
+    // Optional per-call effective UTC deadline computed by DecisionClient without mutating request.Options.
+    public var EffectiveDeadline DateTimeOffset? = nil
 }
 
 // Raw logit readout for a single PlannedQuestionBranch returned by an ILogitBackend.
