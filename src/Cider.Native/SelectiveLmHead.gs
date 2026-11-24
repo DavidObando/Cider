@@ -98,7 +98,11 @@ public shared class SelectiveLmHead {
         embdDim int32,
         type GgmlType,
         hidden[]float32
-    ) float32 -> switch type {
+    ) float32 {
+        if rowOffset < 0L || rowOffset > int64(Int32.MaxValue) {
+            throw ArgumentOutOfRangeException("rowOffset $rowOffset exceeds int32 managed-array addressing")
+        }
+        return switch type {
         case GgmlType.F32: DotRowF32(weightBytes, int32(rowOffset), embdDim, hidden)
         case GgmlType.F16: DotRowF16(weightBytes, int32(rowOffset), embdDim, hidden)
         case GgmlType.BF16: DotRowBF16(weightBytes, int32(rowOffset), embdDim, hidden)
@@ -107,6 +111,7 @@ public shared class SelectiveLmHead {
         case GgmlType.Q4_K: DotRowQ4_K(weightBytes, int32(rowOffset), embdDim, hidden)
         case GgmlType.Q6_K: DotRowQ6_K(weightBytes, int32(rowOffset), embdDim, hidden)
         default: throw NotSupportedException("Unsupported GgmlType for SelectiveLmHead.DotRow: $type")
+        }
     }
 
     // Dequantizes a single row of length embdDim starting at rowOffset into a newly allocated float32 array.
@@ -118,6 +123,9 @@ public shared class SelectiveLmHead {
 
     // Dequantizes a single row of length embdDim starting at rowOffset into dest[0..embdDim].
     public func DequantizeRow(weightBytes[]uint8, rowOffset int64, embdDim int32, type GgmlType, dest[]float32) {
+        if rowOffset < 0L || rowOffset > int64(Int32.MaxValue) {
+            throw ArgumentOutOfRangeException("rowOffset $rowOffset exceeds int32 managed-array addressing")
+        }
         let baseOff = int32(rowOffset)
         switch type {
             case GgmlType.F32 {
