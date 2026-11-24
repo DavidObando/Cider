@@ -316,7 +316,7 @@ public class DecisionClient {
             let (planned, info) = StateBudgeter.PlanWithBudget(request, tokenizer, cancellationToken)
             return planned, info
         }
-        StateBudgeter.ValidateBudgetOptions(request.Options)
+        StateBudgeter.ValidateForNonTokenCountingBackend(request.Options, backend.Name())
         return PromptPlanner.Plan(request), nil
     }
 

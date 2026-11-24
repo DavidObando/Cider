@@ -75,6 +75,14 @@ func Main(args[]string) {
         OllamaRawBackend(opts.OllamaUrl)
     }
 
+    try {
+        opts.ValidateForBackend(backend)
+    } catch (ex NotSupportedException) {
+        Console.Error.WriteLine(ex.Message)
+        Environment.ExitCode = 1
+        return
+    }
+
     let client = DecisionClient(backend, opts.ServedModel)
     opts.ApplyToDecisionOptions(client.DefaultOptions)
     using let server = SystemOneServer(client, opts.ServedModel)

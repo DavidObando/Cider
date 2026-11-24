@@ -16,6 +16,16 @@ internal shared class StateBudgeter {
         }
     }
 
+    // Rejects explicit budgeting or truncation options when the backend cannot count tokens.
+    public func ValidateForNonTokenCountingBackend(options DecisionOptions, backendName string) {
+        ValidateBudgetOptions(options)
+        if options.MaxContextTokens != nil || options.StateTruncation != StateTruncationPolicy.Reject {
+            throw NotSupportedException(
+                "Backend '$backendName' does not support explicit MaxContextTokens or StateTruncation options because it does not implement ITokenCountingBackend"
+            )
+        }
+    }
+
     // Resolves the effective context window from backend capacity and optional per-request MaxContextTokens override.
     public func ResolveEffectiveContextWindow(options DecisionOptions, backendWindow int32) int32 {
         ValidateBudgetOptions(options)
@@ -133,12 +143,7 @@ internal shared class StateBudgeter {
             )
         }
 
-        let rawMarker = request.Options.StateTruncationMarker ?? ""
-        let marker = if isRawText {
-            rawMarker
-        } else {
-            SanitizeMarkerForFencedPayload(rawMarker, nonce)
-        }
+        let marker = request.Options.StateTruncationMarker ?? ""
 
         var effectiveMarker = ""
         var markerOnlyTokens = emptyPrefixTokens
@@ -213,24 +218,33 @@ internal shared class StateBudgeter {
 
     private func FormatFencedState(payload string, isRawText bool, nonce string) string {
         let rendered = if isRawText {
-            CanonicalJson.EscapeString(payload)
+            SanitizeFenceTags(CanonicalJson.EscapeString(payload), nonce)
         } else {
-            payload
+            SanitizePayloadForFencing(payload, nonce)
         }
         return CanonicalJson.FenceState(rendered, nonce)
     }
 
-    private func SanitizeMarkerForFencedPayload(marker string, nonce string) string {
-        var safe = CanonicalJson.SanitizeControlTokens(marker)
-        if nonce.Length > 0 {
-            let closeTag = "</state-$nonce>"
-            if safe.Contains(closeTag, StringComparison.Ordinal) {
-                safe = safe.Replace(closeTag, "\\u003c/state-$nonce>")
-            }
-            let openTag = "<state-$nonce>"
-            if safe.Contains(openTag, StringComparison.Ordinal) {
-                safe = safe.Replace(openTag, "\\u003cstate-$nonce>")
-            }
+    // Sanitizes the complete joined non-raw state payload (head + marker + tail) before fencing and
+    // token counting so fragments joined across truncation boundaries can never reconstruct control
+    // tokens (<|...|>, <think>, </think>) or cryptographic state fence tags.
+    private func SanitizePayloadForFencing(payload string, nonce string) string {
+        let safe = CanonicalJson.SanitizeControlTokens(payload)
+        return SanitizeFenceTags(safe, nonce)
+    }
+
+    private func SanitizeFenceTags(text string, nonce string) string {
+        if nonce.Length == 0 || text.Length == 0 {
+            return text
+        }
+        var safe = text
+        let closeTag = "</state-$nonce>"
+        if safe.Contains(closeTag, StringComparison.Ordinal) {
+            safe = safe.Replace(closeTag, "\\u003c/state-$nonce>")
+        }
+        let openTag = "<state-$nonce>"
+        if safe.Contains(openTag, StringComparison.Ordinal) {
+            safe = safe.Replace(openTag, "\\u003cstate-$nonce>")
         }
         return safe
     }

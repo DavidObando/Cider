@@ -62,6 +62,16 @@ public class ServerCliOptions {
         }
     }
 
+    // Rejects explicit --context-size or --state-truncation flags when the chosen backend cannot count tokens.
+    public func ValidateForBackend(backend ILogitBackend) {
+        let hasExplicitBudget = ContextSize > 0 || StateTruncation != StateTruncationPolicy.Reject
+        if hasExplicitBudget && !(backend is ITokenCountingBackend) {
+            throw NotSupportedException(
+                "Backend '${backend.Name()}' does not support --context-size or --state-truncation (requires an ITokenCountingBackend such as llamacpp, managed, or deterministic)"
+            )
+        }
+    }
+
     shared {
         public func Parse(args[]string) ServerCliOptions {
             let opts = ServerCliOptions()
