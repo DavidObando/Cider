@@ -74,8 +74,15 @@ public class LlamaSession : IDecodingEngine, IDisposable {
         nBatch uint32 = 512U,
         nThreads int32 = 0,
         modelsRoot string? = nil,
-        device LlamaDeviceOptions? = nil
+        device LlamaDeviceOptions? = nil,
+        threadsBatch int32 = 0
     ) {
+        if nThreads < 0 {
+            throw ArgumentOutOfRangeException("nThreads", nThreads, "nThreads must be >= 0")
+        }
+        if threadsBatch < 0 {
+            throw ArgumentOutOfRangeException("threadsBatch", threadsBatch, "threadsBatch must be >= 0")
+        }
         if !LlamaCppInterop.IsAvailable() {
             throw InvalidOperationException("libllama native library is not available on this machine")
         }
@@ -105,10 +112,16 @@ public class LlamaSession : IDecodingEngine, IDisposable {
         cParams.n_ubatch = uint32(batchSize)
         cParams.n_seq_max = 1U
         cParams.no_perf = uint8(1)
-        if nThreads > 0 {
-            cParams.n_threads = nThreads
-            cParams.n_threads_batch = nThreads
-        }
+        let (resolvedThreads, resolvedThreadsBatch) = LlamaCppBackend.ResolveSlotThreads(
+            cParams.n_threads,
+            cParams.n_threads_batch,
+            nThreads,
+            threadsBatch,
+            0,
+            1
+        )
+        cParams.n_threads = resolvedThreads
+        cParams.n_threads_batch = resolvedThreadsBatch
         let options = device ?? LlamaDeviceOptions.Auto(nGpuLayers)
         let loaded = LlamaLoadedModel.Load(validPath, options, cParams)
         let loadedModel = loaded.Model
@@ -140,8 +153,12 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             nBatch uint32 = 512U,
             nThreads int32 = 0,
             modelsRoot string? = nil,
-            device LlamaDeviceOptions? = nil
+            device LlamaDeviceOptions? = nil,
+            threadsBatch int32 = 0
         ) LlamaSession? {
+            if nThreads < 0 || threadsBatch < 0 {
+                return nil
+            }
             if !LlamaCppInterop.IsAvailable() {
                 return nil
             }
@@ -149,7 +166,7 @@ public class LlamaSession : IDecodingEngine, IDisposable {
                 return nil
             }
             try {
-                return LlamaSession(modelOrPath, nGpuLayers, nCtx, nBatch, nThreads, modelsRoot, device)
+                return LlamaSession(modelOrPath, nGpuLayers, nCtx, nBatch, nThreads, modelsRoot, device, threadsBatch)
             } catch (Exception) {
                 return nil
             }
@@ -161,6 +178,10 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     public prop VocabSize int32 -> nVocab
     public prop ContextSize int32 -> nCtx
     public prop Position int32 -> position
+    // Effective native generation thread count (llama_n_threads) reported by the context.
+    public prop Threads int32 -> placement.Threads
+    // Effective native prompt/batch thread count (llama_n_threads_batch) reported by the context.
+    public prop ThreadsBatch int32 -> placement.ThreadsBatch
     // GPU layers in effect: the requested count when the model was offloaded, 0 on the CPU.
     public prop NGpuLayers int32 -> gpuLayers
 

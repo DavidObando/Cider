@@ -16,6 +16,11 @@ func Main(args[]string) {
         return
     }
 
+    if opts.ShowHelp {
+        Console.Write(ServerCliOptions.HelpText())
+        return
+    }
+
     if opts.ListDevices || (opts.SelfTest && opts.BackendKind == "llamacpp") {
         if !LlamaCppInterop.IsAvailable() {
             Console.Error.WriteLine("libllama native library is not available on this machine")
@@ -64,7 +69,9 @@ func Main(args[]string) {
             nCtx: nCtx,
             device: deviceOptions,
             enableCrossRequestPrefixCache: opts.EnablePrefixCache,
-            maxConcurrency: opts.ContextPoolSize
+            maxConcurrency: opts.ContextPoolSize,
+            threads: opts.Threads,
+            threadsBatch: opts.ThreadsBatch
         )
         opts.ApplyToBackend(llama)
         llamaCpp = llama
@@ -118,9 +125,7 @@ func Main(args[]string) {
     }
 
     if let llama = llamaCpp {
-        Console.WriteLine(
-            "llama.cpp placement: ${llama.Placement.Describe()} (context pool: ${llama.MaxConcurrency}, threads/context: ${llama.ThreadsPerContext})"
-        )
+        Console.WriteLine("llama.cpp placement: ${llama.DescribeDiagnostics()}")
     }
     let actualPort = server.Start(opts.Port)
     Console.WriteLine(

@@ -12,7 +12,7 @@ dotnet add package Cider.Native
 
 ## Key Components
 
-- **`LlamaCppBackend`**: Direct `@DllImport("llama")` P/Invoke backend with GPU offload (Metal on Apple silicon, Vulkan on Linux and Windows x64, CUDA when you supply it; see [GPU backends](#gpu-backends)) and CPU execution. Loads GGUF weights **once** and supports a configurable pool of `N` independent single-sequence `llama_context` slots (`maxConcurrency`, default `1`) with prefix-affinity checkout and per-slot CPU thread budgeting so concurrent decisions finish faster without duplicating model weights or shifting probabilities. Each slot evaluates the shared `System + State` prefix once on `seq_id = 0`, reuses/branches prefix KV and recurrent SSM states both within and across consecutive requests (`llama_memory_seq_rm` LCP truncation for pure-attention models and bounded LRU `PrefixStateCache` snapshots via `llama_state_seq_get/set_data_ext` for hybrid/recurrent models), implements `ITokenCountingBackend` (`ContextWindowTokens` + exact `llama_tokenize` counting) with pre-decode `StateTooLargeException` guards, and wires per-slot native `abort_callback` flags with cancellable semaphore queuing so cancelling or timing out one decision aborts only that slot without disturbing concurrent siblings.
+- **`LlamaCppBackend`**: Direct `@DllImport("llama")` P/Invoke backend with GPU offload (Metal on Apple silicon, Vulkan on Linux and Windows x64, CUDA when you supply it; see [GPU backends](#gpu-backends)) and CPU execution. Loads GGUF weights **once** and supports a configurable pool of `N` independent single-sequence `llama_context` slots (`maxConcurrency`, default `1`) with prefix-affinity checkout, explicit per-context thread control (`threads` / `threadsBatch`, matching llama.cpp `n_threads` / `n_threads_batch`, with automatic pool-budgeted defaults when `0`), and effective native thread reporting via `Threads`, `ThreadsBatch`, `Placement.Describe()`, and `DescribeDiagnostics()`. Each slot evaluates the shared `System + State` prefix once on `seq_id = 0`, reuses/branches prefix KV and recurrent SSM states both within and across consecutive requests (`llama_memory_seq_rm` LCP truncation for pure-attention models and bounded LRU `PrefixStateCache` snapshots via `llama_state_seq_get/set_data_ext` for hybrid/recurrent models), implements `ITokenCountingBackend` (`ContextWindowTokens` + exact `llama_tokenize` counting) with pre-decode `StateTooLargeException` guards, and wires per-slot native `abort_callback` flags with cancellable semaphore queuing so cancelling or timing out one decision aborts only that slot without disturbing concurrent siblings.
 - **`SelectiveLmHead`**: Projects the final normalized hidden state $h_{\text{last}} \in \mathbb{R}^d$ **only** against the $K \le 255$ permitted option token rows (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`) rather than all `151,936` vocabulary rows (~`38,000×` output-head speedup).
 - **`GgufFile` & `GgufTokenizer`**: Zero-dependency memory-mapped GGUF v2/v3 parser and byte-level BPE tokenizer with Qwen ChatML special-token support.
 - **`Qwen3ManagedBackend`**: Pure managed G# GGUF execution backend powered by `SelectiveLmHead`.
@@ -102,6 +102,30 @@ using let one = LlamaSession(path, device: LlamaDeviceOptions.Gpu("Vulkan1", gpu
   `llamacpp-cuda` or `llamacpp-metal`.
 - `LlamaRuntime.Devices()`, `RegisteredBackends()`, `BackendLoadErrors()` and `Describe()` show what the
   process loaded, and why a bundled GPU module did not load. `cider-server --list-devices` prints the same.
+
+### Thread-count control
+
+`LlamaCppBackend` accepts optional `threads` (`llama.cpp` `n_threads`) and `threadsBatch` (`n_threads_batch`), and
+`LlamaSession` accepts `nThreads` and `threadsBatch` (both default to `0`):
+
+```gsharp
+// Cap CPU threads per context slot so Cider does not starve sibling host workloads
+using let backend = LlamaCppBackend(
+    path,
+    device: LlamaDeviceOptions.Cpu(),
+    maxConcurrency: 2,
+    threads: 2,
+    threadsBatch: 4
+)
+Console.WriteLine(backend.DescribeDiagnostics()) // "cpu, threads 2, threads_batch 4 (context pool: 2, n_ctx: 8192)"
+```
+
+- `(0, 0)` (default): uses llama.cpp's default thread counts (fairly divided across pool slots when `maxConcurrency > 1`).
+- `(T > 0, 0)`: sets both `n_threads` and `n_threads_batch` to `T`.
+- `(0, B > 0)`: keeps the default `n_threads` (respecting pool budget) and sets `n_threads_batch` to `B`.
+- `(T > 0, B > 0)`: sets `n_threads = T` and `n_threads_batch = B` for every context slot.
+- Effective native counts queried from `llama_n_threads` / `llama_n_threads_batch` are exposed via `Threads`,
+  `ThreadsBatch`, `Placement.Threads`, `Placement.ThreadsBatch`, `Placement.Describe()`, and `DescribeDiagnostics()`.
 
 ### CUDA
 

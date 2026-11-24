@@ -262,7 +262,8 @@ public shared class LlamaCppInterop {
                 let ggmlNames = []string{"libggml.so.0", "libggml.0.dylib", "libggml.dylib", "libggml.so", "ggml.dll"}
                 for name in ggmlNames {
                     let fullPath = Path.Combine(nativeDir, name)
-                    if File.Exists(fullPath) && NativeLibrary.TryLoad(fullPath, out let handle) && handle != IntPtr.Zero {
+                    if File.Exists(fullPath) && NativeLibrary.TryLoad(fullPath, out let handle) &&
+                        handle != IntPtr.Zero {
                         cachedGgmlHandle = handle
                         return cachedGgmlHandle
                     }
@@ -294,7 +295,8 @@ public shared class LlamaCppInterop {
                 }
                 for name in names {
                     let fullPath = Path.Combine(nativeDir, name)
-                    if File.Exists(fullPath) && NativeLibrary.TryLoad(fullPath, out let handle) && handle != IntPtr.Zero {
+                    if File.Exists(fullPath) && NativeLibrary.TryLoad(fullPath, out let handle) &&
+                        handle != IntPtr.Zero {
                         cachedGgmlBaseHandle = handle
                         return cachedGgmlBaseHandle
                     }
@@ -323,8 +325,10 @@ public shared class LlamaCppInterop {
             }
         } catch (DllNotFoundException) {
             // libggml is not resolvable separately; backends are expected to be linked into libllama.
+
         } catch (EntryPointNotFoundException) {
             // Older ggml builds without dynamic backend loading.
+
         }
     }
 
@@ -350,7 +354,7 @@ public shared class LlamaCppInterop {
         return ""
     }
 
-    private func GetPlatformLlamaFileNames() []string {
+    private func GetPlatformLlamaFileNames()[]string {
         if RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
             return []string{"libllama.0.dylib", "libllama.dylib"}
         }
@@ -363,7 +367,7 @@ public shared class LlamaCppInterop {
         return []string{"libllama.0.dylib", "libllama.so.0", "llama.dll"}
     }
 
-    private func TryLoadFromRuntimeDirectory(dir string, libFileNames []string) nint {
+    private func TryLoadFromRuntimeDirectory(dir string, libFileNames[]string) nint {
         if !Directory.Exists(dir) {
             return IntPtr.Zero
         }
@@ -398,7 +402,7 @@ public shared class LlamaCppInterop {
         return IntPtr.Zero
     }
 
-    private func TryLoadFromNuGetCache(rid string, libFileNames []string) nint {
+    private func TryLoadFromNuGetCache(rid string, libFileNames[]string) nint {
         var packagesRoot = Environment.GetEnvironmentVariable("NUGET_PACKAGES") ?? ""
         if packagesRoot.Length == 0 {
             let home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
@@ -629,11 +633,7 @@ public shared class LlamaCppInterop {
     public func llama_batch_ext_set_pos(batch nint, idx int32, ref pos int32) uint8;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
-    public func llama_batch_ext_set_output_logits(
-        batch nint,
-        idx int32,
-        @MarshalAs(UnmanagedType.U1) value bool
-    ) uint8;
+    public func llama_batch_ext_set_output_logits(batch nint, idx int32, @MarshalAs(UnmanagedType.U1) value bool) uint8;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_process(ctx nint, processType int32, batch nint) int32;
@@ -646,6 +646,38 @@ public shared class LlamaCppInterop {
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_n_ctx(ctx nint) uint32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_n_threads(ctx nint) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_n_threads_batch(ctx nint) int32;
+
+    // Reads effective native thread counts from an initialized llama_context, falling back to
+    // the configured context-param values if an older system libllama lacks the getters.
+    public func ReadContextThreadCounts(ctx nint, fallbackThreads int32, fallbackThreadsBatch int32)(
+        threads int32,
+        threadsBatch int32
+    ) {
+        var resolvedThreads = fallbackThreads
+        var resolvedThreadsBatch = fallbackThreadsBatch
+        if ctx != IntPtr.Zero {
+            try {
+                let nativeThreads = llama_n_threads(ctx)
+                if nativeThreads > 0 {
+                    resolvedThreads = nativeThreads
+                }
+                let nativeThreadsBatch = llama_n_threads_batch(ctx)
+                if nativeThreadsBatch > 0 {
+                    resolvedThreadsBatch = nativeThreadsBatch
+                }
+            } catch (EntryPointNotFoundException) {
+                // Older libllama builds without llama_n_threads / llama_n_threads_batch exports.
+
+            }
+        }
+        return resolvedThreads, resolvedThreadsBatch
+    }
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_memory_seq_pos_min(mem nint, seqId int32) int32;
