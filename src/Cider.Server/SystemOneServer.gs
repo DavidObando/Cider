@@ -450,12 +450,22 @@ public class SystemOneServer : IDisposable {
         } else {
             "false"
         }
+        headers["x-systemone-state-truncation-policy"] = FormatStateTruncationPolicyHeader(
+            decisionResp.StateBudget.Policy
+        )
         if decisionResp.StateBudget.ContextWindowTokens > 0 {
             headers["x-systemone-context-window-tokens"] = decisionResp
                 .StateBudget
                 .ContextWindowTokens
                 .ToString(CultureInfo.InvariantCulture)
         }
+    }
+
+    private func FormatStateTruncationPolicyHeader(policy StateTruncationPolicy) string -> switch policy {
+        case StateTruncationPolicy.KeepHeadAndTail: "keep_head_and_tail"
+        case StateTruncationPolicy.KeepHead: "keep_head"
+        case StateTruncationPolicy.KeepTail: "keep_tail"
+        default: "reject"
     }
 
     private func RunAcceptLoop(httpListener HttpListener, cancellationToken CancellationToken) {

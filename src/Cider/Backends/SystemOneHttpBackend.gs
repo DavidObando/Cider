@@ -280,6 +280,7 @@ public class SystemOneHttpBackend : ILogitBackend {
         var droppedTokens = parsed.StateBudget.StateTokensDropped
         var ctxWindow = parsed.StateBudget.ContextWindowTokens
         var truncated = parsed.StateBudget.StateTruncated
+        var policy = parsed.StateBudget.Policy
 
         if TryGetNonNegativeIntHeader(response, "x-systemone-state-tokens-used", out let usedVal) {
             usedTokens = usedVal
@@ -308,6 +309,10 @@ public class SystemOneHttpBackend : ILogitBackend {
                 }
             }
         }
+        if TryGetStateTruncationPolicyHeader(response, out let parsedPolicy) {
+            policy = parsedPolicy
+            hasStateBudgetHeader = true
+        }
 
         if hasStateBudgetHeader {
             parsed.StateBudget = StateBudgetInfo(
@@ -316,11 +321,45 @@ public class SystemOneHttpBackend : ILogitBackend {
                 usedTokens,
                 droppedTokens,
                 truncated || droppedTokens > 0,
-                parsed.StateBudget.Policy,
+                policy,
                 parsed.StateBudget.PromptTokensBeforeTruncation,
                 parsed.StateBudget.PromptTokensAfterBudgeting
             )
         }
+    }
+
+    private func TryGetStateTruncationPolicyHeader(
+        response HttpResponseMessage,
+        out policy StateTruncationPolicy
+    ) bool {
+        policy = StateTruncationPolicy.Reject
+        if response.Headers.TryGetValues("x-systemone-state-truncation-policy", out let values) {
+            for raw in values {
+                let norm = raw.Trim().ToLowerInvariant()
+                if norm == "keep_head_and_tail" ||
+                    norm == "keep-head-and-tail" ||
+                    norm == "keepheadandtail" ||
+                    norm == "middle" ||
+                    norm == "truncate_middle" ||
+                    norm == "truncate-middle" {
+                    policy = StateTruncationPolicy.KeepHeadAndTail
+                    return true
+                }
+                if norm == "keep_head" || norm == "keep-head" || norm == "keephead" || norm == "head" {
+                    policy = StateTruncationPolicy.KeepHead
+                    return true
+                }
+                if norm == "keep_tail" || norm == "keep-tail" || norm == "keeptail" || norm == "tail" {
+                    policy = StateTruncationPolicy.KeepTail
+                    return true
+                }
+                if norm == "reject" {
+                    policy = StateTruncationPolicy.Reject
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func TryGetNonNegativeIntHeader(response HttpResponseMessage, headerName string, out value int32) bool {

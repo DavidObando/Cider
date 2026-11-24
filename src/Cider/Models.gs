@@ -208,6 +208,8 @@ public data class DecisionUsage(
 )
 
 // Token count breakdown for a planned System One decision prompt against a context window.
+// When DecisionOptions.FenceNonce is "auto", callers can assign ResolvedFenceNonce back into
+// DecisionOptions.FenceNonce to guarantee exact preflight-to-execution token parity.
 public data class PromptTokenCount(
     ContextWindowTokens int32,
     SharedPrefixTokens int32,
@@ -217,7 +219,8 @@ public data class PromptTokenCount(
     StateTokens int32,
     AvailableStateTokens int32,
     BranchCount int32,
-    FitsContextWindow bool
+    FitsContextWindow bool,
+    ResolvedFenceNonce string = ""
 )
 
 // State token budgeting and truncation summary reported on DecisionResponse.

@@ -80,7 +80,8 @@ internal shared class StateBudgeter {
             stateTokens,
             availableStateTokens,
             branches.Length,
-            fits
+            fits,
+            nonce
         )
     }
 
@@ -105,12 +106,15 @@ internal shared class StateBudgeter {
         cancellationToken.ThrowIfCancellationRequested()
 
         let initialPrefixTokens = tokenizer.CountTokens(initialPrefix, true, true)
+        cancellationToken.ThrowIfCancellationRequested()
         let maxBranchSuffixTokens = ComputeMaxBranchSuffixTokens(branches, tokenizer, cancellationToken)
+        cancellationToken.ThrowIfCancellationRequested()
         let initialMaxTotal = initialPrefixTokens + maxBranchSuffixTokens
 
         let emptyFenced = FormatFencedState("", isRawText, nonce)
         let emptyPrefix = PromptPlanner.BuildSharedPrefix(request, emptyFenced, request.Options.Policy)
         let emptyPrefixTokens = tokenizer.CountTokens(emptyPrefix, true, true)
+        cancellationToken.ThrowIfCancellationRequested()
         let fixedOverheadTokens = emptyPrefixTokens + maxBranchSuffixTokens
         let originalStateTokens = Math.Max(0, initialPrefixTokens - emptyPrefixTokens)
         let availableStateTokens = if contextWindow > 0 {
@@ -183,6 +187,7 @@ internal shared class StateBudgeter {
         var finalPrefix = PromptPlanner.BuildSharedPrefix(request, finalFenced, request.Options.Policy)
         // Re-verify the exact full SharedPrefix token count to guard against any boundary BPE merges.
         var finalPrefixTokens = tokenizer.CountTokens(finalPrefix, true, true)
+        cancellationToken.ThrowIfCancellationRequested()
 
         if finalPrefixTokens > maxPrefixTokens {
             // Safety fallback: empty state is guaranteed to satisfy emptyPrefixTokens <= maxPrefixTokens.

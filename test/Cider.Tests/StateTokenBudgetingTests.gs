@@ -557,6 +557,7 @@ public class StateTokenBudgetingTests {
         Assert.True(headers200.ContainsKey("x-systemone-state-tokens-used"))
         Assert.True(headers200.ContainsKey("x-systemone-state-tokens-dropped"))
         Assert.Equal("true", headers200["x-systemone-state-truncated"])
+        Assert.Equal("keep_head_and_tail", headers200["x-systemone-state-truncation-policy"])
         Assert.Equal(targetWindow.ToString(), headers200["x-systemone-context-window-tokens"])
         Assert.True(Int32.Parse(headers200["x-systemone-state-tokens-used"]) > 0)
         Assert.True(Int32.Parse(headers200["x-systemone-state-tokens-dropped"]) > 0)
@@ -589,6 +590,7 @@ public class StateTokenBudgetingTests {
             let liveResp = await liveClient.DecideAsync(remoteReq)
             Assert.Equal("billing", liveResp.GetAnswer("team")?.SelectedChoice)
             Assert.True(liveResp.StateBudget.StateTruncated)
+            Assert.Equal(StateTruncationPolicy.KeepHeadAndTail, liveResp.StateBudget.Policy)
             Assert.Equal(targetWindow, liveResp.StateBudget.ContextWindowTokens)
             Assert.True(liveResp.StateBudget.StateTokensUsed > 0)
             Assert.True(liveResp.StateBudget.StateTokensDropped > 0)
@@ -947,5 +949,133 @@ public class StateTokenBudgetingTests {
             countCalls < 10,
             "Expected early cancellation during suffix counting, got $countCalls token count calls"
         )
+    }
+
+    @Fact
+    public async func ServerAndHttpBackend_PropagateAllStateTruncationPoliciesOverHeaders() {
+        let bigState = RepeatText("policy roundtrip payload ", 140)
+        let probeBackend = DeterministicLogitBackend()
+        let probeClient = DecisionClient(probeBackend, "jev-1.13.0")
+        let probeCount = probeClient.CountPromptTokens(
+            MakeChoiceRequest(StateValue.FromText(bigState), PromptPolicy.StateFirstV1, nil)
+        )
+        let targetWindow = probeCount.FixedOverheadTokens + 64
+
+        let policies = []StateTruncationPolicy{
+            StateTruncationPolicy.KeepHeadAndTail,
+            StateTruncationPolicy.KeepHead,
+            StateTruncationPolicy.KeepTail
+        }
+
+        for policy in policies {
+            let backend = DeterministicLogitBackend()
+            backend.ContextWindowTokens = targetWindow
+            backend.SetQuestionLogits("team", map[string, float64]{"billing": 3.0, "support": 0.0})
+            let serverClient = DecisionClient(backend, "jev-1.13.0")
+            serverClient.DefaultOptions.Policy = PromptPolicy.StateFirstV1
+            serverClient.DefaultOptions.StateTruncation = policy
+            using let server = SystemOneServer(serverClient, "jev-1.13.0")
+
+            let port = server.Start(0)
+            try {
+                let httpBackend = SystemOneHttpBackend("http://127.0.0.1:$port/v1/systemone", nil, 30, 0)
+                let remoteClient = DecisionClient(httpBackend, "jev-1.13.0")
+                let remoteReq = MakeChoiceRequest(StateValue.FromText(bigState), PromptPolicy.StateFirstV1)
+                let resp = await remoteClient.DecideAsync(remoteReq)
+                Assert.True(resp.StateBudget.StateTruncated)
+                Assert.Equal(policy, resp.StateBudget.Policy)
+                Assert.Equal(targetWindow, resp.StateBudget.ContextWindowTokens)
+                Assert.True(resp.StateBudget.StateTokensUsed > 0)
+                Assert.True(resp.StateBudget.StateTokensDropped > 0)
+            } finally {
+                server.Stop()
+            }
+        }
+    }
+
+    @Fact
+    public func CountPromptTokens_ExposesResolvedFenceNonce_ForExactPreflightToExecutionParity() {
+        let backend = DeterministicLogitBackend()
+        // Simulate BPE sensitivity to hex nonce digits ('a'..'f' cost 2 tokens, '0'..'9' cost 1 token).
+        backend.TokenCounter = (text, addSpecial, parseSpecial) -> {
+            var total = 0
+            for i in 0 ... text.Length {
+                let c = text[i]
+                total = total +
+                    (
+                    if c >= 'a' && c <= 'f' {
+                        2
+                    } else {
+                        1
+                    }
+                )
+            }
+            return total
+        }
+        let client = DecisionClient(backend, "jev-latest")
+
+        let req = MakeChoiceRequest(
+            StateValue.FromText("Exact preflight budget check."),
+            PromptPolicy.StateFirstV1,
+            "auto"
+        )
+        let count = client.CountPromptTokens(req)
+        Assert.Equal(16, count.ResolvedFenceNonce.Length)
+
+        // Pin the exact window to count.MaxTotalTokens and reuse count.ResolvedFenceNonce.
+        backend.ContextWindowTokens = count.MaxTotalTokens
+        req.Options.FenceNonce = count.ResolvedFenceNonce
+        req.Options.StateTruncation = StateTruncationPolicy.Reject
+
+        let resp = client.Decide(req)
+        Assert.False(resp.StateBudget.StateTruncated)
+        Assert.Equal(count.MaxTotalTokens, resp.StateBudget.PromptTokensAfterBudgeting)
+        Assert.Equal(count.StateTokens, resp.StateBudget.StateTokensUsed)
+        if let batch = backend.LastPlannedBatch {
+            Assert.Equal(count.ResolvedFenceNonce, batch.FenceNonce)
+        }
+    }
+
+    @Fact
+    public async func CancellationDuringFinalCount_TakesPrecedenceOverStateTooLarge() {
+        let backend = DeterministicLogitBackend()
+        backend.ContextWindowTokens = 64
+        let client = DecisionClient(backend, "jev-latest")
+
+        let oversizedReq = MakeChoiceRequest(
+            StateValue.FromText(RepeatText("oversized reject payload ", 80)),
+            PromptPolicy.StateFirstV1
+        )
+        oversizedReq.Options.StateTruncation = StateTruncationPolicy.Reject
+
+        // PlanWithBudget calls CountTokens 3 times for a 1-branch request:
+        // 1) initialPrefix, 2) branch[0].QuestionSuffix, 3) emptyPrefix.
+        // Cancel during the 3rd call (emptyPrefix) right before the overflow rejection check.
+        using let syncCts = CancellationTokenSource()
+        var syncCalls = 0
+        backend.TokenCounter = (text, addSpecial, parseSpecial) -> {
+            syncCalls = syncCalls + 1
+            if syncCalls == 3 {
+                syncCts.Cancel()
+            }
+            return text.Length
+        }
+        let syncOutcome = client.TryDecideOutcome(oversizedReq, syncCts.Token)
+        Assert.Equal(DecisionStatus.Cancelled, syncOutcome.Status)
+        Assert.False(syncOutcome.IsStateTooLarge)
+
+        // Also test cancellation during the last suffix count (call 2) on async path.
+        using let asyncCts = CancellationTokenSource()
+        var asyncCalls = 0
+        backend.TokenCounter = (text, addSpecial, parseSpecial) -> {
+            asyncCalls = asyncCalls + 1
+            if asyncCalls == 2 {
+                asyncCts.Cancel()
+            }
+            return text.Length
+        }
+        let asyncOutcome = await client.TryDecideAsync(oversizedReq, asyncCts.Token)
+        Assert.Equal(DecisionStatus.Cancelled, asyncOutcome.Status)
+        Assert.False(asyncOutcome.IsStateTooLarge)
     }
 }
