@@ -29,6 +29,7 @@ public class ServerCliOptions {
     public var PrefixCacheMaxMb int32 = -1
     public var FenceNonce string? = nil
     public var ContextSize int32 = 0
+    public var ContextPoolSize int32 = 1
     public var StateTruncation StateTruncationPolicy = StateTruncationPolicy.Reject
     public var StateTruncationHeadRatio float64 = 0.5
 
@@ -165,6 +166,29 @@ public class ServerCliOptions {
                     if Int32.TryParse(args[i + 1], out let parsedCtx) && parsedCtx > 0 {
                         opts.ContextSize = parsedCtx
                     }
+                    i = i + 2
+                } else if arg == "--context-pool-size" || arg == "--concurrency" {
+                    if i + 1 >= args.Length {
+                        throw ArgumentOutOfRangeException(
+                            "contextPoolSize",
+                            "Missing value for $arg; expected an integer >= 1"
+                        )
+                    }
+                    let rawPool = args[i + 1]
+                    if !Int32.TryParse(
+                        rawPool,
+                        NumberStyles.Integer,
+                        CultureInfo.InvariantCulture,
+                        out let parsedPool
+                    ) ||
+                        parsedPool < 1 {
+                        throw ArgumentOutOfRangeException(
+                            "contextPoolSize",
+                            rawPool,
+                            "$arg must be an integer >= 1 (got '$rawPool')"
+                        )
+                    }
+                    opts.ContextPoolSize = parsedPool
                     i = i + 2
                 } else if arg == "--state-truncation" && i + 1 < args.Length {
                     let pol = args[i + 1].Trim().ToLowerInvariant()

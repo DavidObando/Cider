@@ -3,6 +3,7 @@ package Cider.Native
 import System
 import System.Collections.Generic
 import System.Security.Cryptography
+import System.Threading
 
 // Execution plan for reusing resident KV cache tokens on seq_id=0 for pure-attention models.
 public data struct PrefixReusePlan {
@@ -19,25 +20,32 @@ public data struct PrefixReusePlan {
 public class PrefixTokenTracker {
     private var residentTokens[]int32 = []int32{}
 
-    public prop ResidentCount int32 -> residentTokens.Length
+    public prop ResidentCount int32 -> Volatile.Read(in residentTokens).Length
 
-    public func GetResidentTokensCopy()[]int32 -> PrefixTokenTracker.CloneTokens(residentTokens)
+    public func GetResidentTokensCopy()[]int32 -> PrefixTokenTracker.CloneTokens(Volatile.Read(in residentTokens))
 
     public func SetResidentTokens(tokens[]int32) {
-        residentTokens = PrefixTokenTracker.CloneTokens(tokens)
+        Volatile.Write(ref residentTokens, PrefixTokenTracker.CloneTokens(tokens))
     }
 
     public func Reset() {
-        residentTokens = []int32{}
+        Volatile.Write(ref residentTokens, []int32{})
+    }
+
+    // Returns the longest common token prefix length between this tracker's resident tokens and prefixTokens.
+    public func LongestCommonPrefixWith(prefixTokens[]int32) int32 {
+        let cur = Volatile.Read(in residentTokens)
+        return PrefixTokenTracker.LongestCommonPrefixLength(cur, prefixTokens)
     }
 
     // Computes how many prefix tokens can be reused directly from resident KV memory.
     // When requirePrefixLogits is true (a degenerate branch with 0 suffix tokens), at least
     // the final prefix token must be decoded so logits at the end of the prefix are materialized.
     public func PlanReuse(prefixTokens[]int32, requirePrefixLogits bool = false) PrefixReusePlan {
+        let cur = Volatile.Read(in residentTokens)
         let prefLen = prefixTokens.Length
-        let resLen = residentTokens.Length
-        var lcp = PrefixTokenTracker.LongestCommonPrefixLength(residentTokens, prefixTokens)
+        let resLen = cur.Length
+        var lcp = PrefixTokenTracker.LongestCommonPrefixLength(cur, prefixTokens)
         if requirePrefixLogits && prefLen > 0 && lcp == prefLen {
             lcp = prefLen - 1
         }

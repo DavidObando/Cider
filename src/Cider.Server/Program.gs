@@ -7,7 +7,14 @@ import System.Collections.Generic
 import System.Threading
 
 func Main(args[]string) {
-    let opts = ServerCliOptions.Parse(args)
+    var opts ServerCliOptions
+    try {
+        opts = ServerCliOptions.Parse(args)
+    } catch (ex ArgumentException) {
+        Console.Error.WriteLine(ex.Message)
+        Environment.ExitCode = 1
+        return
+    }
 
     if opts.ListDevices || (opts.SelfTest && opts.BackendKind == "llamacpp") {
         if !LlamaCppInterop.IsAvailable() {
@@ -56,7 +63,8 @@ func Main(args[]string) {
             nGpuLayers: opts.GpuLayers,
             nCtx: nCtx,
             device: deviceOptions,
-            enableCrossRequestPrefixCache: opts.EnablePrefixCache
+            enableCrossRequestPrefixCache: opts.EnablePrefixCache,
+            maxConcurrency: opts.ContextPoolSize
         )
         opts.ApplyToBackend(llama)
         llamaCpp = llama
@@ -110,7 +118,9 @@ func Main(args[]string) {
     }
 
     if let llama = llamaCpp {
-        Console.WriteLine("llama.cpp placement: ${llama.Placement.Describe()}")
+        Console.WriteLine(
+            "llama.cpp placement: ${llama.Placement.Describe()} (context pool: ${llama.MaxConcurrency}, threads/context: ${llama.ThreadsPerContext})"
+        )
     }
     let actualPort = server.Start(opts.Port)
     Console.WriteLine(
