@@ -104,6 +104,24 @@ public shared class OllamaBlobResolver {
         return nil
     }
 
+
+    private func IsValidSha256Digest(digest string) bool {
+        if !digest.StartsWith("sha256:") {
+            return false
+        }
+        let hex = digest[7..]
+        if hex.Length != 64 {
+            return false
+        }
+        for ch in hex {
+            let ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+            if !ok {
+                return false
+            }
+        }
+        return true
+    }
+
     public func TryExtractModelBlobFromManifest(manifestPath string, modelsRoot string) string? {
         try {
             let jsonText = File.ReadAllText(manifestPath)
@@ -116,7 +134,7 @@ public shared class OllamaBlobResolver {
                         if mediaType == "application/vnd.ollama.image.model" {
                             if layer.TryGetProperty("digest", out let digestElem) {
                                 let digest = digestElem.GetString() ?? ""
-                                if digest.StartsWith("sha256:") {
+                                if IsValidSha256Digest(digest) {
                                     let blobFileName = digest.Replace(':', '-')
                                     let blobPath = Path.Combine(modelsRoot, "blobs", blobFileName)
                                     if File.Exists(blobPath) {
