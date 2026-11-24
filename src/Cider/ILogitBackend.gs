@@ -52,6 +52,20 @@ public class BatchScoreResult {
     public var TotalCachedTokens int32 = 0
 }
 
+internal shared class LogitBackendDefaults {
+    public func ScoreBatchAsync(
+        backend ILogitBackend,
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken
+    ) Task[BatchScoreResult] {
+        if cancellationToken.IsCancellationRequested {
+            return Task.FromCanceled[BatchScoreResult](cancellationToken)
+        }
+        return Task.Run(() -> backend.ScoreBatch(batch, request, cancellationToken))
+    }
+}
+
 // Low-level execution backend contract that evaluates planned prompt branches and returns label logits.
 public interface ILogitBackend {
     func Name() string;
@@ -72,9 +86,6 @@ public interface ILogitBackend {
         request DecisionRequest,
         cancellationToken CancellationToken = default(CancellationToken)
     ) Task[BatchScoreResult] {
-        if cancellationToken.IsCancellationRequested {
-            return Task.FromCanceled[BatchScoreResult](cancellationToken)
-        }
-        return Task.FromResult[BatchScoreResult](ScoreBatch(batch, request, cancellationToken))
+        return LogitBackendDefaults.ScoreBatchAsync(this, batch, request, cancellationToken)
     }
 }

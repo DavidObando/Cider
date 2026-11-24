@@ -78,34 +78,76 @@ public class SystemOneHttpBackend : ILogitBackend {
         let maxAttempts = Math.Max(1, MaxRetries + 1)
         let callDeadline = ResolveAbsoluteDeadline(request.Options, effectiveDeadline)
 
-        for attempt in 0 ... maxAttempts {
-            cancellationToken.ThrowIfCancellationRequested()
-            let remainingMs = ComputeRemainingHeaderTimeoutMs(callDeadline)
-            using let reqMsg = BuildHttpRequest(url, requestJson, remainingMs)
+        var deadlineCts CancellationTokenSource? = nil
+        var linkedCts CancellationTokenSource? = nil
+        var effectiveToken = cancellationToken
 
-            using let response = httpClient.Send(reqMsg, cancellationToken)
-            let statusCode = int32(response.StatusCode)
-            using let respStream = response.Content.ReadAsStream(cancellationToken)
-            using let reader = StreamReader(respStream, Encoding.UTF8)
-            let respText = reader.ReadToEnd()
-
-            if statusCode >= 200 && statusCode < 300 {
-                return SystemOneHttpBackend.ParseSystemOneResponse(respText, request)
+        try {
+            if let deadline = callDeadline {
+                let initialRemaining = deadline - DateTimeOffset.UtcNow
+                if initialRemaining <= TimeSpan.Zero {
+                    throw DecisionDeadlineExceededException(
+                        "Decision exceeded deadline ${deadline:O} before HTTP execution",
+                        nil,
+                        deadline
+                    )
+                }
+                let dCts = CancellationTokenSource(initialRemaining)
+                deadlineCts = dCts
+                if cancellationToken.CanBeCanceled {
+                    let lCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dCts.Token)
+                    linkedCts = lCts
+                    effectiveToken = lCts.Token
+                } else {
+                    effectiveToken = dCts.Token
+                }
             }
 
-            ThrowIfUpstreamCancelledOrTimedOut(statusCode, respText, callDeadline, cancellationToken)
+            try {
+                for attempt in 0 ... maxAttempts {
+                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                    let remainingMs = ComputeRemainingHeaderTimeoutMs(callDeadline)
+                    using let reqMsg = BuildHttpRequest(url, requestJson, remainingMs)
 
-            if SystemOneHttpBackend.IsRetryableStatusCode(statusCode) && attempt + 1 < maxAttempts {
-                let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
-                WaitRetryBackoff(delayMs, callDeadline, cancellationToken)
-            } else if statusCode == 400 || statusCode == 422 {
-                throw DecisionValidationException(statusCode, "request", "SystemOne upstream validation error ($statusCode): $respText")
-            } else {
-                throw HttpRequestException("SystemOne HTTP endpoint returned status $statusCode: $respText")
+                    using let response = httpClient.Send(reqMsg, effectiveToken)
+                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                    let statusCode = int32(response.StatusCode)
+                    using let respStream = response.Content.ReadAsStream(effectiveToken)
+                    using let reader = StreamReader(respStream, Encoding.UTF8)
+                    let respText = reader.ReadToEnd()
+
+                    if statusCode >= 200 && statusCode < 300 {
+                        ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                        let parsed = SystemOneHttpBackend.ParseSystemOneResponse(respText, request)
+                        ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                        return parsed
+                    }
+
+                    ThrowIfUpstreamCancelledOrTimedOut(statusCode, respText, callDeadline, cancellationToken)
+                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+
+                    if SystemOneHttpBackend.IsRetryableStatusCode(statusCode) && attempt + 1 < maxAttempts {
+                        let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
+                        WaitRetryBackoff(delayMs, callDeadline, effectiveToken)
+                    } else if statusCode == 400 || statusCode == 422 {
+                        throw DecisionValidationException(statusCode, "request", "SystemOne upstream validation error ($statusCode): $respText")
+                    } else {
+                        throw HttpRequestException("SystemOne HTTP endpoint returned status $statusCode: $respText")
+                    }
+                }
+            } catch (ex OperationCanceledException) {
+                TranslateCancellationException(ex, cancellationToken, deadlineCts, callDeadline)
+                rethrow
+            } catch (ObjectDisposedException) {
+                ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                rethrow
             }
+
+            throw HttpRequestException("SystemOne HTTP request failed after $maxAttempts attempts")
+        } finally {
+            linkedCts?.Dispose()
+            deadlineCts?.Dispose()
         }
-
-        throw HttpRequestException("SystemOne HTTP request failed after $maxAttempts attempts")
     }
 
     private async func DecidePassthroughAsyncCore(
@@ -120,32 +162,128 @@ public class SystemOneHttpBackend : ILogitBackend {
         let maxAttempts = Math.Max(1, MaxRetries + 1)
         let callDeadline = ResolveAbsoluteDeadline(request.Options, effectiveDeadline)
 
-        for attempt in 0 ... maxAttempts {
-            cancellationToken.ThrowIfCancellationRequested()
-            let remainingMs = ComputeRemainingHeaderTimeoutMs(callDeadline)
-            using let reqMsg = BuildHttpRequest(url, requestJson, remainingMs)
+        var deadlineCts CancellationTokenSource? = nil
+        var linkedCts CancellationTokenSource? = nil
+        var effectiveToken = cancellationToken
 
-            using let response = await httpClient.SendAsync(reqMsg, cancellationToken).ConfigureAwait(false)
-            let statusCode = int32(response.StatusCode)
-            let respText = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)
-
-            if statusCode >= 200 && statusCode < 300 {
-                return SystemOneHttpBackend.ParseSystemOneResponse(respText, request)
+        try {
+            if let deadline = callDeadline {
+                let initialRemaining = deadline - DateTimeOffset.UtcNow
+                if initialRemaining <= TimeSpan.Zero {
+                    throw DecisionDeadlineExceededException(
+                        "Decision exceeded deadline ${deadline:O} before HTTP execution",
+                        nil,
+                        deadline
+                    )
+                }
+                let dCts = CancellationTokenSource(initialRemaining)
+                deadlineCts = dCts
+                if cancellationToken.CanBeCanceled {
+                    let lCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dCts.Token)
+                    linkedCts = lCts
+                    effectiveToken = lCts.Token
+                } else {
+                    effectiveToken = dCts.Token
+                }
             }
 
-            ThrowIfUpstreamCancelledOrTimedOut(statusCode, respText, callDeadline, cancellationToken)
+            try {
+                for attempt in 0 ... maxAttempts {
+                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                    let remainingMs = ComputeRemainingHeaderTimeoutMs(callDeadline)
+                    using let reqMsg = BuildHttpRequest(url, requestJson, remainingMs)
 
-            if SystemOneHttpBackend.IsRetryableStatusCode(statusCode) && attempt + 1 < maxAttempts {
-                let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
-                await WaitRetryBackoffAsync(delayMs, callDeadline, cancellationToken).ConfigureAwait(false)
-            } else if statusCode == 400 || statusCode == 422 {
-                throw DecisionValidationException(statusCode, "request", "SystemOne upstream validation error ($statusCode): $respText")
-            } else {
-                throw HttpRequestException("SystemOne HTTP endpoint returned status $statusCode: $respText")
+                    using let response = await httpClient.SendAsync(reqMsg, effectiveToken).ConfigureAwait(false)
+                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                    let statusCode = int32(response.StatusCode)
+                    let respText = await response.Content.ReadAsStringAsync(effectiveToken).ConfigureAwait(false)
+
+                    if statusCode >= 200 && statusCode < 300 {
+                        ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                        let parsed = SystemOneHttpBackend.ParseSystemOneResponse(respText, request)
+                        ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                        return parsed
+                    }
+
+                    ThrowIfUpstreamCancelledOrTimedOut(statusCode, respText, callDeadline, cancellationToken)
+                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+
+                    if SystemOneHttpBackend.IsRetryableStatusCode(statusCode) && attempt + 1 < maxAttempts {
+                        let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
+                        await WaitRetryBackoffAsync(delayMs, callDeadline, effectiveToken).ConfigureAwait(false)
+                    } else if statusCode == 400 || statusCode == 422 {
+                        throw DecisionValidationException(statusCode, "request", "SystemOne upstream validation error ($statusCode): $respText")
+                    } else {
+                        throw HttpRequestException("SystemOne HTTP endpoint returned status $statusCode: $respText")
+                    }
+                }
+            } catch (ex OperationCanceledException) {
+                TranslateCancellationException(ex, cancellationToken, deadlineCts, callDeadline)
+                rethrow
+            } catch (ObjectDisposedException) {
+                ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                rethrow
             }
+
+            throw HttpRequestException("SystemOne HTTP request failed after $maxAttempts attempts")
+        } finally {
+            linkedCts?.Dispose()
+            deadlineCts?.Dispose()
         }
+    }
 
-        throw HttpRequestException("SystemOne HTTP request failed after $maxAttempts attempts")
+    private func ThrowIfLocalCancelledOrExpired(
+        callerToken CancellationToken,
+        deadlineCts CancellationTokenSource?,
+        callDeadline DateTimeOffset?
+    ) {
+        if callerToken.IsCancellationRequested {
+            throw OperationCanceledException(callerToken)
+        }
+        if let dCts = deadlineCts && dCts.IsCancellationRequested {
+            throw DecisionDeadlineExceededException(
+                "Decision exceeded deadline during HTTP request",
+                nil,
+                callDeadline
+            )
+        }
+        if let deadline = callDeadline && DateTimeOffset.UtcNow >= deadline {
+            throw DecisionDeadlineExceededException(
+                "Decision exceeded deadline ${deadline:O} during HTTP request",
+                nil,
+                deadline
+            )
+        }
+    }
+
+    private func TranslateCancellationException(
+        ex OperationCanceledException,
+        callerToken CancellationToken,
+        deadlineCts CancellationTokenSource?,
+        callDeadline DateTimeOffset?
+    ) {
+        if callerToken.IsCancellationRequested {
+            throw OperationCanceledException(ex.Message, ex, callerToken)
+        }
+        if let dCts = deadlineCts && dCts.IsCancellationRequested {
+            throw DecisionDeadlineExceededException(
+                "Decision exceeded deadline during HTTP request",
+                nil,
+                callDeadline,
+                ex
+            )
+        }
+        if let deadline = callDeadline && DateTimeOffset.UtcNow >= deadline {
+            throw DecisionDeadlineExceededException(
+                "Decision exceeded deadline ${deadline:O} during HTTP request",
+                nil,
+                deadline,
+                ex
+            )
+        }
+        if ex.InnerException is TimeoutException {
+            throw DecisionDeadlineExceededException(ex.Message, nil, callDeadline, ex)
+        }
     }
 
     private func BuildHttpRequest(url string, requestJson string, timeoutMs int64?) HttpRequestMessage {

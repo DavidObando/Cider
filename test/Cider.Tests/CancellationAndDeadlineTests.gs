@@ -210,12 +210,43 @@ public class ScriptedHttpMessageHandler : HttpMessageHandler {
     }
 }
 
+// Stub HttpMessageHandler that ignores both timeout headers and cancellation tokens,
+// returning 200 OK after a synchronous sleep to test post-response deadline enforcement.
+public class UncooperativeSlowHttpMessageHandler : HttpMessageHandler {
+    public var SleepMs int32 = 100
+    public var ResponseJson string = "{}"
+
+    protected override func Send(
+        request HttpRequestMessage,
+        cancellationToken CancellationToken
+    ) HttpResponseMessage {
+        Thread.Sleep(SleepMs)
+        let resp = HttpResponseMessage(HttpStatusCode.OK)
+        resp.Content = StringContent(ResponseJson, Encoding.UTF8, "application/json")
+        return resp
+    }
+
+    protected override async func SendAsync(
+        request HttpRequestMessage,
+        cancellationToken CancellationToken
+    ) HttpResponseMessage {
+        await Task.Delay(SleepMs).ConfigureAwait(false)
+        let resp = HttpResponseMessage(HttpStatusCode.OK)
+        resp.Content = StringContent(ResponseJson, Encoding.UTF8, "application/json")
+        return resp
+    }
+}
+
 // Legacy ILogitBackend that only implements the original two-argument ScoreBatch method
 // and ignores cancellation while sleeping.
 public class LegacySlowLogitBackend : ILogitBackend {
     private let inner DeterministicLogitBackend = DeterministicLogitBackend()
     public var DelayMs int32 = 120
     public var OnEntered (() -> void)? = nil
+    public var Gate ManualResetEventSlim? = nil
+    private var finished int32 = 0
+
+    public prop Finished bool -> Volatile.Read(in finished) != 0
 
     public func Name() string -> "legacy-slow"
 
@@ -223,10 +254,14 @@ public class LegacySlowLogitBackend : ILogitBackend {
         if let cb = OnEntered {
             cb()
         }
-        if DelayMs > 0 {
+        if let g = Gate {
+            g.Wait(5000)
+        } else if DelayMs > 0 {
             Thread.Sleep(DelayMs)
         }
-        return inner.ScoreBatch(batch, request)
+        let result = inner.ScoreBatch(batch, request)
+        Volatile.Write(ref finished, 1)
+        return result
     }
 }
 
@@ -833,5 +868,88 @@ public class CancellationAndDeadlineTests {
         }
         let cancelAsyncOutcome = await client.TryDecideAsync(req, cts2.Token)
         Assert.Equal(DecisionStatus.Cancelled, cancelAsyncOutcome.Status)
+    }
+
+    @Fact
+    public async func SystemOneHttpBackend_DirectPassthrough_EnforcesLocalDeadlinesWhenUpstreamIgnoresHeader() {
+        let okJson = "{\"model\":\"jev-1.13.0\",\"answers\":{\"team\":{\"type\":\"choice\",\"choice\":\"billing\",\"confidence\":0.9,\"probabilities\":{\"billing\":0.95,\"tech\":0.05}}},\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}"
+
+        // 1. Direct DecidePassthroughAsync and DecidePassthrough cancel a slow upstream via local deadline CTS.
+        using let slowHandler = BlockingHttpMessageHandler()
+        slowHandler.DelayMs = 10000
+        slowHandler.ResponseJson = okJson
+        using let slowHttp = HttpClient(slowHandler)
+        let backend = SystemOneHttpBackend(slowHttp, "http://127.0.0.1:19999/v1/systemone", nil, 0)
+
+        let req = CancellationAndDeadlineTests.MakeChoiceRequest()
+        req.Options.Timeout = TimeSpan.FromMilliseconds(50.0)
+
+        let swAsync = Stopwatch.StartNew()
+        await Assert.ThrowsAsync[DecisionDeadlineExceededException](() -> backend.DecidePassthroughAsync(req))
+        swAsync.Stop()
+        Assert.True(swAsync.ElapsedMilliseconds < 2000L, "Direct async passthrough took ${swAsync.ElapsedMilliseconds} ms")
+
+        let swSync = Stopwatch.StartNew()
+        Assert.Throws[DecisionDeadlineExceededException](() -> backend.DecidePassthrough(req))
+        swSync.Stop()
+        Assert.True(swSync.ElapsedMilliseconds < 2000L, "Direct sync passthrough took ${swSync.ElapsedMilliseconds} ms")
+
+        // 2. Uncooperative upstream that ignores both header and cancellation token still cannot return success after expiry.
+        using let uncoopHandler = UncooperativeSlowHttpMessageHandler()
+        uncoopHandler.SleepMs = 110
+        uncoopHandler.ResponseJson = okJson
+        using let uncoopHttp = HttpClient(uncoopHandler)
+        let uncoopBackend = SystemOneHttpBackend(uncoopHttp, "http://127.0.0.1:19999/v1/systemone", nil, 0)
+
+        let tightReq = CancellationAndDeadlineTests.MakeChoiceRequest()
+        tightReq.Options.Timeout = TimeSpan.FromMilliseconds(40.0)
+
+        await Assert.ThrowsAsync[DecisionDeadlineExceededException](() -> uncoopBackend.DecidePassthroughAsync(tightReq))
+        Assert.Throws[DecisionDeadlineExceededException](() -> uncoopBackend.DecidePassthrough(tightReq))
+
+        // 3. Direct passthrough distinguishes caller cancellation from deadline expiration.
+        using let callerCts = CancellationTokenSource()
+        callerCts.Cancel()
+        await Assert.ThrowsAnyAsync[OperationCanceledException](
+            () -> backend.DecidePassthroughAsync(req, callerCts.Token)
+        )
+    }
+
+    @Fact
+    public async func LegacySyncOnlyBackend_DoesNotBlockAsyncCaller_AllowsSameThreadCancelAndAwaitsCompletion() {
+        using let releaseGate = ManualResetEventSlim(false)
+        let entered = TaskCompletionSource[bool](TaskCreationOptions.RunContinuationsAsynchronously)
+        let backend = LegacySlowLogitBackend()
+        backend.Gate = releaseGate
+        backend.OnEntered = () -> {
+            entered.TrySetResult(true)
+        }
+
+        let client = DecisionClient(backend, "jev-latest")
+        let req = CancellationAndDeadlineTests.MakeChoiceRequest()
+
+        using let cts = CancellationTokenSource()
+        let swStart = Stopwatch.StartNew()
+        let decisionTask = client.TryDecideAsync(req, cts.Token)
+        swStart.Stop()
+
+        // Calling TryDecideAsync must return a pending task immediately without blocking the caller thread.
+        Assert.False(decisionTask.IsCompleted)
+        Assert.True(swStart.ElapsedMilliseconds < 1000L)
+
+        // Wait until the legacy backend is actively executing on a worker thread, then cancel from this thread.
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5.0))
+        cts.Cancel()
+
+        // Must NOT abandon the running legacy backend while it is still executing.
+        await Task.Delay(40)
+        Assert.False(backend.Finished)
+        Assert.False(decisionTask.IsCompleted)
+
+        // Once the legacy backend finishes, TryDecideAsync settles as Cancelled (not Succeeded).
+        releaseGate.Set()
+        let outcome = await decisionTask.WaitAsync(TimeSpan.FromSeconds(5.0))
+        Assert.True(backend.Finished)
+        Assert.Equal(DecisionStatus.Cancelled, outcome.Status)
     }
 }
