@@ -1286,8 +1286,16 @@ public class SystemOneHttpBackend : ILogitBackend {
 
             if isChoice {
                 var selectedChoice = ""
-                if ansElem.TryGetProperty("choice", out let chElem) && chElem.ValueKind == JsonValueKind.String {
-                    selectedChoice = chElem.GetString() ?? ""
+                if ansElem.TryGetProperty("choice", out let chElem) {
+                    if chElem.ValueKind == JsonValueKind.String {
+                        selectedChoice = chElem.GetString() ?? ""
+                    } else if chElem.ValueKind != JsonValueKind.Null {
+                        throw DecisionValidationException(
+                            502,
+                            "answers",
+                            "SystemOne upstream returned non-string choice value"
+                        )
+                    }
                 }
 
                 let probMap = map[string, float64]{}
@@ -1329,6 +1337,21 @@ public class SystemOneHttpBackend : ILogitBackend {
                 let (winIdx, computedTopProb) = DecisionMath.TopProbability(probsArr)
                 if selectedChoice.Length == 0 && orderKeys.Length > 0 {
                     selectedChoice = orderKeys[winIdx]
+                } else if q.Choices.Length > 0 && selectedChoice.Length > 0 {
+                    var isRequestedChoice = false
+                    for i in 0 ... q.Choices.Length {
+                        if q.Choices[i].Key == selectedChoice {
+                            isRequestedChoice = true
+                            break
+                        }
+                    }
+                    if !isRequestedChoice {
+                        throw DecisionValidationException(
+                            502,
+                            "answers",
+                            "SystemOne upstream returned choice '$selectedChoice' which was not in the requested options"
+                        )
+                    }
                 }
 
                 var topProb = computedTopProb

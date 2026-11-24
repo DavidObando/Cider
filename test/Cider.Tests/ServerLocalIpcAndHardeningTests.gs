@@ -1201,4 +1201,135 @@ public class ServerLocalIpcAndHardeningTests {
         Assert.Equal(DecisionStatus.Succeeded, recovered.Status)
         Assert.Equal(2, plain502Handler.CallCount)
     }
+
+    @Fact
+    public func ExclusiveStagingDirectory_SkipsPreexistingDirsAndSymlinks_AndEnforces0700() {
+        if OperatingSystem.IsWindows() {
+            return
+        }
+
+        let scratchDir = MakeShortScratchDir("stg")
+        try {
+            let maxUnixPathBytes = if OperatingSystem.IsMacOS() {
+                103
+            } else {
+                107
+            }
+
+            // Pre-create a world-readable directory and a symlink colliding with the first two candidate names.
+            let preExistingDir = Path.Combine(scratchDir, ".c000001")
+            Directory.CreateDirectory(preExistingDir)
+            File.SetUnixFileMode(
+                preExistingDir,
+                UnixFileMode.UserRead |
+                UnixFileMode.UserWrite |
+                UnixFileMode.UserExecute |
+                UnixFileMode.GroupRead |
+                UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead |
+                UnixFileMode.OtherExecute
+            )
+            let preExistingSym = Path.Combine(scratchDir, ".c000002")
+            File.CreateSymbolicLink(preExistingSym, preExistingDir)
+
+            let candidates = []string{".c000001", ".c000002", ".c000003"}
+            var attempt = 0
+            let created = LocalSocketHttpTransport.CreateExclusiveStagingDirectory(
+                scratchDir,
+                maxUnixPathBytes,
+                () -> {
+                    let chosen = candidates[Math.Min(attempt, candidates.Length - 1)]
+                    attempt = attempt + 1
+                    return chosen
+                }
+            )
+
+            Assert.Equal(Path.Combine(scratchDir, ".c000003"), created)
+            Assert.Equal(3, attempt)
+            Assert.Equal(
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
+                File.GetUnixFileMode(created)
+            )
+            Assert.Equal(UnixPathKind.Directory, LocalSocketHttpTransport.ProbeUnixPathKind(created))
+
+            // Exhausting all retries on collisions must fail with IOException and never reuse the pre-existing dir.
+            Assert.Throws[IOException](
+                () -> LocalSocketHttpTransport.CreateExclusiveStagingDirectory(
+                    scratchDir,
+                    maxUnixPathBytes,
+                    () -> ".c000001"
+                )
+            )
+        } finally {
+            if Directory.Exists(scratchDir) {
+                Directory.Delete(scratchDir, true)
+            }
+        }
+    }
+
+    @Fact
+    public async func HttpBackend_RejectsUnrequestedUpstreamChoiceKey_WithoutRecalibratingValidAnswers() {
+        let req = DecisionRequest.Create(
+            "jev-1.13.0",
+            "Pick between a and b.",
+            NamedQuestion("c", Question.ChoiceFromKeys("Pick", "a", "b"))
+        )
+
+        let rogueJson = "{\"model\":\"jev-1.13.0\",\"answers\":{\"c\":{\"type\":\"choice\",\"choice\":\"outside\",\"confidence\":0.9,\"probabilities\":{\"a\":0.95,\"b\":0.05}}},\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}"
+
+        // 1. Direct parser rejects unrequested choice key with 502 DecisionValidationException.
+        let parseEx = Assert.Throws[DecisionValidationException](
+            () -> SystemOneHttpBackend.ParseSystemOneResponse(rogueJson, req)
+        )
+        Assert.Equal(502, parseEx.StatusCode)
+        Assert.Contains("outside", parseEx.Message)
+
+        // 2. Both sync and async DecisionClient(SystemOneHttpBackend) passthrough paths reject it.
+        using let rogueHandler = ScriptedHttpMessageHandler()
+        rogueHandler.Responses.Add((HttpStatusCode.OK, rogueJson, 0))
+        rogueHandler.Responses.Add((HttpStatusCode.OK, rogueJson, 0))
+        using let rogueHttp = HttpClient(rogueHandler)
+        let rogueBackend = SystemOneHttpBackend(rogueHttp, "http://127.0.0.1:19999/v1/systemone", nil, 0)
+        let client = DecisionClient(rogueBackend, "jev-1.13.0")
+
+        let syncOutcome = client.TryDecideOutcome(req)
+        Assert.Equal(DecisionStatus.Failed, syncOutcome.Status)
+        Assert.IsType[DecisionValidationException](syncOutcome.Error)
+
+        let asyncOutcome = await client.TryDecideAsync(req)
+        Assert.Equal(DecisionStatus.Failed, asyncOutcome.Status)
+        Assert.IsType[DecisionValidationException](asyncOutcome.Error)
+
+        // 3. Valid requested choice key is preserved verbatim without recalibration.
+        let validJson = "{\"model\":\"jev-1.13.0\",\"answers\":{\"c\":{\"type\":\"choice\",\"choice\":\"b\",\"confidence\":0.6,\"probabilities\":{\"a\":0.2,\"b\":0.8}}},\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}"
+        let validResp = SystemOneHttpBackend.ParseSystemOneResponse(validJson, req)
+        Assert.Equal("b", validResp.GetAnswer("c")!!.SelectedChoice)
+        Assert.Equal(0.6, validResp.GetAnswer("c")!!.Confidence, 6)
+    }
+
+    @Fact
+    public func SubnormalTemperature_IsRejectedByServer422_AndProducesFiniteProbabilitiesInSoftmax() {
+        // 1. Shared DecisionMath.SoftmaxWithBias stays finite (no NaN) even at subnormal 1e-320.
+        let pDistinct = DecisionMath.SoftmaxWithBias([]float64{2.0, 1.0}, 1e-320)
+        Assert.Equal(2, pDistinct.Length)
+        Assert.False(Double.IsNaN(pDistinct[0]) || Double.IsInfinity(pDistinct[0]))
+        Assert.False(Double.IsNaN(pDistinct[1]) || Double.IsInfinity(pDistinct[1]))
+        Assert.Equal(1.0, pDistinct[0], 12)
+        Assert.Equal(0.0, pDistinct[1], 12)
+
+        let pTied = DecisionMath.Softmax([]float64{1.5, 1.5, 0.5}, 1e-320)
+        Assert.Equal(0.5, pTied[0], 12)
+        Assert.Equal(0.5, pTied[1], 12)
+        Assert.Equal(0.0, pTied[2], 12)
+
+        // 2. SystemOneServer rejects subnormal temperatures (1e-320) on all three temperature fields with 422.
+        let backend = DeterministicLogitBackend()
+        using let server = SystemOneServer(DecisionClient(backend, "jev-1.13.0"), "jev-1.13.0")
+        for field in[]string{"choice_temperature", "score_temperature", "noul_temperature"} {
+            let badJson = "{\"model\":\"jev-1.13.0\",\"state\":\"test\",\"$field\":1e-320,\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":\"Ok?\"}}}"
+            let (status, _, body) = server.HandleRawRequest("POST", "/v1/systemone", nil, badJson)
+            Assert.Equal(422, status)
+            Assert.Contains(field, body)
+        }
+    }
 }

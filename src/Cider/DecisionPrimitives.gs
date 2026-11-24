@@ -127,30 +127,37 @@ public shared class DecisionMath {
             return result
         }
 
-        let invTemp = if temperature > 0.0 {
-            1.0 / temperature
+        let effTemp = if temperature > 0.0 && !Double.IsNaN(temperature) && !Double.IsInfinity(temperature) {
+            temperature
         } else {
             1.0
         }
-        var maxScaled = Double.NegativeInfinity
+
+        // Subtract max shifted logit before dividing by temperature so subnormal temperatures
+        // (where 1.0 / temperature overflows to +Infinity) yield finite argmax probabilities instead of NaN.
+        let shifted = [count]float64
+        var maxShifted = Double.NegativeInfinity
         for i in 0 ... count {
             var bias = 0.0
             if let biases = labelBiases && i < biases.Length {
                 bias = biases[i]
             }
-            let scaled = (logits[i] - bias) * invTemp
-            if scaled > maxScaled {
-                maxScaled = scaled
+            let s = logits[i] - bias
+            shifted[i] = s
+            if s > maxShifted {
+                maxShifted = s
             }
         }
 
         var sum = 0.0
         for i in 0 ... count {
-            var bias = 0.0
-            if let biases = labelBiases && i < biases.Length {
-                bias = biases[i]
+            let diff = shifted[i] - maxShifted
+            let scaledDiff = if diff == 0.0 {
+                0.0
+            } else {
+                diff / effTemp
             }
-            let expVal = Math.Exp((logits[i] - bias) * invTemp - maxScaled)
+            let expVal = Math.Exp(scaledDiff)
             result[i] = expVal
             sum = sum + expVal
         }

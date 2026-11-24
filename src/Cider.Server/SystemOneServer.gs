@@ -1797,10 +1797,13 @@ public class SystemOneServer : IDisposable {
             errorJson string
         ) {
             if elem.ValueKind != JsonValueKind.Number || !elem.TryGetDouble(out let val) || Double.IsNaN(val) ||
-                Double.IsInfinity(val) || val <= 0.0 {
+                Double.IsInfinity(val) || val <= 0.0 || Double.IsInfinity(1.0 / val) {
                 return false,
                 0.0,
-                FormatDetailErrorJson([]string{"body", fieldName}, "$fieldName must be a finite number > 0")
+                FormatDetailErrorJson(
+                    []string{"body", fieldName},
+                    "$fieldName must be a finite number > 0 with a finite reciprocal"
+                )
             }
             return true, val, ""
         }

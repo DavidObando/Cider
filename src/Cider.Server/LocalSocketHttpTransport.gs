@@ -108,6 +108,8 @@ public shared class LocalSocketHttpTransport {
     private const AtSymlinkNofollow int32 = 0x100
     private const StatxTypeModeAndIno uint32 = 0x103U
     private const PosixEnoent int32 = 2
+    private const PosixEexist int32 = 17
+    private const PosixMode0700 uint32 = 0x1C0U
     private const PosixIfmtMask int32 = 0xF000
     private const PosixIfsock int32 = 0xC000
     private const PosixIflnk int32 = 0xA000
@@ -118,11 +120,17 @@ public shared class LocalSocketHttpTransport {
     @DllImport("libc", EntryPoint: "statx", SetLastError: true)
     private func LinuxStatx(dirfd int32, path[]uint8, flags int32, mask uint32, statxbuf[]uint8) int32;
 
+    @DllImport("libc", EntryPoint: "mkdir", SetLastError: true)
+    private func LinuxMkdir(path[]uint8, mode uint32) int32;
+
     @DllImport("libSystem.B.dylib", EntryPoint: "lstat", SetLastError: true)
     private func DarwinLstat(path[]uint8, statbuf[]uint8) int32;
 
     @DllImport("libSystem.B.dylib", EntryPoint: "lstat$$INODE64", SetLastError: true)
     private func DarwinLstat64(path[]uint8, statbuf[]uint8) int32;
+
+    @DllImport("libSystem.B.dylib", EntryPoint: "mkdir", SetLastError: true)
+    private func DarwinMkdir(path[]uint8, mode uint16) int32;
 
     // Normalizes a Windows named pipe identifier (accepting a bare name or \\.\pipe\<name>).
     public func NormalizeWindowsPipeName(rawPath string) string {
@@ -279,19 +287,9 @@ public shared class LocalSocketHttpTransport {
             } else {
                 Directory.GetCurrentDirectory()
             }
-            let stagingDir = Path.Combine(effectiveParent, ".c" + Guid.NewGuid().ToString("N")[.. 6])
+            let stagingDir = CreateExclusiveStagingDirectory(effectiveParent, maxUnixPathBytes)
             let stagingSock = Path.Combine(stagingDir, "s")
-            if Encoding.UTF8.GetByteCount(stagingSock) > maxUnixPathBytes {
-                throw ArgumentOutOfRangeException(
-                    "rawSocketPath",
-                    "Unix domain socket parent directory is too long for safe staged binding (staging path exceeds $maxUnixPathBytes UTF-8 bytes)"
-                )
-            }
 
-            Directory.CreateDirectory(
-                stagingDir,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-            )
             let sock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
             try {
                 sock.Bind(UnixDomainSocketEndPoint(stagingSock))
@@ -339,6 +337,79 @@ public shared class LocalSocketHttpTransport {
         }
     }
 
+    // Exclusively creates a fresh 0700 staging directory via POSIX mkdir(2) with EEXIST collision retries,
+    // guaranteeing an existing directory or symlink in a shared parent (such as /tmp) is never reused.
+    public func CreateExclusiveStagingDirectory(
+        parentDir string,
+        maxSocketPathBytes int32,
+        nameGenerator(() -> string)? = nil
+    ) string {
+        if OperatingSystem.IsWindows() {
+            throw PlatformNotSupportedException(
+                "Exclusive Unix staging directories are only supported on Unix platforms"
+            )
+        }
+        let sampleSock = Path.Combine(parentDir, ".c000000", "s")
+        if Encoding.UTF8.GetByteCount(sampleSock) > maxSocketPathBytes {
+            throw ArgumentOutOfRangeException(
+                "rawSocketPath",
+                "Unix domain socket parent directory is too long for safe staged binding (staging path exceeds $maxSocketPathBytes UTF-8 bytes)"
+            )
+        }
+
+        for _ in 0 ... 32 {
+            let dirName = if let gen = nameGenerator {
+                gen()
+            } else {
+                ".c" + Convert.ToHexString(RandomNumberGenerator.GetBytes(3)).ToLowerInvariant()
+            }
+            let candidateDir = Path.Combine(parentDir, dirName)
+            let candidateSock = Path.Combine(candidateDir, "s")
+            if Encoding.UTF8.GetByteCount(candidateSock) > maxSocketPathBytes {
+                throw ArgumentOutOfRangeException(
+                    "rawSocketPath",
+                    "Unix domain socket parent directory is too long for safe staged binding (staging path exceeds $maxSocketPathBytes UTF-8 bytes)"
+                )
+            }
+
+            let (created, err) = TryPosixMkdir(candidateDir, PosixMode0700)
+            if created {
+                let expectedMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                if File.GetUnixFileMode(candidateDir) != expectedMode {
+                    File.SetUnixFileMode(candidateDir, expectedMode)
+                }
+                return candidateDir
+            }
+            if err == PosixEexist {
+                continue
+            }
+            throw IOException("Failed to create exclusive Unix socket staging directory '$candidateDir' (errno $err)")
+        }
+
+        throw IOException("Failed to allocate unique Unix socket staging directory under '$parentDir'")
+    }
+
+    private func TryPosixMkdir(fullPath string, mode uint32)(created bool, errno int32) {
+        let pathBytes = EncodeNullTerminatedUtf8(fullPath)
+        if OperatingSystem.IsLinux() {
+            let rc = LinuxMkdir(pathBytes, mode)
+            return rc == 0, if rc == 0 {
+                0
+            } else {
+                Marshal.GetLastPInvokeError()
+            }
+        }
+        if OperatingSystem.IsMacOS() {
+            let rc = DarwinMkdir(pathBytes, uint16(mode))
+            return rc == 0, if rc == 0 {
+                0
+            } else {
+                Marshal.GetLastPInvokeError()
+            }
+        }
+        throw PlatformNotSupportedException("POSIX mkdir is only supported on Linux and macOS")
+    }
+
     // Removes a Unix domain socket file ONLY if its current (device, inode) matches the exact socket
     // published by this server instance (never unlinks a replacement socket, regular file, or symlink).
     public func CleanupOwnedUnixSocketFile(fullPath string, expectedDeviceId uint64, expectedInode uint64) {
@@ -382,17 +453,20 @@ public shared class LocalSocketHttpTransport {
             }
         }
 
-        if FileInfo(baseDir).LinkTarget != nil {
+        if ProbeUnixPathInfo(baseDir).Kind == UnixPathKind.Symlink {
             throw IOException("Refusing to use symlinked Unix socket lock directory '$baseDir'")
         }
-        if !Directory.Exists(baseDir) {
-            Directory.CreateDirectory(
-                baseDir,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-            )
+        let parentOfLockDir = Path.GetDirectoryName(baseDir)
+        if let pDir = parentOfLockDir && pDir.Length > 0 && !Directory.Exists(pDir) {
+            Directory.CreateDirectory(pDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute)
         }
-        if FileInfo(baseDir).LinkTarget != nil {
-            throw IOException("Refusing to use symlinked Unix socket lock directory '$baseDir'")
+        let (created, err) = TryPosixMkdir(baseDir, PosixMode0700)
+        if !created && err != PosixEexist {
+            throw IOException("Failed to create Unix socket lock directory '$baseDir' (errno $err)")
+        }
+        let lockDirInfo = ProbeUnixPathInfo(baseDir)
+        if lockDirInfo.Kind != UnixPathKind.Directory {
+            throw IOException("Refusing to use non-directory or symlinked Unix socket lock path '$baseDir'")
         }
         let nonOwnerMask = UnixFileMode.GroupRead |
         UnixFileMode.GroupWrite |
