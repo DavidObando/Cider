@@ -22,6 +22,11 @@ func Main(args[]string) {
     var llamaDevice string? = nil
     var requireGpu = false
     var listDevices = false
+    var promptPolicy = PromptPolicy.PromptStructureV1
+    var enablePrefixCache = true
+    var prefixCacheEntries = 0
+    var prefixCacheMaxMb = 0
+    var fenceNonce string? = nil
 
     var i = 0
     while i < args.Length {
@@ -76,6 +81,39 @@ func Main(args[]string) {
         } else if arg == "--enforce-model-id" {
             enforceModelId = true
             i = i + 1
+        } else if arg == "--policy" && i + 1 < args.Length {
+            let p = args[i + 1].Trim().ToLowerInvariant()
+            if p == "state-first-v1" || p == "statefirstv1" || p == "state-first" {
+                promptPolicy = PromptPolicy.StateFirstV1
+            } else if p == "tev1" {
+                promptPolicy = PromptPolicy.Tev1
+            } else if p == "decider" {
+                promptPolicy = PromptPolicy.Decider
+            } else if p == "v1" || p == "prompt-structure-v1" {
+                promptPolicy = PromptPolicy.PromptStructureV1
+            }
+            i = i + 2
+        } else if arg == "--no-prefix-cache" {
+            enablePrefixCache = false
+            i = i + 1
+        } else if arg == "--prefix-cache-entries" && i + 1 < args.Length {
+            if Int32.TryParse(args[i + 1], out let parsedEntries) && parsedEntries >= 0 {
+                prefixCacheEntries = parsedEntries
+            }
+            i = i + 2
+        } else if arg == "--prefix-cache-max-mb" && i + 1 < args.Length {
+            if Int32.TryParse(args[i + 1], out let parsedMb) && parsedMb >= 0 {
+                prefixCacheMaxMb = parsedMb
+            }
+            i = i + 2
+        } else if arg == "--fence-nonce" && i + 1 < args.Length {
+            let fn = args[i + 1].Trim()
+            fenceNonce = if fn == "process" {
+                CanonicalJson.GenerateFenceNonce()
+            } else {
+                fn
+            }
+            i = i + 2
         } else if arg == "--self-test" {
             selfTest = true
             i = i + 1
@@ -121,7 +159,19 @@ func Main(args[]string) {
     }
     var llamaCpp LlamaCppBackend? = nil
     if !selfTest && backendKind == "llamacpp" {
-        llamaCpp = LlamaCppBackend(targetModel, nGpuLayers: gpuLayers, device: deviceOptions)
+        let llama = LlamaCppBackend(
+            targetModel,
+            nGpuLayers: gpuLayers,
+            device: deviceOptions,
+            enableCrossRequestPrefixCache: enablePrefixCache
+        )
+        if prefixCacheEntries > 0 {
+            llama.PrefixCacheMaxEntries = prefixCacheEntries
+        }
+        if prefixCacheMaxMb > 0 {
+            llama.PrefixCacheMaxBytes = int64(prefixCacheMaxMb) * 1024L * 1024L
+        }
+        llamaCpp = llama
     }
     let backend ILogitBackend = if selfTest || backendKind == "deterministic" {
         let det = DeterministicLogitBackend()
@@ -138,6 +188,10 @@ func Main(args[]string) {
     }
 
     let client = DecisionClient(backend, servedModel)
+    client.DefaultOptions.Policy = promptPolicy
+    if let fn = fenceNonce {
+        client.DefaultOptions.FenceNonce = fn
+    }
     using let server = SystemOneServer(client, servedModel)
     server.EnforceModelId = enforceModelId
     server.ApiKey = apiKey
