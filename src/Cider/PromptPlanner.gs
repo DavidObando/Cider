@@ -3,6 +3,7 @@ package Cider
 import System
 import System.Collections.Generic
 import System.Text
+import System.Threading
 
 // Validates DecisionRequests, assigns single-token option labels, and renders prompts across PromptPolicy modes.
 public shared class PromptPlanner {
@@ -190,12 +191,21 @@ public shared class PromptPlanner {
         nonce string,
         fencedStateText string
     ) PlannedPromptBatch {
+        let sharedPrefix = BuildSharedPrefix(request, fencedStateText, request.Options.Policy)
+        let branches = PlanQuestionBranches(request, CancellationToken.None)
+        return FinalizeBatch(request, nonce, sharedPrefix, branches, CancellationToken.None)
+    }
+
+    // Plans question suffixes and label bindings without duplicating SharedPrefix into FullPrompt strings.
+    internal func PlanQuestionBranches(
+        request DecisionRequest,
+        cancellationToken CancellationToken = default(CancellationToken)
+    )[]PlannedQuestionBranch {
         let policy = request.Options.Policy
         let noulMode = request.Options.NoulMode
-        let sharedPrefix = BuildSharedPrefix(request, fencedStateText, policy)
-
         let branchList = List[PlannedQuestionBranch]()
         for i in 0 ... request.Questions.Length {
+            cancellationToken.ThrowIfCancellationRequested()
             let nq = request.Questions[i]
             let q = nq.Definition
             let requestedPerms = if request.Options.Permutations >= 1 {
@@ -219,6 +229,7 @@ public shared class PromptPlanner {
 
             let useCyclicChoice = q.Kind == QuestionKind.Choice && permCount > 2
             for permIdx in 0 ... permCount {
+                cancellationToken.ThrowIfCancellationRequested()
                 let reversed = !useCyclicChoice && permIdx == 1
                 let labels = if useCyclicChoice {
                     AssignChoiceLabelsCyclic(q.Choices, permIdx)
@@ -238,10 +249,8 @@ public shared class PromptPlanner {
                     0
                 }
                 branch.ReversedOrder = reversed
-                branch.SharedPrefix = sharedPrefix
                 branch.QuestionSuffix = suffix
                 branch.AssistantPrefill = prefill
-                branch.FullPrompt = sharedPrefix + suffix
                 branch.Labels = labels
                 branchList.Add(branch)
             }
@@ -251,10 +260,27 @@ public shared class PromptPlanner {
         for i in 0 ... branchList.Count {
             branches[i] = branchList[i]
         }
+        return branches
+    }
+
+    // Attaches the final budgeted SharedPrefix and materializes FullPrompt on each pre-planned branch.
+    internal func FinalizeBatch(
+        request DecisionRequest,
+        nonce string,
+        sharedPrefix string,
+        branches[]PlannedQuestionBranch,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) PlannedPromptBatch {
+        for i in 0 ... branches.Length {
+            cancellationToken.ThrowIfCancellationRequested()
+            let br = branches[i]
+            br.SharedPrefix = sharedPrefix
+            br.FullPrompt = sharedPrefix + br.QuestionSuffix
+        }
 
         let batch = PlannedPromptBatch()
         batch.Model = request.Model
-        batch.Policy = policy
+        batch.Policy = request.Options.Policy
         batch.FenceNonce = nonce
         batch.SharedPrefix = sharedPrefix
         batch.Branches = branches

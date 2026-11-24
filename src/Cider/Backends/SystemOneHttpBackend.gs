@@ -571,16 +571,24 @@ public class SystemOneHttpBackend : ILogitBackend {
                 var reqTok = 0
                 var origStateTok = 0
                 var availStateTok = 0
-                if root.TryGetProperty("context_window_tokens", out let cElem) && cElem.TryGetInt32(out let cVal) {
+                if root.TryGetProperty("context_window_tokens", out let cElem) &&
+                    cElem.ValueKind == JsonValueKind.Number &&
+                    cElem.TryGetInt32(out let cVal) {
                     ctxTok = cVal
                 }
-                if root.TryGetProperty("required_tokens", out let rElem) && rElem.TryGetInt32(out let rVal) {
+                if root.TryGetProperty("required_tokens", out let rElem) &&
+                    rElem.ValueKind == JsonValueKind.Number &&
+                    rElem.TryGetInt32(out let rVal) {
                     reqTok = rVal
                 }
-                if root.TryGetProperty("original_state_tokens", out let oElem) && oElem.TryGetInt32(out let oVal) {
+                if root.TryGetProperty("original_state_tokens", out let oElem) &&
+                    oElem.ValueKind == JsonValueKind.Number &&
+                    oElem.TryGetInt32(out let oVal) {
                     origStateTok = oVal
                 }
-                if root.TryGetProperty("available_state_tokens", out let aElem) && aElem.TryGetInt32(out let aVal) {
+                if root.TryGetProperty("available_state_tokens", out let aElem) &&
+                    aElem.ValueKind == JsonValueKind.Number &&
+                    aElem.TryGetInt32(out let aVal) {
                     availStateTok = aVal
                 }
                 return ctxTok, reqTok, origStateTok, availStateTok

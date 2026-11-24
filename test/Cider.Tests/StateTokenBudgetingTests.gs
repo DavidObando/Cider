@@ -842,4 +842,110 @@ public class StateTokenBudgetingTests {
         )
             .ValidateForBackend(det)
     }
+
+    @Fact
+    public async func HttpBackend_StateTooLargeWithNullOrStringDiagnostics_StillReturnsStateTooLarge() {
+        let malformedBody = "{\"error\":\"Prompt exceeds window\",\"code\":\"state_too_large\",\"context_window_tokens\":null,\"required_tokens\":\"900\",\"original_state_tokens\":750,\"available_state_tokens\":false}"
+        let handler = ScriptedHttpMessageHandler()
+        handler.Responses.Add((HttpStatusCode.RequestEntityTooLarge, malformedBody, 0))
+        using let httpClient = HttpClient(handler)
+        let httpBackend = SystemOneHttpBackend(httpClient, "http://127.0.0.1:8080/v1/systemone", nil, 3)
+        let client = DecisionClient(httpBackend, "jev-1.13.0")
+        let req = MakeChoiceRequest(StateValue.FromText("oversized payload"), PromptPolicy.StateFirstV1)
+
+        let syncOutcome = client.TryDecideOutcome(req)
+        Assert.Equal(DecisionStatus.StateTooLarge, syncOutcome.Status)
+        Assert.Equal(1, handler.CallCount)
+        let syncEx = Assert.IsType[StateTooLargeException](syncOutcome.Error)
+        Assert.Equal(0, syncEx.ContextWindowTokens)
+        Assert.Equal(0, syncEx.RequiredTokens)
+        Assert.Equal(750, syncEx.OriginalStateTokens)
+        Assert.Equal(0, syncEx.AvailableStateTokens)
+
+        let asyncOutcome = await client.TryDecideAsync(req)
+        Assert.Equal(DecisionStatus.StateTooLarge, asyncOutcome.Status)
+        Assert.Equal(2, handler.CallCount)
+        let asyncEx = Assert.IsType[StateTooLargeException](asyncOutcome.Error)
+        Assert.Equal(750, asyncEx.OriginalStateTokens)
+    }
+
+    @Fact
+    public func BudgetingAndCounting_AvoidMultiBranchFullPromptDuplication_AndHonorCancellation() {
+        // 128 KiB state * 128 questions * 2 permutations = 256 branches (~64 MiB if FullPrompt were materialized per branch).
+        let bigState = RepeatText("0123456789abcdef", 8192)
+        let questions = [128]NamedQuestion
+        for i in 0 ... 128 {
+            questions[i] = NamedQuestion(
+                "q_$i",
+                Question.Choice("Route item $i", ChoiceOption("a", "Option A"), ChoiceOption("b", "Option B"))
+            )
+        }
+
+        let backend = DeterministicLogitBackend()
+        backend.ContextWindowTokens = 2048
+        // Fast O(1) counter so the test measures planning/duplication allocations directly.
+        backend.TokenCounter = (text, addSpecial, parseSpecial) -> (text.Length + 3) / 4
+        let client = DecisionClient(backend, "jev-latest")
+
+        let req = DecisionRequest()
+        req.Model = "jev-latest"
+        req.State = StateValue.FromText(bigState)
+        req.Questions = questions
+        req.Options.Policy = PromptPolicy.StateFirstV1
+        req.Options.Permutations = 2
+        req.Options.StateTruncation = StateTruncationPolicy.Reject
+
+        // 1. CountPromptTokens must not duplicate SharedPrefix across 256 branches.
+        let countAllocBefore = GC.GetAllocatedBytesForCurrentThread()
+        let count = client.CountPromptTokens(req)
+        let countAllocDelta = GC.GetAllocatedBytesForCurrentThread() - countAllocBefore
+        Assert.Equal(256, count.BranchCount)
+        Assert.False(count.FitsContextWindow)
+        Assert.True(
+            countAllocDelta < 16L * 1024L * 1024L,
+            "CountPromptTokens allocated $countAllocDelta bytes (expected < 16 MiB without per-branch FullPrompt copies)"
+        )
+
+        // 2. Rejected PlanWithBudget must not duplicate SharedPrefix across 256 branches either.
+        let rejectAllocBefore = GC.GetAllocatedBytesForCurrentThread()
+        let rejectOutcome = client.TryDecideOutcome(req)
+        let rejectAllocDelta = GC.GetAllocatedBytesForCurrentThread() - rejectAllocBefore
+        Assert.Equal(DecisionStatus.StateTooLarge, rejectOutcome.Status)
+        Assert.Null(backend.LastPlannedBatch)
+        Assert.True(
+            rejectAllocDelta < 16L * 1024L * 1024L,
+            "Rejected TryDecideOutcome allocated $rejectAllocDelta bytes (expected < 16 MiB without per-branch FullPrompt copies)"
+        )
+
+        // 3. Truncated PlanWithBudget only materializes FullPrompt after the prefix fits within 2,048 tokens.
+        req.Options.StateTruncation = StateTruncationPolicy.KeepHeadAndTail
+        let truncAllocBefore = GC.GetAllocatedBytesForCurrentThread()
+        let truncResp = client.Decide(req)
+        let truncAllocDelta = GC.GetAllocatedBytesForCurrentThread() - truncAllocBefore
+        Assert.True(truncResp.StateBudget.StateTruncated)
+        Assert.True(truncResp.StateBudget.PromptTokensAfterBudgeting <= 2048)
+        Assert.True(
+            truncAllocDelta < 20L * 1024L * 1024L,
+            "Truncated Decide allocated $truncAllocDelta bytes (expected < 20 MiB without pre-truncation FullPrompt copies)"
+        )
+
+        // 4. Cancellation triggered during budgeting/suffix counting aborts cleanly without invoking ScoreBatch.
+        backend.LastPlannedBatch = nil
+        using let cts = CancellationTokenSource()
+        var countCalls = 0
+        backend.TokenCounter = (text, addSpecial, parseSpecial) -> {
+            countCalls = countCalls + 1
+            if countCalls >= 3 {
+                cts.Cancel()
+            }
+            return (text.Length + 3) / 4
+        }
+        let cancelOutcome = client.TryDecideOutcome(req, cts.Token)
+        Assert.Equal(DecisionStatus.Cancelled, cancelOutcome.Status)
+        Assert.Null(backend.LastPlannedBatch)
+        Assert.True(
+            countCalls < 10,
+            "Expected early cancellation during suffix counting, got $countCalls token count calls"
+        )
+    }
 }

@@ -43,7 +43,8 @@ internal shared class StateBudgeter {
         return normBackend
     }
 
-    // Counts exact prompt tokens for a planned DecisionRequest without mutating or truncating its state.
+    // Counts exact prompt tokens for a planned DecisionRequest without mutating or truncating its state
+    // and without materializing per-branch FullPrompt copies.
     public func CountPromptTokens(request DecisionRequest, tokenizer ITokenCountingBackend) PromptTokenCount {
         PromptPlanner.ValidateRequest(request)
         let contextWindow = ResolveEffectiveContextWindow(request.Options, tokenizer.ContextWindowTokens)
@@ -51,9 +52,10 @@ internal shared class StateBudgeter {
         let (isRawText, payload) = ExtractStatePayload(request.State)
 
         let initialFenced = FormatFencedState(payload, isRawText, nonce)
-        let batch = PromptPlanner.PlanWithResolvedState(request, nonce, initialFenced)
-        let sharedPrefixTokens = tokenizer.CountTokens(batch.SharedPrefix, true, true)
-        let maxBranchSuffixTokens = ComputeMaxBranchSuffixTokens(batch, tokenizer, CancellationToken.None)
+        let sharedPrefix = PromptPlanner.BuildSharedPrefix(request, initialFenced, request.Options.Policy)
+        let branches = PromptPlanner.PlanQuestionBranches(request, CancellationToken.None)
+        let sharedPrefixTokens = tokenizer.CountTokens(sharedPrefix, true, true)
+        let maxBranchSuffixTokens = ComputeMaxBranchSuffixTokens(branches, tokenizer, CancellationToken.None)
         let maxTotalTokens = sharedPrefixTokens + maxBranchSuffixTokens
 
         let emptyFenced = FormatFencedState("", isRawText, nonce)
@@ -77,12 +79,13 @@ internal shared class StateBudgeter {
             fixedOverheadTokens,
             stateTokens,
             availableStateTokens,
-            batch.Branches.Length,
+            branches.Length,
             fits
         )
     }
 
     // Plans a DecisionRequest while enforcing the effective context window and configured StateTruncationPolicy.
+    // Materializes per-branch FullPrompt strings only after the shared prefix fits within the context window.
     public func PlanWithBudget(
         request DecisionRequest,
         tokenizer ITokenCountingBackend,
@@ -94,12 +97,15 @@ internal shared class StateBudgeter {
         let nonce = PromptPlanner.ResolveFenceNonce(request.Options)
         let (isRawText, payload) = ExtractStatePayload(request.State)
 
-        let initialFenced = FormatFencedState(payload, isRawText, nonce)
-        let initialBatch = PromptPlanner.PlanWithResolvedState(request, nonce, initialFenced)
+        let branches = PromptPlanner.PlanQuestionBranches(request, cancellationToken)
         cancellationToken.ThrowIfCancellationRequested()
 
-        let initialPrefixTokens = tokenizer.CountTokens(initialBatch.SharedPrefix, true, true)
-        let maxBranchSuffixTokens = ComputeMaxBranchSuffixTokens(initialBatch, tokenizer, cancellationToken)
+        let initialFenced = FormatFencedState(payload, isRawText, nonce)
+        let initialPrefix = PromptPlanner.BuildSharedPrefix(request, initialFenced, request.Options.Policy)
+        cancellationToken.ThrowIfCancellationRequested()
+
+        let initialPrefixTokens = tokenizer.CountTokens(initialPrefix, true, true)
+        let maxBranchSuffixTokens = ComputeMaxBranchSuffixTokens(branches, tokenizer, cancellationToken)
         let initialMaxTotal = initialPrefixTokens + maxBranchSuffixTokens
 
         let emptyFenced = FormatFencedState("", isRawText, nonce)
@@ -114,6 +120,7 @@ internal shared class StateBudgeter {
         }
 
         if contextWindow <= 0 || initialMaxTotal <= contextWindow {
+            let finalBatch = PromptPlanner.FinalizeBatch(request, nonce, initialPrefix, branches, cancellationToken)
             let info = StateBudgetInfo(
                 contextWindow,
                 originalStateTokens,
@@ -124,7 +131,7 @@ internal shared class StateBudgeter {
                 initialMaxTotal,
                 initialMaxTotal
             )
-            return initialBatch, info
+            return finalBatch, info
         }
 
         let policy = request.Options.StateTruncation
@@ -157,7 +164,7 @@ internal shared class StateBudgeter {
             }
         }
 
-        let (truncatedPayload, candidateTokens) = TruncatePayloadToFit(
+        let (truncatedPayload, _) = TruncatePayloadToFit(
             request,
             tokenizer,
             payload,
@@ -190,7 +197,7 @@ internal shared class StateBudgeter {
             throw StateTooLargeException(contextWindow, finalMaxTotal, originalStateTokens, availableStateTokens)
         }
 
-        let finalBatch = PromptPlanner.PlanWithResolvedState(request, nonce, finalFenced)
+        let finalBatch = PromptPlanner.FinalizeBatch(request, nonce, finalPrefix, branches, cancellationToken)
         let stateTokensUsed = Math.Max(0, finalPrefixTokens - emptyPrefixTokens)
         let stateTokensDropped = Math.Max(0, originalStateTokens - stateTokensUsed)
         let budgetInfo = StateBudgetInfo(
@@ -250,14 +257,14 @@ internal shared class StateBudgeter {
     }
 
     private func ComputeMaxBranchSuffixTokens(
-        batch PlannedPromptBatch,
+        branches[]PlannedQuestionBranch,
         tokenizer ITokenCountingBackend,
         cancellationToken CancellationToken
     ) int32 {
         var maxSuffix = 0
-        for i in 0 ... batch.Branches.Length {
+        for i in 0 ... branches.Length {
             cancellationToken.ThrowIfCancellationRequested()
-            let tok = tokenizer.CountTokens(batch.Branches[i].QuestionSuffix, false, true)
+            let tok = tokenizer.CountTokens(branches[i].QuestionSuffix, false, true)
             if tok > maxSuffix {
                 maxSuffix = tok
             }
