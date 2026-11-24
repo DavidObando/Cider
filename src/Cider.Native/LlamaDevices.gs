@@ -293,7 +293,11 @@ public shared class LlamaRuntime {
         try {
             let count = int(LlamaCppInterop.ggml_backend_reg_count())
             for i in 0 ... count {
-                names.Add(LlamaRuntime.Utf8(LlamaCppInterop.ggml_backend_reg_name(LlamaCppInterop.ggml_backend_reg_get(nuint(i)))))
+                names.Add(
+                    LlamaRuntime.Utf8(
+                        LlamaCppInterop.ggml_backend_reg_name(LlamaCppInterop.ggml_backend_reg_get(nuint(i)))
+                    )
+                )
             }
         } catch (DllNotFoundException) {
             return []string{}
@@ -561,27 +565,64 @@ public shared class LlamaRuntime {
     }
 }
 
-// Loads a model and its context with an explicit device list, retrying on the CPU when the GPU
-// placement fails to load (for example out of device memory) unless the GPU is required.
+// Loads a model and one or more independent contexts with an explicit device list, retrying on the CPU
+// when the GPU placement fails to load (for example out of device memory) unless the GPU is required.
 public class LlamaLoadedModel {
     public let Model nint
     public let Context nint
+    public let Contexts[]nint
     public let Placement LlamaPlacement
 
     public init(model nint, context nint, placement LlamaPlacement) {
         Model = model
         Context = context
+        Contexts = []nint{context}
+        Placement = placement
+    }
+
+    public init(model nint, contexts[]nint, placement LlamaPlacement) {
+        if contexts.Length < 1 {
+            throw ArgumentOutOfRangeException("contexts", contexts.Length, "At least one llama_context is required")
+        }
+        Model = model
+        Context = contexts[0]
+        Contexts = contexts
         Placement = placement
     }
 
     shared {
-        private func TryLoad(path string, placement LlamaPlacement, contextParams LlamaContextParams)(
+        private func FreeContextsAndModel(model nint, contexts[]nint, count int32) {
+            var j = count - 1
+            while j >= 0 {
+                let ctx = contexts[j]
+                if ctx != IntPtr.Zero {
+                    try {
+                        LlamaCppInterop.llama_set_abort_callback(ctx, IntPtr.Zero, IntPtr.Zero)
+                    } catch (EntryPointNotFoundException) { }
+                    LlamaCppInterop.llama_free(ctx)
+                }
+                j = j - 1
+            }
+            if model != IntPtr.Zero {
+                LlamaCppInterop.llama_model_free(model)
+            }
+        }
+
+        private func TryLoadPool(path string, placement LlamaPlacement, contextParamsPerSlot[]LlamaContextParams)(
             model nint,
-            context nint,
+            contexts[]nint,
             error string
         ) {
+            let slotCount = contextParamsPerSlot.Length
+            if slotCount < 1 {
+                throw ArgumentOutOfRangeException(
+                    "contextParamsPerSlot",
+                    slotCount,
+                    "At least one context slot is required"
+                )
+            }
+
             var mParams = LlamaCppInterop.llama_model_default_params()
-            var cParams = contextParams
             let n = placement.Devices.Length
             // NULL-terminated ggml_backend_dev_t list. An empty list (just the terminator) keeps the
             // model off every GPU; llama.cpp copies the list during the load.
@@ -596,14 +637,10 @@ public class LlamaLoadedModel {
                 } else {
                     devList
                 }
-                if placement.LlamaChoosesDevices {
-                    mParams.n_gpu_layers = placement.RequestedGpuLayers
-                } else if placement.UsesGpu {
+                if placement.LlamaChoosesDevices || placement.UsesGpu {
                     mParams.n_gpu_layers = placement.RequestedGpuLayers
                 } else {
                     mParams.n_gpu_layers = 0
-                    cParams.offload_kqv = uint8(0)
-                    cParams.op_offload = uint8(0)
                 }
 
                 let pathPtr = Marshal.StringToCoTaskMemUTF8(path)
@@ -614,25 +651,49 @@ public class LlamaLoadedModel {
                     Marshal.FreeCoTaskMem(pathPtr)
                 }
                 if model == IntPtr.Zero {
-                    return (IntPtr.Zero, IntPtr.Zero, "llama_model_load_from_file failed for '$path'")
+                    return (IntPtr.Zero, []nint{}, "llama_model_load_from_file failed for '$path'")
                 }
-                let ctx = LlamaCppInterop.llama_init_from_model(model, cParams)
-                if ctx == IntPtr.Zero {
-                    LlamaCppInterop.llama_model_free(model)
-                    return (IntPtr.Zero, IntPtr.Zero, "llama_init_from_model failed for '$path'")
+
+                let created = [slotCount]nint
+                var createdCount = 0
+                for s in 0 ... slotCount {
+                    var cParams = contextParamsPerSlot[s]
+                    if !placement.LlamaChoosesDevices && !placement.UsesGpu {
+                        cParams.offload_kqv = uint8(0)
+                        cParams.op_offload = uint8(0)
+                    }
+                    let ctx = LlamaCppInterop.llama_init_from_model(model, cParams)
+                    if ctx == IntPtr.Zero {
+                        LlamaLoadedModel.FreeContextsAndModel(model, created, createdCount)
+                        return (
+                            IntPtr.Zero,
+                            []nint{},
+                            "llama_init_from_model failed for '$path' (context slot $s of $slotCount)"
+                        )
+                    }
+                    created[s] = ctx
+                    createdCount = createdCount + 1
                 }
-                return (model, ctx, "")
+                return (model, created, "")
             } finally {
                 Marshal.FreeHGlobal(devList)
             }
         }
 
         public func Load(path string, options LlamaDeviceOptions?, contextParams LlamaContextParams) LlamaLoadedModel {
+            return LlamaLoadedModel.LoadPool(path, options, []LlamaContextParams{contextParams})
+        }
+
+        public func LoadPool(
+            path string,
+            options LlamaDeviceOptions?,
+            contextParamsPerSlot[]LlamaContextParams
+        ) LlamaLoadedModel {
             LlamaCppInterop.EnsureBackendInitialized()
             let placement = LlamaRuntime.Select(options)
-            let (model, ctx, error) = LlamaLoadedModel.TryLoad(path, placement, contextParams)
+            let (model, contexts, error) = LlamaLoadedModel.TryLoadPool(path, placement, contextParamsPerSlot)
             if model != IntPtr.Zero {
-                return LlamaLoadedModel(model, ctx, placement)
+                return LlamaLoadedModel(model, contexts, placement)
             }
             if !placement.UsesGpu || (options?.RequireGpu ?? false) {
                 throw InvalidOperationException(error)
@@ -646,11 +707,11 @@ public class LlamaLoadedModel {
                 []LlamaDeviceInfo{},
                 reason
             )
-            let (model2, ctx2, error2) = LlamaLoadedModel.TryLoad(path, cpu, contextParams)
+            let (model2, contexts2, error2) = LlamaLoadedModel.TryLoadPool(path, cpu, contextParamsPerSlot)
             if model2 == IntPtr.Zero {
                 throw InvalidOperationException(error2)
             }
-            return LlamaLoadedModel(model2, ctx2, cpu)
+            return LlamaLoadedModel(model2, contexts2, cpu)
         }
     }
 }

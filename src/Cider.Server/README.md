@@ -40,8 +40,10 @@ Prompt policy & cross-request prefix cache: `--policy v1|state-first-v1|tev1|dec
 the evaluated `System + State` KV prefix across consecutive requests with different questions), `--fence-nonce process|<hex>|auto`,
 `--no-prefix-cache`, `--prefix-cache-entries N`, and `--prefix-cache-max-mb N`.
 
-Context window & state budgeting: `--context-size N` (alias `--n-ctx N`, default `8192` for `llamacpp`),
-`--state-truncation reject|middle|head|tail` (default `reject`), and `--state-truncation-head-ratio <0..1>` (default `0.5`).
+Context window, concurrency & state budgeting: `--context-size N` (alias `--n-ctx N`, default `8192` for `llamacpp`),
+`--context-pool-size N` (alias `--concurrency N`, default `1`, must be `>= 1` — allocates `N` independent single-sequence
+`llama_context` slots sharing one loaded model for concurrent decisions), `--state-truncation reject|middle|head|tail`
+(default `reject`), and `--state-truncation-head-ratio <0..1>` (default `0.5`).
 
 ## Endpoints & Wire Contract
 
