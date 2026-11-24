@@ -173,24 +173,32 @@ public class LlamaCancellationIntegrationTests {
         )
 
         // 3. Multi-chunk mid-prefix cancellation via native llama.cpp abort_callback on backend (nBatch=256).
+        var prefixTestBranchesStarted = 0
+        backend.OnBranchDecodeStarting = (_, _) -> {
+            Interlocked.Increment(ref prefixTestBranchesStarted)
+        }
         using let prefixCts = CancellationTokenSource(TimeSpan.FromMilliseconds(25.0))
         let swPrefixAbort = Stopwatch.StartNew()
         let prefixOutcome = await client.TryDecideAsync(largeReq, prefixCts.Token)
         swPrefixAbort.Stop()
+        backend.OnBranchDecodeStarting = nil
         Assert.Equal(DecisionStatus.Cancelled, prefixOutcome.Status)
+        Assert.Equal(0, Volatile.Read(in prefixTestBranchesStarted))
         Assert.True(
             swPrefixAbort.ElapsedMilliseconds < 5000L,
             "Native mid-prefix abort took too long: ${swPrefixAbort.ElapsedMilliseconds} ms"
         )
         output.WriteLine(
-            "Multi-chunk mid-prefix abort elapsed=${swPrefixAbort.ElapsedMilliseconds} ms (cancel after 25 ms)"
+            "Multi-chunk mid-prefix abort elapsed=${swPrefixAbort.ElapsedMilliseconds} ms (cancel after 25 ms, branchesStarted=0)"
         )
 
         // Verify immediate clean recovery after mid-prefix native abort: exact baseline match!
         let afterPrefixResp = await client.DecideAsync(baselineReq)
         LlamaCancellationIntegrationTests.AssertExactMatch(baselineResp, afterPrefixResp)
 
-        // 4. Mid-branch cancellation + queued caller cancellation + queued handoff on a multi-question batch.
+        // 4. Deterministic mid-branch cancellation + queued caller cancellation + queued handoff.
+        // Synchronize on OnBranchDecodeStarting so we prove prefix finished and branch decoding is active
+        // before cancelling, regardless of CPU speed or model size.
         let multiBranchReq = DecisionRequest.Create(
             "local-test-model",
             "Short shared state so prefix completes quickly and cancellation lands mid-branch.",
@@ -207,28 +215,58 @@ public class LlamaCancellationIntegrationTests {
         multiBranchReq.Options.MinLabelMass = 0.0
         multiBranchReq.Options.FenceNonce = "1122334455667788"
 
-        // Start in-flight 16-branch decision with a deadline that lands mid-branch.
-        let swMulti = Stopwatch.StartNew()
-        let inFlightTask = client.TryDecideAsync(multiBranchReq, TimeSpan.FromMilliseconds(120.0))
+        let branch0Started = TaskCompletionSource[bool](TaskCreationOptions.RunContinuationsAsynchronously)
+        let queuedReady = ManualResetEventSlim(false)
+        var branchesStarted = 0
+        var lastBranchStarted = -1
+        using let midBranchCts = CancellationTokenSource()
 
-        // While inFlightTask holds the semaphore, queue one caller that cancels on a 25ms timeout
-        // and another caller that waits for handoff and must succeed cleanly.
-        await Task.Delay(15)
+        backend.OnBranchDecodeStarting = (branchIdx, _) -> {
+            let count = Interlocked.Increment(ref branchesStarted)
+            Volatile.Write(ref lastBranchStarted, branchIdx)
+            if branchIdx == 0 {
+                branch0Started.TrySetResult(true)
+            } else if count == 2 {
+                // Hold briefly right as branch 1 starts until the test thread queues the waiting callers,
+                // then clear the hook and fire cancellation deterministically mid-branch.
+                queuedReady.Wait(5000)
+                backend.OnBranchDecodeStarting = nil
+                midBranchCts.Cancel()
+            }
+        }
+
+        let swMulti = Stopwatch.StartNew()
+        let inFlightTask = client.TryDecideAsync(multiBranchReq, midBranchCts.Token)
+
+        // Wait until prefix decode has completed and native branch 0 decode has started.
+        await branch0Started.Task.WaitAsync(TimeSpan.FromSeconds(15.0))
+
+        // Queue one caller that expires immediately while queued, and another that waits for handoff.
         let queuedCancelledTask = client.TryDecideAsync(baselineReq, TimeSpan.FromMilliseconds(25.0))
         let queuedSuccessTask = client.TryDecideAsync(baselineReq)
 
         let queuedCancelOutcome = await queuedCancelledTask.WaitAsync(TimeSpan.FromSeconds(5.0))
+        Assert.Equal(DecisionStatus.DeadlineExceeded, queuedCancelOutcome.Status)
+        Assert.False(inFlightTask.IsCompleted)
+        Assert.False(queuedSuccessTask.IsCompleted)
+
+        // Release branch 1 to trigger deterministic mid-branch cancellation while queuedSuccessTask is waiting.
+        queuedReady.Set()
+
         let multiOutcome = await inFlightTask.WaitAsync(TimeSpan.FromSeconds(10.0))
         let multiElapsed = swMulti.ElapsedMilliseconds
+        backend.OnBranchDecodeStarting = nil
         let queuedOutcome = await queuedSuccessTask.WaitAsync(TimeSpan.FromSeconds(15.0))
         let totalHandoffElapsed = swMulti.ElapsedMilliseconds
+        queuedReady.Dispose()
 
+        let startedCount = Volatile.Read(in branchesStarted)
         output.WriteLine(
-            "Mid-branch deadline=${multiElapsed} ms, queued cancel=${queuedCancelOutcome.Elapsed.TotalMilliseconds:F1} ms, total handoff=${totalHandoffElapsed} ms"
+            "Mid-branch cancel=${multiElapsed} ms (branchesStarted=$startedCount/16), queued cancel=${queuedCancelOutcome.Elapsed.TotalMilliseconds:F1} ms, total handoff=${totalHandoffElapsed} ms"
         )
 
-        Assert.Equal(DecisionStatus.DeadlineExceeded, queuedCancelOutcome.Status)
-        Assert.Equal(DecisionStatus.DeadlineExceeded, multiOutcome.Status)
+        Assert.True(startedCount >= 2 && startedCount < 16, "Expected mid-branch abort after branch 0, got $startedCount/16")
+        Assert.Equal(DecisionStatus.Cancelled, multiOutcome.Status)
         Assert.Equal(DecisionStatus.Succeeded, queuedOutcome.Status)
         Assert.NotNull(queuedOutcome.Response)
         LlamaCancellationIntegrationTests.AssertExactMatch(baselineResp, queuedOutcome.Response!!)

@@ -157,31 +157,31 @@ public class DecisionClient {
         }
 
         let effectiveDeadline DateTimeOffset? = if hasDeadline {
-            DateTimeOffset.UtcNow + remaining
+            DeadlineTimer.SafeAdd(DateTimeOffset.UtcNow, remaining)
         } else {
             nil
         }
-        var deadlineCts CancellationTokenSource? = nil
+        var deadlineTimer DeadlineTimer? = nil
         var linkedCts CancellationTokenSource? = nil
         var effectiveToken = cancellationToken
 
         try {
-            if hasDeadline {
-                let dCts = CancellationTokenSource(remaining)
-                deadlineCts = dCts
+            if let eff = effectiveDeadline {
+                let dt = DeadlineTimer(eff)
+                deadlineTimer = dt
                 if cancellationToken.CanBeCanceled {
-                    let lCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dCts.Token)
+                    let lCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dt.Token)
                     linkedCts = lCts
                     effectiveToken = lCts.Token
                 } else {
-                    effectiveToken = dCts.Token
+                    effectiveToken = dt.Token
                 }
             }
 
-            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, effectiveDeadline, budget, deadline)
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
             let batch = PromptPlanner.Plan(request)
             batch.EffectiveDeadline = effectiveDeadline
-            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, effectiveDeadline, budget, deadline)
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
 
             var scoreResult BatchScoreResult
             try {
@@ -190,7 +190,7 @@ public class DecisionClient {
                 if cancellationToken.IsCancellationRequested {
                     throw OperationCanceledException(ex.Message, ex, cancellationToken)
                 }
-                if let dCts = deadlineCts && dCts.IsCancellationRequested {
+                if let dt = deadlineTimer && dt.IsExpired {
                     throw DecisionDeadlineExceededException(
                         FormatDeadlineMessage(budget, deadline, false),
                         budget,
@@ -204,13 +204,13 @@ public class DecisionClient {
                 rethrow
             }
 
-            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, effectiveDeadline, budget, deadline)
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
             let resp = BuildResponse(batch, request, scoreResult)
-            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, effectiveDeadline, budget, deadline)
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
             return resp
         } finally {
             linkedCts?.Dispose()
-            deadlineCts?.Dispose()
+            deadlineTimer?.Dispose()
         }
     }
 
@@ -231,31 +231,31 @@ public class DecisionClient {
         }
 
         let effectiveDeadline DateTimeOffset? = if hasDeadline {
-            DateTimeOffset.UtcNow + remaining
+            DeadlineTimer.SafeAdd(DateTimeOffset.UtcNow, remaining)
         } else {
             nil
         }
-        var deadlineCts CancellationTokenSource? = nil
+        var deadlineTimer DeadlineTimer? = nil
         var linkedCts CancellationTokenSource? = nil
         var effectiveToken = cancellationToken
 
         try {
-            if hasDeadline {
-                let dCts = CancellationTokenSource(remaining)
-                deadlineCts = dCts
+            if let eff = effectiveDeadline {
+                let dt = DeadlineTimer(eff)
+                deadlineTimer = dt
                 if cancellationToken.CanBeCanceled {
-                    let lCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dCts.Token)
+                    let lCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dt.Token)
                     linkedCts = lCts
                     effectiveToken = lCts.Token
                 } else {
-                    effectiveToken = dCts.Token
+                    effectiveToken = dt.Token
                 }
             }
 
-            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, effectiveDeadline, budget, deadline)
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
             let batch = PromptPlanner.Plan(request)
             batch.EffectiveDeadline = effectiveDeadline
-            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, effectiveDeadline, budget, deadline)
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
 
             var scoreResult BatchScoreResult
             try {
@@ -264,7 +264,7 @@ public class DecisionClient {
                 if cancellationToken.IsCancellationRequested {
                     throw OperationCanceledException(ex.Message, ex, cancellationToken)
                 }
-                if let dCts = deadlineCts && dCts.IsCancellationRequested {
+                if let dt = deadlineTimer && dt.IsExpired {
                     throw DecisionDeadlineExceededException(
                         FormatDeadlineMessage(budget, deadline, false),
                         budget,
@@ -278,13 +278,13 @@ public class DecisionClient {
                 rethrow
             }
 
-            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, effectiveDeadline, budget, deadline)
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
             let resp = BuildResponse(batch, request, scoreResult)
-            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineCts, effectiveDeadline, budget, deadline)
+            ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
             return resp
         } finally {
             linkedCts?.Dispose()
-            deadlineCts?.Dispose()
+            deadlineTimer?.Dispose()
         }
     }
 
@@ -335,7 +335,7 @@ public class DecisionClient {
 
     private func ThrowIfCancelledOrTimedOut(
         callerToken CancellationToken,
-        deadlineCts CancellationTokenSource?,
+        deadlineTimer DeadlineTimer?,
         effectiveDeadline DateTimeOffset?,
         budget TimeSpan?,
         deadline DateTimeOffset?
@@ -343,7 +343,7 @@ public class DecisionClient {
         if callerToken.IsCancellationRequested {
             throw OperationCanceledException(callerToken)
         }
-        if let dCts = deadlineCts && dCts.IsCancellationRequested {
+        if let dt = deadlineTimer && dt.IsExpired {
             throw DecisionDeadlineExceededException(
                 FormatDeadlineMessage(budget, deadline, false),
                 budget,

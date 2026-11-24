@@ -32,6 +32,8 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
     private var vocabLogits[]float32 = []float32{}
     private let labelTokenCache map[string, int32] = map[string, int32]{}
     private var disposed bool = false
+    // Optional internal hook invoked right before each branch suffix decode (branchIndex, branchCount).
+    internal var OnBranchDecodeStarting ((int32, int32) -> void)? = nil
 
     public init(
         modelOrPath string,
@@ -398,6 +400,10 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                     }
                 }
 
+                cancellationToken.ThrowIfCancellationRequested()
+                if let onBranchStart = OnBranchDecodeStarting {
+                    onBranchStart(b, branchCount)
+                }
                 cancellationToken.ThrowIfCancellationRequested()
                 if suffixTokens.Length > 0 {
                     DecodeTokens(suffixTokens, prefixLen, 0, true, cancellationToken)

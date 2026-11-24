@@ -470,17 +470,8 @@ public class SystemOneServer : IDisposable {
         }
     }
 
-    private func ParseTimeoutHeader(rawHeader string?) TimeSpan? {
-        if let raw = rawHeader && raw.Trim().Length > 0 {
-            if Double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out let ms) &&
-                !Double.IsNaN(ms) && !Double.IsInfinity(ms) {
-                if ms <= 0.0 {
-                    return TimeSpan.Zero
-                }
-                return TimeSpan.FromMilliseconds(ms)
-            }
-        }
-        return nil
+    private func TryParseTimeoutHeader(rawHeader string?)(isValid bool, timeout TimeSpan?, errorJson string) {
+        return SystemOneServer.TryParseTimeoutHeaderValue(rawHeader)
     }
 
     private async func ProcessHttpContextAsync(ctx HttpListenerContext, serverToken CancellationToken) {
@@ -502,7 +493,6 @@ public class SystemOneServer : IDisposable {
                 "/"
             }
             let authHeader = req.Headers["Authorization"]
-            let requestTimeout = ParseTimeoutHeader(req.Headers["X-SystemOne-Timeout-Ms"])
 
             if let requiredKey = ApiKey && requiredKey.Length > 0 {
                 let expectedHeader = "Bearer " + requiredKey
@@ -515,6 +505,14 @@ public class SystemOneServer : IDisposable {
                     WriteHttpResponse(ctx.Response, 401, headers, "{\"error\": \"Unauthorized\"}")
                     return
                 }
+            }
+
+            let (timeoutValid, requestTimeout, timeoutErrorJson) = TryParseTimeoutHeader(
+                req.Headers["X-SystemOne-Timeout-Ms"]
+            )
+            if !timeoutValid {
+                WriteHttpResponse(ctx.Response, 400, headers, timeoutErrorJson)
+                return
             }
 
             let maxBytes = if MaxRequestBodyBytes > 0L {
@@ -645,6 +643,38 @@ public class SystemOneServer : IDisposable {
     }
 
     shared {
+        public func TryParseTimeoutHeaderValue(rawHeader string?)(
+            isValid bool,
+            timeout TimeSpan?,
+            errorJson string
+        ) {
+            guard let raw = rawHeader else {
+                return true, nil, ""
+            }
+            let trimmed = raw.Trim()
+            if trimmed.Length == 0 {
+                return true, nil, ""
+            }
+            if !Double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out let ms) ||
+                Double.IsNaN(ms) ||
+                Double.IsInfinity(ms) {
+                return false, nil, "{\"error\":\"Invalid X-SystemOne-Timeout-Ms header\",\"code\":\"invalid_timeout\"}"
+            }
+            if ms <= 0.0 {
+                return true, TimeSpan.Zero, ""
+            }
+            if ms > 922337203685477.0 {
+                return false, nil, "{\"error\":\"X-SystemOne-Timeout-Ms header is out of range\",\"code\":\"invalid_timeout\"}"
+            }
+            try {
+                return true, TimeSpan.FromMilliseconds(ms), ""
+            } catch (OverflowException) {
+                return false, nil, "{\"error\":\"X-SystemOne-Timeout-Ms header is out of range\",\"code\":\"invalid_timeout\"}"
+            } catch (ArgumentException) {
+                return false, nil, "{\"error\":\"Invalid X-SystemOne-Timeout-Ms header\",\"code\":\"invalid_timeout\"}"
+            }
+        }
+
         public func IsAllowedModelId(modelName string, servedModelId string = "jev-1.13.0") bool {
             if modelName == "jev-9" {
                 return false

@@ -78,7 +78,7 @@ public class SystemOneHttpBackend : ILogitBackend {
         let maxAttempts = Math.Max(1, MaxRetries + 1)
         let callDeadline = ResolveAbsoluteDeadline(request.Options, effectiveDeadline)
 
-        var deadlineCts CancellationTokenSource? = nil
+        var deadlineTimer DeadlineTimer? = nil
         var linkedCts CancellationTokenSource? = nil
         var effectiveToken = cancellationToken
 
@@ -92,39 +92,39 @@ public class SystemOneHttpBackend : ILogitBackend {
                         deadline
                     )
                 }
-                let dCts = CancellationTokenSource(initialRemaining)
-                deadlineCts = dCts
+                let dt = DeadlineTimer(deadline)
+                deadlineTimer = dt
                 if cancellationToken.CanBeCanceled {
-                    let lCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dCts.Token)
+                    let lCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dt.Token)
                     linkedCts = lCts
                     effectiveToken = lCts.Token
                 } else {
-                    effectiveToken = dCts.Token
+                    effectiveToken = dt.Token
                 }
             }
 
             try {
                 for attempt in 0 ... maxAttempts {
-                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                     let remainingMs = ComputeRemainingHeaderTimeoutMs(callDeadline)
                     using let reqMsg = BuildHttpRequest(url, requestJson, remainingMs)
 
                     using let response = httpClient.Send(reqMsg, effectiveToken)
-                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                     let statusCode = int32(response.StatusCode)
                     using let respStream = response.Content.ReadAsStream(effectiveToken)
                     using let reader = StreamReader(respStream, Encoding.UTF8)
                     let respText = reader.ReadToEnd()
 
                     if statusCode >= 200 && statusCode < 300 {
-                        ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                        ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                         let parsed = SystemOneHttpBackend.ParseSystemOneResponse(respText, request)
-                        ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                        ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                         return parsed
                     }
 
                     ThrowIfUpstreamCancelledOrTimedOut(statusCode, respText, callDeadline, cancellationToken)
-                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
 
                     if SystemOneHttpBackend.IsRetryableStatusCode(statusCode) && attempt + 1 < maxAttempts {
                         let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
@@ -136,17 +136,17 @@ public class SystemOneHttpBackend : ILogitBackend {
                     }
                 }
             } catch (ex OperationCanceledException) {
-                TranslateCancellationException(ex, cancellationToken, deadlineCts, callDeadline)
+                TranslateCancellationException(ex, cancellationToken, deadlineTimer, callDeadline)
                 rethrow
             } catch (ObjectDisposedException) {
-                ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                 rethrow
             }
 
             throw HttpRequestException("SystemOne HTTP request failed after $maxAttempts attempts")
         } finally {
             linkedCts?.Dispose()
-            deadlineCts?.Dispose()
+            deadlineTimer?.Dispose()
         }
     }
 
@@ -162,7 +162,7 @@ public class SystemOneHttpBackend : ILogitBackend {
         let maxAttempts = Math.Max(1, MaxRetries + 1)
         let callDeadline = ResolveAbsoluteDeadline(request.Options, effectiveDeadline)
 
-        var deadlineCts CancellationTokenSource? = nil
+        var deadlineTimer DeadlineTimer? = nil
         var linkedCts CancellationTokenSource? = nil
         var effectiveToken = cancellationToken
 
@@ -176,37 +176,37 @@ public class SystemOneHttpBackend : ILogitBackend {
                         deadline
                     )
                 }
-                let dCts = CancellationTokenSource(initialRemaining)
-                deadlineCts = dCts
+                let dt = DeadlineTimer(deadline)
+                deadlineTimer = dt
                 if cancellationToken.CanBeCanceled {
-                    let lCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dCts.Token)
+                    let lCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, dt.Token)
                     linkedCts = lCts
                     effectiveToken = lCts.Token
                 } else {
-                    effectiveToken = dCts.Token
+                    effectiveToken = dt.Token
                 }
             }
 
             try {
                 for attempt in 0 ... maxAttempts {
-                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                     let remainingMs = ComputeRemainingHeaderTimeoutMs(callDeadline)
                     using let reqMsg = BuildHttpRequest(url, requestJson, remainingMs)
 
                     using let response = await httpClient.SendAsync(reqMsg, effectiveToken).ConfigureAwait(false)
-                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                     let statusCode = int32(response.StatusCode)
                     let respText = await response.Content.ReadAsStringAsync(effectiveToken).ConfigureAwait(false)
 
                     if statusCode >= 200 && statusCode < 300 {
-                        ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                        ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                         let parsed = SystemOneHttpBackend.ParseSystemOneResponse(respText, request)
-                        ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                        ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                         return parsed
                     }
 
                     ThrowIfUpstreamCancelledOrTimedOut(statusCode, respText, callDeadline, cancellationToken)
-                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                    ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
 
                     if SystemOneHttpBackend.IsRetryableStatusCode(statusCode) && attempt + 1 < maxAttempts {
                         let delayMs = Math.Max(1, RetryBaseDelayMs) * (1 << attempt)
@@ -218,29 +218,29 @@ public class SystemOneHttpBackend : ILogitBackend {
                     }
                 }
             } catch (ex OperationCanceledException) {
-                TranslateCancellationException(ex, cancellationToken, deadlineCts, callDeadline)
+                TranslateCancellationException(ex, cancellationToken, deadlineTimer, callDeadline)
                 rethrow
             } catch (ObjectDisposedException) {
-                ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineCts, callDeadline)
+                ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                 rethrow
             }
 
             throw HttpRequestException("SystemOne HTTP request failed after $maxAttempts attempts")
         } finally {
             linkedCts?.Dispose()
-            deadlineCts?.Dispose()
+            deadlineTimer?.Dispose()
         }
     }
 
     private func ThrowIfLocalCancelledOrExpired(
         callerToken CancellationToken,
-        deadlineCts CancellationTokenSource?,
+        deadlineTimer DeadlineTimer?,
         callDeadline DateTimeOffset?
     ) {
         if callerToken.IsCancellationRequested {
             throw OperationCanceledException(callerToken)
         }
-        if let dCts = deadlineCts && dCts.IsCancellationRequested {
+        if let dt = deadlineTimer && dt.IsExpired {
             throw DecisionDeadlineExceededException(
                 "Decision exceeded deadline during HTTP request",
                 nil,
@@ -259,13 +259,13 @@ public class SystemOneHttpBackend : ILogitBackend {
     private func TranslateCancellationException(
         ex OperationCanceledException,
         callerToken CancellationToken,
-        deadlineCts CancellationTokenSource?,
+        deadlineTimer DeadlineTimer?,
         callDeadline DateTimeOffset?
     ) {
         if callerToken.IsCancellationRequested {
             throw OperationCanceledException(ex.Message, ex, callerToken)
         }
-        if let dCts = deadlineCts && dCts.IsCancellationRequested {
+        if let dt = deadlineTimer && dt.IsExpired {
             throw DecisionDeadlineExceededException(
                 "Decision exceeded deadline during HTTP request",
                 nil,
@@ -305,7 +305,7 @@ public class SystemOneHttpBackend : ILogitBackend {
         let now = DateTimeOffset.UtcNow
         var earliest DateTimeOffset? = effectiveDeadline
         if let t = options.Timeout && t != Timeout.InfiniteTimeSpan {
-            let candidate = now + t
+            let candidate = DeadlineTimer.SafeAdd(now, t)
             if let cur = earliest {
                 if candidate < cur {
                     earliest = candidate
@@ -336,7 +336,12 @@ public class SystemOneHttpBackend : ILogitBackend {
                     deadline
                 )
             }
-            return Math.Max(1L, int64(Math.Ceiling(rem.TotalMilliseconds)))
+            let ceilingMs = Math.Ceiling(rem.TotalMilliseconds)
+            // Keep X-SystemOne-Timeout-Ms within TimeSpan.FromMilliseconds valid range.
+            if ceilingMs >= 922337203685477.0 {
+                return 922337203685477L
+            }
+            return Math.Max(1L, int64(ceilingMs))
         }
         return nil
     }

@@ -952,4 +952,77 @@ public class CancellationAndDeadlineTests {
         Assert.True(backend.Finished)
         Assert.Equal(DecisionStatus.Cancelled, outcome.Status)
     }
+
+    @Fact
+    public async func LongFutureDeadlinesBeyond49Days_SucceedOnDecisionClientAndDirectHttpPassthrough() {
+        let okJson = "{\"model\":\"jev-1.13.0\",\"answers\":{\"team\":{\"type\":\"choice\",\"choice\":\"billing\",\"confidence\":0.9,\"probabilities\":{\"billing\":0.95,\"tech\":0.05}}},\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}"
+
+        // 1. DecisionClient with a 60-day Deadline and 60-day Timeout (exceeds uint.MaxValue - 1 ms ~ 49.7 days).
+        let backend = DeterministicLogitBackend()
+        backend.SetQuestionLogits("team", map[string, float64]{"billing": 3.0, "tech": 0.2})
+        let client = DecisionClient(backend, "jev-latest")
+
+        let req60DaysDeadline = CancellationAndDeadlineTests.MakeChoiceRequest()
+        req60DaysDeadline.Options.Deadline = DateTimeOffset.UtcNow.AddDays(60.0)
+        let asyncDeadlineOutcome = await client.TryDecideAsync(req60DaysDeadline)
+        Assert.Equal(DecisionStatus.Succeeded, asyncDeadlineOutcome.Status)
+        let syncDeadlineOutcome = client.TryDecideOutcome(req60DaysDeadline)
+        Assert.Equal(DecisionStatus.Succeeded, syncDeadlineOutcome.Status)
+
+        let req60DaysTimeout = CancellationAndDeadlineTests.MakeChoiceRequest()
+        req60DaysTimeout.Options.Timeout = TimeSpan.FromDays(60.0)
+        let asyncTimeoutOutcome = await client.TryDecideAsync(req60DaysTimeout)
+        Assert.Equal(DecisionStatus.Succeeded, asyncTimeoutOutcome.Status)
+        let syncTimeoutOutcome = client.TryDecideOutcome(req60DaysTimeout)
+        Assert.Equal(DecisionStatus.Succeeded, syncTimeoutOutcome.Status)
+
+        // 2. Direct SystemOneHttpBackend.DecidePassthrough / DecidePassthroughAsync with 60-day deadline.
+        using let handler = ScriptedHttpMessageHandler()
+        handler.Responses.Add((HttpStatusCode.OK, okJson, 0))
+        using let httpClient = HttpClient(handler)
+        let httpBackend = SystemOneHttpBackend(httpClient, "http://127.0.0.1:19999/v1/systemone", nil, 0)
+
+        let asyncResp = await httpBackend.DecidePassthroughAsync(req60DaysDeadline)
+        Assert.Equal("billing", asyncResp.GetAnswer("team")!!.SelectedChoice)
+        let syncResp = httpBackend.DecidePassthrough(req60DaysTimeout)
+        Assert.Equal("billing", syncResp.GetAnswer("team")!!.SelectedChoice)
+    }
+
+    @Fact
+    public async func SystemOneServer_OutOfRangeOrMalformedTimeoutHeader_ReturnsHttp400() {
+        let backend = DeterministicLogitBackend()
+        let client = DecisionClient(backend, "jev-1.13.0")
+        using let server = SystemOneServer(client, "jev-1.13.0")
+        server.DefaultRequestTimeout = TimeSpan.FromMilliseconds(500.0)
+
+        let (overflowOk, _, overflowJson) = SystemOneServer.TryParseTimeoutHeaderValue("1e100")
+        Assert.False(overflowOk)
+        Assert.Contains("invalid_timeout", overflowJson)
+
+        let (badOk, _, badJson) = SystemOneServer.TryParseTimeoutHeaderValue("not-a-number")
+        Assert.False(badOk)
+        Assert.Contains("invalid_timeout", badJson)
+
+        let port = server.Start(0)
+        let reqJson = SystemOneHttpBackend.SerializeSystemOneRequest(CancellationAndDeadlineTests.MakeChoiceRequest())
+        using let httpClient = HttpClient()
+
+        // 1e100 overflows TimeSpan.FromMilliseconds -> must return structured HTTP 400 (not abort connection).
+        using let overflowReq = HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:$port/v1/systemone")
+        overflowReq.Headers.TryAddWithoutValidation("X-SystemOne-Timeout-Ms", "1e100")
+        overflowReq.Content = StringContent(reqJson, Encoding.UTF8, "application/json")
+        using let overflowResp = await httpClient.SendAsync(overflowReq)
+        let overflowBody = await overflowResp.Content.ReadAsStringAsync()
+        Assert.Equal(400, int32(overflowResp.StatusCode))
+        Assert.Contains("invalid_timeout", overflowBody)
+
+        // Non-numeric header -> structured HTTP 400.
+        using let badReq = HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:$port/v1/systemone")
+        badReq.Headers.TryAddWithoutValidation("X-SystemOne-Timeout-Ms", "abc")
+        badReq.Content = StringContent(reqJson, Encoding.UTF8, "application/json")
+        using let badResp = await httpClient.SendAsync(badReq)
+        let badBody = await badResp.Content.ReadAsStringAsync()
+        Assert.Equal(400, int32(badResp.StatusCode))
+        Assert.Contains("invalid_timeout", badBody)
+    }
 }

@@ -22,4 +22,8 @@
     <ProjectReference Include="..\Cider\Cider.gsproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Cider.Tests" />
+  </ItemGroup>
+
 </Project>
