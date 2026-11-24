@@ -1322,6 +1322,15 @@ public class ServerLocalIpcAndHardeningTests {
         Assert.Equal(0.5, pTied[1], 12)
         Assert.Equal(0.0, pTied[2], 12)
 
+        // 1b. Large finite biases + large temperature (T > 1.0) scale before subtraction so
+        //     logits=[2, 1], biases=[1e308, -1e308], T=1e308 evaluates ~[-1, +1] -> [0.1192029..., 0.8807970...].
+        let pLarge = DecisionMath.SoftmaxWithBias([]float64{2.0, 1.0}, 1e308, []float64{1e308, -1e308})
+        let expected0 = Math.Exp(-2.0) / (Math.Exp(-2.0) + 1.0)
+        let expected1 = 1.0 / (Math.Exp(-2.0) + 1.0)
+        Assert.Equal(2, pLarge.Length)
+        Assert.True(Math.Abs(pLarge[0] - expected0) < 1e-12)
+        Assert.True(Math.Abs(pLarge[1] - expected1) < 1e-12)
+
         // 2. SystemOneServer rejects subnormal temperatures (1e-320) on all three temperature fields with 422.
         let backend = DeterministicLogitBackend()
         using let server = SystemOneServer(DecisionClient(backend, "jev-1.13.0"), "jev-1.13.0")
