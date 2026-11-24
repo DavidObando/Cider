@@ -2,6 +2,7 @@ package Cider.Native
 
 import Cider
 import System
+import System.Collections.Concurrent
 import System.Collections.Generic
 import System.IO
 import System.Runtime.InteropServices
@@ -32,8 +33,39 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
     private var vocabLogits[]float32 = []float32{}
     private let labelTokenCache map[string, int32] = map[string, int32]{}
     private var disposed bool = false
+    private var nativeDecodeAbortCount int32 = 0
+    private var lastNativeDecodeStatus int32 = 0
     // Optional internal hook invoked right before each branch suffix decode (branchIndex, branchCount).
     internal var OnBranchDecodeStarting ((int32, int32) -> void)? = nil
+
+    internal prop NativeDecodeAbortCount int32 -> Volatile.Read(in nativeDecodeAbortCount)
+    internal prop LastNativeDecodeStatus int32 -> Volatile.Read(in lastNativeDecodeStatus)
+
+    // Optional internal observer invoked when native llama.cpp polls abort_callback during llama_decode.
+    internal prop OnNativeAbortCallbackPoll (() -> void)? {
+        get {
+            let ptr = abortFlagPtr
+            if ptr != IntPtr.Zero && LlamaCppBackend.pollObservers.TryGetValue(ptr, out let observer) {
+                return observer
+            }
+            return nil
+        }
+        set {
+            let ptr = abortFlagPtr
+            if ptr == IntPtr.Zero {
+                return
+            }
+            if let cb = value {
+                LlamaCppBackend.pollObservers[ptr] = cb
+                Volatile.Write(ref LlamaCppBackend.hasNativePollObserver, 1)
+            } else {
+                LlamaCppBackend.pollObservers.TryRemove(ptr, out let _)
+                if LlamaCppBackend.pollObservers.IsEmpty {
+                    Volatile.Write(ref LlamaCppBackend.hasNativePollObserver, 0)
+                }
+            }
+        }
+    }
 
     public init(
         modelOrPath string,
@@ -120,6 +152,8 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
         // while any native llama_context or ggml backend holds a pointer to it.
         private var abortCallbackDelegate LlamaAbortCallback? = nil
         private var abortCallbackPtr nint = IntPtr.Zero
+        private let pollObservers ConcurrentDictionary[nint, () -> void] = ConcurrentDictionary[nint, () -> void]()
+        private var hasNativePollObserver int32 = 0
 
         init {
             let cb LlamaAbortCallback = (userData nint) -> LlamaCppBackend.AbortCallbackHandler(userData)
@@ -132,6 +166,16 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                 return uint8(0)
             }
             Interlocked.MemoryBarrier()
+            if Volatile.Read(in hasNativePollObserver) != 0 {
+                if pollObservers.TryGetValue(userData, out let observer) {
+                    try {
+                        observer()
+                    } catch (Exception) {
+                        // Never allow managed exceptions to cross the C ABI boundary.
+                    }
+                    Interlocked.MemoryBarrier()
+                }
+            }
             return if Marshal.ReadInt32(userData) != 0 {
                 uint8(1)
             } else {
@@ -545,8 +589,10 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
                 }
 
                 let status = LlamaCppInterop.llama_decode(ctxPtr, nativeBatch)
+                Volatile.Write(ref lastNativeDecodeStatus, status)
                 if status != 0 {
                     if cancellationToken.IsCancellationRequested || ReadAbortFlag() != 0 {
+                        Interlocked.Increment(ref nativeDecodeAbortCount)
                         cancellationToken.ThrowIfCancellationRequested()
                         if Volatile.Read(in disposeStarted) != 0 {
                             throw ObjectDisposedException("LlamaCppBackend")
@@ -660,6 +706,10 @@ public class LlamaCppBackend : ILogitBackend, IDisposable {
             vocabPtr = IntPtr.Zero
             memPtr = IntPtr.Zero
             if abortFlagPtr != IntPtr.Zero {
+                LlamaCppBackend.pollObservers.TryRemove(abortFlagPtr, out let _)
+                if LlamaCppBackend.pollObservers.IsEmpty {
+                    Volatile.Write(ref LlamaCppBackend.hasNativePollObserver, 0)
+                }
                 Marshal.FreeHGlobal(abortFlagPtr)
                 abortFlagPtr = IntPtr.Zero
             }

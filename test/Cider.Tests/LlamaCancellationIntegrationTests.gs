@@ -134,8 +134,8 @@ public class LlamaCancellationIntegrationTests {
         Assert.Equal(DecisionStatus.DeadlineExceeded, zeroOutcome.Status)
 
         // 2. Single-batch mid-prefix cancellation INSIDE a single llama_decode call via native abort_callback.
-        // Using nBatch=2048 so ~1500 tokens go into ONE llama_decode call — proving ggml abort_callback
-        // interrupts native graph compute rather than only checking between batches.
+        // Synchronize directly on OnNativeAbortCallbackPoll so we prove llama_decode itself aborted
+        // natively (rather than a managed check before or after llama_decode).
         using let singleBatchBackend = LlamaCppBackend(
             modelPath,
             nGpuLayers: 0,
@@ -155,11 +155,30 @@ public class LlamaCancellationIntegrationTests {
         largeReq.Options.MinLabelMass = 0.0
         largeReq.Options.FenceNonce = "fedcba9876543210"
 
-        using let singleDecodeCts = CancellationTokenSource(TimeSpan.FromMilliseconds(30.0))
+        var singleBatchBranchesStarted = 0
+        var singleBatchPolls = 0
+        singleBatchBackend.OnBranchDecodeStarting = (_, _) -> {
+            Interlocked.Increment(ref singleBatchBranchesStarted)
+        }
+        using let singleDecodeCts = CancellationTokenSource()
+        singleBatchBackend.OnNativeAbortCallbackPoll = () -> {
+            if Interlocked.Increment(ref singleBatchPolls) == 1 {
+                singleDecodeCts.Cancel()
+            }
+        }
+        let abortsBeforeSingle = singleBatchBackend.NativeDecodeAbortCount
         let swSingleDecodeAbort = Stopwatch.StartNew()
         let singleDecodeOutcome = await singleBatchClient.TryDecideAsync(largeReq, singleDecodeCts.Token)
         swSingleDecodeAbort.Stop()
+        singleBatchBackend.OnNativeAbortCallbackPoll = nil
+        singleBatchBackend.OnBranchDecodeStarting = nil
+
+        let singleAbortRc = singleBatchBackend.LastNativeDecodeStatus
         Assert.Equal(DecisionStatus.Cancelled, singleDecodeOutcome.Status)
+        Assert.Equal(0, Volatile.Read(in singleBatchBranchesStarted))
+        Assert.True(Volatile.Read(in singleBatchPolls) >= 1)
+        Assert.Equal(abortsBeforeSingle + 1, singleBatchBackend.NativeDecodeAbortCount)
+        Assert.Equal(2, singleAbortRc)
         Assert.True(
             swSingleDecodeAbort.ElapsedMilliseconds < 5000L,
             "Single-batch native mid-prefix abort took too long: ${swSingleDecodeAbort.ElapsedMilliseconds} ms"
@@ -169,36 +188,45 @@ public class LlamaCancellationIntegrationTests {
         let afterSingleDecodeResp = await singleBatchClient.DecideAsync(baselineReq)
         LlamaCancellationIntegrationTests.AssertExactMatch(singleBatchBaseline, afterSingleDecodeResp)
         output.WriteLine(
-            "Model hybrid=${singleBatchBackend.IsHybridOrRecurrent}, single-batch mid-prefix abort elapsed=${swSingleDecodeAbort.ElapsedMilliseconds} ms (cancel after 30 ms)"
+            "Model hybrid=${singleBatchBackend.IsHybridOrRecurrent}, single-batch native prefix abort elapsed=${swSingleDecodeAbort.ElapsedMilliseconds} ms (rc=$singleAbortRc, polls=${Volatile.Read(in singleBatchPolls)})"
         )
 
-        // 3. Multi-chunk mid-prefix cancellation via native llama.cpp abort_callback on backend (nBatch=256).
+        // 3. Multi-chunk mid-prefix native abort on backend (nBatch=256), cancelling on native poll inside prefix decode.
         var prefixTestBranchesStarted = 0
+        var prefixPolls = 0
         backend.OnBranchDecodeStarting = (_, _) -> {
             Interlocked.Increment(ref prefixTestBranchesStarted)
         }
-        using let prefixCts = CancellationTokenSource(TimeSpan.FromMilliseconds(25.0))
+        using let prefixCts = CancellationTokenSource()
+        backend.OnNativeAbortCallbackPoll = () -> {
+            if Interlocked.Increment(ref prefixPolls) == 2 {
+                prefixCts.Cancel()
+            }
+        }
+        let abortsBeforePrefix = backend.NativeDecodeAbortCount
         let swPrefixAbort = Stopwatch.StartNew()
         let prefixOutcome = await client.TryDecideAsync(largeReq, prefixCts.Token)
         swPrefixAbort.Stop()
+        backend.OnNativeAbortCallbackPoll = nil
         backend.OnBranchDecodeStarting = nil
+
         Assert.Equal(DecisionStatus.Cancelled, prefixOutcome.Status)
         Assert.Equal(0, Volatile.Read(in prefixTestBranchesStarted))
+        Assert.Equal(abortsBeforePrefix + 1, backend.NativeDecodeAbortCount)
+        Assert.Equal(2, backend.LastNativeDecodeStatus)
         Assert.True(
             swPrefixAbort.ElapsedMilliseconds < 5000L,
             "Native mid-prefix abort took too long: ${swPrefixAbort.ElapsedMilliseconds} ms"
         )
         output.WriteLine(
-            "Multi-chunk mid-prefix abort elapsed=${swPrefixAbort.ElapsedMilliseconds} ms (cancel after 25 ms, branchesStarted=0)"
+            "Multi-chunk native prefix abort elapsed=${swPrefixAbort.ElapsedMilliseconds} ms (rc=${backend.LastNativeDecodeStatus}, branchesStarted=0)"
         )
 
         // Verify immediate clean recovery after mid-prefix native abort: exact baseline match!
         let afterPrefixResp = await client.DecideAsync(baselineReq)
         LlamaCancellationIntegrationTests.AssertExactMatch(baselineResp, afterPrefixResp)
 
-        // 4. Deterministic mid-branch cancellation + queued caller cancellation + queued handoff.
-        // Synchronize on OnBranchDecodeStarting so we prove prefix finished and branch decoding is active
-        // before cancelling, regardless of CPU speed or model size.
+        // 4. Native suffix (mid-branch) abort INSIDE branch 1's llama_decode + exact baseline recovery.
         let multiBranchReq = DecisionRequest.Create(
             "local-test-model",
             "Short shared state so prefix completes quickly and cancellation lands mid-branch.",
@@ -215,15 +243,48 @@ public class LlamaCancellationIntegrationTests {
         multiBranchReq.Options.MinLabelMass = 0.0
         multiBranchReq.Options.FenceNonce = "1122334455667788"
 
+        var suffixBranchesStarted = 0
+        var suffixPolls = 0
+        using let nativeSuffixCts = CancellationTokenSource()
+        backend.OnBranchDecodeStarting = (branchIdx, _) -> {
+            Interlocked.Increment(ref suffixBranchesStarted)
+            if branchIdx == 1 {
+                // Arm cancellation on the first native abort_callback poll inside branch 1's suffix llama_decode.
+                backend.OnNativeAbortCallbackPoll = () -> {
+                    if Interlocked.Increment(ref suffixPolls) == 1 {
+                        nativeSuffixCts.Cancel()
+                    }
+                }
+            }
+        }
+        let abortsBeforeSuffix = backend.NativeDecodeAbortCount
+        let swSuffixAbort = Stopwatch.StartNew()
+        let suffixOutcome = await client.TryDecideAsync(multiBranchReq, nativeSuffixCts.Token)
+        swSuffixAbort.Stop()
+        backend.OnNativeAbortCallbackPoll = nil
+        backend.OnBranchDecodeStarting = nil
+
+        let suffixAbortRc = backend.LastNativeDecodeStatus
+        Assert.Equal(DecisionStatus.Cancelled, suffixOutcome.Status)
+        Assert.Equal(2, Volatile.Read(in suffixBranchesStarted))
+        Assert.True(Volatile.Read(in suffixPolls) >= 1)
+        Assert.Equal(abortsBeforeSuffix + 1, backend.NativeDecodeAbortCount)
+        Assert.Equal(2, suffixAbortRc)
+
+        let afterSuffixResp = await client.DecideAsync(baselineReq)
+        LlamaCancellationIntegrationTests.AssertExactMatch(baselineResp, afterSuffixResp)
+        output.WriteLine(
+            "Native suffix abort elapsed=${swSuffixAbort.ElapsedMilliseconds} ms (rc=$suffixAbortRc, branchesStarted=2/16, polls=${Volatile.Read(in suffixPolls)})"
+        )
+
+        // 5. Hook-based mid-branch cancellation + queued caller cancellation + queued handoff.
         let branch0Started = TaskCompletionSource[bool](TaskCreationOptions.RunContinuationsAsynchronously)
         let queuedReady = ManualResetEventSlim(false)
         var branchesStarted = 0
-        var lastBranchStarted = -1
         using let midBranchCts = CancellationTokenSource()
 
         backend.OnBranchDecodeStarting = (branchIdx, _) -> {
             let count = Interlocked.Increment(ref branchesStarted)
-            Volatile.Write(ref lastBranchStarted, branchIdx)
             if branchIdx == 0 {
                 branch0Started.TrySetResult(true)
             } else if count == 2 {
@@ -262,7 +323,7 @@ public class LlamaCancellationIntegrationTests {
 
         let startedCount = Volatile.Read(in branchesStarted)
         output.WriteLine(
-            "Mid-branch cancel=${multiElapsed} ms (branchesStarted=$startedCount/16), queued cancel=${queuedCancelOutcome.Elapsed.TotalMilliseconds:F1} ms, total handoff=${totalHandoffElapsed} ms"
+            "Mid-branch queued handoff cancel=${multiElapsed} ms (branchesStarted=$startedCount/16), queued cancel=${queuedCancelOutcome.Elapsed.TotalMilliseconds:F1} ms, total handoff=${totalHandoffElapsed} ms"
         )
 
         Assert.True(startedCount >= 2 && startedCount < 16, "Expected mid-branch abort after branch 0, got $startedCount/16")
@@ -271,7 +332,7 @@ public class LlamaCancellationIntegrationTests {
         Assert.NotNull(queuedOutcome.Response)
         LlamaCancellationIntegrationTests.AssertExactMatch(baselineResp, queuedOutcome.Response!!)
 
-        // 5. Concurrent Dispose() aborts an in-flight uncancellable (CancellationToken.None) decode promptly.
+        // 6. Concurrent Dispose() aborts an in-flight uncancellable (CancellationToken.None) decode promptly.
         let disposeBackend = LlamaCppBackend(
             modelPath,
             nGpuLayers: 0,
