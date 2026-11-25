@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
 """Download, verify, and stage official llama.cpp v0.9.0 (b12110) shared libraries per RID.
 
-Every archive is an official ggml-org/llama.cpp release asset, pinned by SHA-256 below and checked
-after download and on every cache hit. GitHub does not publish digests for these assets, so the pins
-were recorded from the first download (trust on first download) and guard against any later change.
+Every prebuilt archive is an official ggml-org/llama.cpp release asset, pinned by SHA-256 below and
+checked after download and on every cache hit. GitHub does not publish digests for these assets, so
+the pins were recorded from the first download (trust on first download) and guard against any later
+change.
 
 linux-x64 and win-x64 are staged from the Vulkan builds. Their core libraries (libllama, libggml,
 libggml-base, the CPU variants, libggml-rpc) are byte-identical to the CPU-only builds of the same
 release; the Vulkan archives add one backend module (libggml-vulkan.so / ggml-vulkan.dll) that ggml
 loads at runtime only when a Vulkan loader is installed, and skips otherwise.
 
-Used by src/Cider.Native.Runtime/Cider.Native.Runtime.gsproj when packing the six
+Upstream llama.cpp b12110 does not publish prebuilt linux-musl archives, so linux-musl-x64 and
+linux-musl-arm64 are built deterministically from the pinned official b12110 source tarball inside
+alpine:3.21 (clang + lld, GGML_BACKEND_DL=ON, GGML_CPU_ALL_VARIANTS=ON, GGML_OPENMP=OFF so stock
+mcr.microsoft.com/dotnet/runtime:10.0-alpine requires zero extra apk packages) and cached under
+~/.cache/cider-llama-runtimes/b12110/ (or CIDER_LLAMA_CACHE_DIR).
+
+Used by src/Cider.Native.Runtime/Cider.Native.Runtime.gsproj when packing the eight
 Cider.Native.Runtime.<rid> NuGet packages:
   - linux-x64
   - linux-arm64
+  - linux-musl-x64
+  - linux-musl-arm64
   - win-x64
   - win-arm64
   - osx-x64
@@ -24,10 +33,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import io
 import os
+import platform
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import time
@@ -37,14 +47,32 @@ from pathlib import Path
 
 LLAMA_RELEASE_TAG = "b12110"
 BASE_URL = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_RELEASE_TAG}"
+SOURCE_ARCHIVE_NAME = f"llama-cpp-{LLAMA_RELEASE_TAG}-src.tar.gz"
+SOURCE_ARCHIVE_URL = f"https://github.com/ggml-org/llama.cpp/archive/refs/tags/{LLAMA_RELEASE_TAG}.tar.gz"
+SOURCE_ARCHIVE_SHA256 = "442a8ec2c5e8b8895175abfcede851964572370f0a56b33166c94905260da008"
 
-RIDS = ("linux-x64", "linux-arm64", "win-x64", "win-arm64", "osx-x64", "osx-arm64")
+ALPINE_BUILDER_IMAGE = "alpine:3.21"
+MUSL_BUILD_TAG = "alpine3.21-clang-noomp-v1"
+
+RIDS = (
+    "linux-x64",
+    "linux-arm64",
+    "linux-musl-x64",
+    "linux-musl-arm64",
+    "win-x64",
+    "win-arm64",
+    "osx-x64",
+    "osx-arm64",
+)
+MUSL_RIDS = ("linux-musl-x64", "linux-musl-arm64")
 
 RID_ARCHIVES: dict[str, str] = {
     "osx-arm64": f"llama-{LLAMA_RELEASE_TAG}-bin-macos-arm64.tar.gz",
     "osx-x64": f"llama-{LLAMA_RELEASE_TAG}-bin-macos-x64.tar.gz",
     "linux-arm64": f"llama-{LLAMA_RELEASE_TAG}-bin-ubuntu-arm64.tar.gz",
     "linux-x64": f"llama-{LLAMA_RELEASE_TAG}-bin-ubuntu-vulkan-x64.tar.gz",
+    "linux-musl-x64": f"llama-{LLAMA_RELEASE_TAG}-bin-{MUSL_BUILD_TAG}-linux-musl-x64.tar.gz",
+    "linux-musl-arm64": f"llama-{LLAMA_RELEASE_TAG}-bin-{MUSL_BUILD_TAG}-linux-musl-arm64.tar.gz",
     "win-arm64": f"llama-{LLAMA_RELEASE_TAG}-bin-win-cpu-arm64.zip",
     "win-x64": f"llama-{LLAMA_RELEASE_TAG}-bin-win-vulkan-x64.zip",
 }
@@ -65,6 +93,8 @@ REQUIRED_FILES: dict[str, tuple[str, ...]] = {
     "osx-x64": ("libllama.0.dylib", "libggml.0.dylib", "libggml-base.0.dylib", "libggml-cpu.0.dylib"),
     "linux-arm64": ("libllama.so.0", "libggml.so.0", "libggml-base.so.0"),
     "linux-x64": ("libllama.so.0", "libggml.so.0", "libggml-base.so.0", "libggml-cpu-x64.so", "libggml-vulkan.so"),
+    "linux-musl-x64": ("libllama.so.0", "libggml.so.0", "libggml-base.so.0", "libggml-cpu-x64.so"),
+    "linux-musl-arm64": ("libllama.so.0", "libggml.so.0", "libggml-base.so.0", "libggml-cpu-armv8.0_1.so"),
     "win-arm64": ("llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll"),
     "win-x64": ("llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu-x64.dll", "ggml-vulkan.dll"),
 }
@@ -85,28 +115,24 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def download_archive(rid: str, cache_dir: Path) -> Path:
-    archive_name = RID_ARCHIVES[rid]
-    expected = ARCHIVE_SHA256[archive_name]
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cached_path = cache_dir / archive_name
+def download_verified_file(url: str, cached_path: Path, expected_sha256: str) -> Path:
+    cached_path.parent.mkdir(parents=True, exist_ok=True)
     if cached_path.is_file():
-        if sha256_of(cached_path) == expected:
+        if sha256_of(cached_path) == expected_sha256:
             return cached_path
         print(f"warning: cached {cached_path} does not match its pinned SHA-256; downloading it again", file=sys.stderr)
         cached_path.unlink()
 
-    url = f"{BASE_URL}/{archive_name}"
-    tmp_path = cache_dir / f"{archive_name}.tmp.{os.getpid()}"
+    tmp_path = cached_path.parent / f"{cached_path.name}.tmp.{os.getpid()}"
     for attempt in range(1, 4):
         try:
             with urllib.request.urlopen(url, timeout=120) as resp, tmp_path.open("wb") as out:
                 shutil.copyfileobj(resp, out, 1 << 20)
             actual = sha256_of(tmp_path)
-            if actual != expected:
+            if actual != expected_sha256:
                 tmp_path.unlink(missing_ok=True)
                 # A mismatch is not a transient failure: never retry or stage an unverified archive.
-                raise ValueError(f"SHA-256 mismatch for {url}: expected {expected}, got {actual}")
+                raise ValueError(f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}")
             os.replace(tmp_path, cached_path)
             return cached_path
         except ValueError:
@@ -118,6 +144,181 @@ def download_archive(rid: str, cache_dir: Path) -> Path:
                 raise RuntimeError(f"Failed to download {url}: {exc}") from exc
             time.sleep(3 * attempt)
     return cached_path
+
+
+def download_source_archive(cache_dir: Path) -> Path:
+    return download_verified_file(SOURCE_ARCHIVE_URL, cache_dir / SOURCE_ARCHIVE_NAME, SOURCE_ARCHIVE_SHA256)
+
+
+def build_musl_archives_in_docker(rids: tuple[str, ...], cache_dir: Path) -> None:
+    """Build one or both linux-musl-* archives from the pinned b12110 source tarball in alpine:3.21."""
+    missing = [rid for rid in rids if not (cache_dir / RID_ARCHIVES[rid]).is_file()]
+    if not missing:
+        return
+
+    docker = shutil.which("docker")
+    if not docker:
+        raise RuntimeError(
+            f"Cannot build {', '.join(missing)} because 'docker' is not on PATH and no cached musl archive "
+            f"was found in {cache_dir}. Install Docker or pre-populate CIDER_LLAMA_CACHE_DIR."
+        )
+
+    source_archive = download_source_archive(cache_dir)
+    rids_arg = " ".join(missing)
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    gid = os.getgid() if hasattr(os, "getgid") else 0
+
+    script = f"""set -eu
+apk add --no-cache clang lld llvm cmake ninja tar gzip musl-dev libstdc++-dev libgcc linux-headers alpine-keys
+mkdir -p /work/src
+tar -xzf /cache/{SOURCE_ARCHIVE_NAME} -C /work/src --strip-components=1
+
+host_arch="$(uname -m)"
+
+build_one() {{
+    rid="$1"
+    archive_name="$2"
+    if [ "$rid" = "linux-musl-x64" ]; then
+        target_arch="x86_64"
+        expected_machine="X86-64"
+        expected_musl="libc.musl-x86_64.so.1"
+    elif [ "$rid" = "linux-musl-arm64" ]; then
+        target_arch="aarch64"
+        expected_machine="AArch64"
+        expected_musl="libc.musl-aarch64.so.1"
+    else
+        echo "Unsupported musl RID: $rid" >&2
+        exit 1
+    fi
+
+    build_dir="/work/build-$rid"
+    stage_dir="/work/stage-$rid/llama-{LLAMA_RELEASE_TAG}"
+    mkdir -p "$build_dir" "$stage_dir"
+
+    cmake_extra=""
+    if [ "$target_arch" = "$host_arch" ]; then
+        cmake_extra="-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_EXE_LINKER_FLAGS_INIT=-fuse-ld=lld -DCMAKE_SHARED_LINKER_FLAGS_INIT=-fuse-ld=lld"
+    else
+        sysroot="/work/sysroot-$target_arch"
+        if [ ! -d "$sysroot/usr/include" ]; then
+            mkdir -p "$sysroot/etc/apk/keys"
+            cp /etc/apk/repositories "$sysroot/etc/apk/repositories"
+            cp "/usr/share/apk/keys/$target_arch/"* "$sysroot/etc/apk/keys/"
+            apk --arch "$target_arch" --root "$sysroot" --initdb --no-scripts --no-cache add \
+                musl-dev libstdc++-dev libgcc gcc linux-headers
+        fi
+        toolchain="/work/toolchain-$target_arch.cmake"
+        cat > "$toolchain" <<EOF
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR $target_arch)
+set(CMAKE_SYSROOT $sysroot)
+set(CMAKE_C_COMPILER clang)
+set(CMAKE_CXX_COMPILER clang++)
+set(CMAKE_C_COMPILER_TARGET $target_arch-alpine-linux-musl)
+set(CMAKE_CXX_COMPILER_TARGET $target_arch-alpine-linux-musl)
+set(CMAKE_C_FLAGS_INIT "--gcc-toolchain=$sysroot/usr -fuse-ld=lld")
+set(CMAKE_CXX_FLAGS_INIT "--gcc-toolchain=$sysroot/usr -fuse-ld=lld")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld --gcc-toolchain=$sysroot/usr")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld --gcc-toolchain=$sysroot/usr")
+set(CMAKE_FIND_ROOT_PATH $sysroot)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+EOF
+        cmake_extra="-DCMAKE_TOOLCHAIN_FILE=$toolchain"
+    fi
+
+    echo "Building $rid (target=$target_arch, host=$host_arch)..."
+    # shellcheck disable=SC2086
+    cmake -S /work/src -B "$build_dir" -G Ninja \
+        $cmake_extra \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_SHARED_LIBS=ON \
+        -DGGML_BACKEND_DL=ON \
+        -DGGML_NATIVE=OFF \
+        -DGGML_CPU_ALL_VARIANTS=ON \
+        -DGGML_OPENMP=OFF \
+        -DGGML_CCACHE=OFF \
+        -DLLAMA_BUILD_COMMON=OFF \
+        -DLLAMA_BUILD_TESTS=OFF \
+        -DLLAMA_BUILD_EXAMPLES=OFF \
+        -DLLAMA_BUILD_SERVER=OFF \
+        -DLLAMA_BUILD_TOOLS=OFF \
+        -DLLAMA_BUILD_APP=OFF \
+        -DLLAMA_OPENSSL=OFF \
+        -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+        -DCMAKE_INSTALL_RPATH='$ORIGIN'
+    cmake --build "$build_dir" -j"$(nproc)"
+
+    cp -L "$build_dir/bin/libllama.so.0" "$stage_dir/libllama.so.0.9.0"
+    cp -L "$build_dir/bin/libggml.so.0" "$stage_dir/libggml.so.0.29.0"
+    cp -L "$build_dir/bin/libggml-base.so.0" "$stage_dir/libggml-base.so.0.29.0"
+    for f in "$build_dir/bin"/libggml-cpu*.so; do
+        cp -L "$f" "$stage_dir/$(basename "$f")"
+    done
+    llvm-strip --strip-unneeded "$stage_dir"/*.so*
+
+    # Verify ELF target machine, musl linkage, and absence of glibc/libgomp dependencies.
+    for lib in "$stage_dir"/*.so*; do
+        if ! llvm-readelf -h "$lib" | grep -q "$expected_machine"; then
+            echo "ERROR: $lib does not match expected ELF machine $expected_machine" >&2
+            exit 1
+        fi
+        needed="$(llvm-readelf -d "$lib" | grep '(NEEDED)' || true)"
+        if ! printf '%s\n' "$needed" | grep -q "$expected_musl"; then
+            echo "ERROR: $lib is missing expected musl dependency $expected_musl" >&2
+            printf '%s\n' "$needed" >&2
+            exit 1
+        fi
+        if printf '%s\n' "$needed" | grep -qE 'libc\\.so\\.6|libgomp\\.so'; then
+            echo "ERROR: $lib has forbidden glibc or libgomp dependency:" >&2
+            printf '%s\n' "$needed" >&2
+            exit 1
+        fi
+    done
+
+    tmp_archive="/cache/$archive_name.tmp.$$"
+    tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
+        -czf "$tmp_archive" -C "/work/stage-$rid" "llama-{LLAMA_RELEASE_TAG}"
+    if [ "{uid}" != "0" ]; then
+        chown "{uid}:{gid}" "$tmp_archive"
+    fi
+    mv "$tmp_archive" "/cache/$archive_name"
+}}
+
+for rid in {rids_arg}; do
+    case "$rid" in
+        linux-musl-x64) build_one linux-musl-x64 "{RID_ARCHIVES['linux-musl-x64']}" ;;
+        linux-musl-arm64) build_one linux-musl-arm64 "{RID_ARCHIVES['linux-musl-arm64']}" ;;
+    esac
+done
+"""
+
+    cmd = [
+        docker,
+        "run",
+        "--rm",
+        "-v",
+        f"{cache_dir.resolve()}:/cache",
+        ALPINE_BUILDER_IMAGE,
+        "sh",
+        "-c",
+        script,
+    ]
+    print(f"Building {', '.join(missing)} from pinned {source_archive.name} in {ALPINE_BUILDER_IMAGE}...")
+    subprocess.run(cmd, check=True)
+
+
+def download_archive(rid: str, cache_dir: Path) -> Path:
+    archive_name = RID_ARCHIVES[rid]
+    if rid in MUSL_RIDS:
+        build_musl_archives_in_docker((rid,), cache_dir)
+        return cache_dir / archive_name
+
+    expected = ARCHIVE_SHA256[archive_name]
+    url = f"{BASE_URL}/{archive_name}"
+    return download_verified_file(url, cache_dir / archive_name, expected)
 
 
 def is_wanted_library(rid: str, filename: str) -> str | None:
@@ -210,12 +411,16 @@ def stage_rid(rid: str, output_dir: Path, cache_dir: Path) -> list[Path]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rid", help="Single RID to stage, or 'all' for all 6 RIDs", default="all")
+    parser.add_argument("--rid", help="Single RID to stage, or 'all' for all 8 RIDs", default="all")
     parser.add_argument("--output", type=Path, required=True, help="Root output directory (creates <output>/<rid>/)")
     parser.add_argument("--cache-dir", type=Path, default=default_cache_dir())
     args = parser.parse_args()
 
     target_rids = RIDS if args.rid == "all" else (args.rid,)
+    musl_targets = tuple(rid for rid in target_rids if rid in MUSL_RIDS)
+    if musl_targets:
+        build_musl_archives_in_docker(musl_targets, args.cache_dir)
+
     for rid in target_rids:
         files = stage_rid(rid, args.output, args.cache_dir)
         total_mb = sum(f.stat().st_size for f in files) / (1024 * 1024)

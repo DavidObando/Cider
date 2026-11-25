@@ -10,7 +10,7 @@ Install as a global `.NET` tool:
 dotnet tool install --global Cider.Server
 ```
 
-The tool includes native llama.cpp libraries for Linux, Windows, and macOS on x64 and ARM64.
+The tool includes native llama.cpp libraries for Linux (glibc and Alpine/musl), Windows, and macOS on x64 and ARM64.
 The `llamacpp` backend uses the bundled runtime; no separate llama.cpp installation is required.
 
 Source builds also stage the selected RID runtime and copy it to the server output directory.
@@ -46,9 +46,12 @@ optional Bearer secret out of band via `--api-key-file PATH` (trims trailing CR/
 `CIDER_API_KEY` environment variable fallback (conflicting sources are rejected; `--api-key` is deprecated and emits a
 warning on `stderr`). Bearer tokens are validated in constant time.
 
-GPU selection (llama.cpp backend): `--gpu-layers N` (default `-1`, all), `--llama-backend auto|cpu|vulkan|cuda|metal`,
-`--llama-device Vulkan1`, `--require-gpu` (fail instead of falling back to the CPU), and `--list-devices` to print the
-loaded backends and devices. The startup banner prints where the model was placed.
+GPU selection & CUDA (llama.cpp backend): `--gpu-layers N` (default `-1`, all), `--llama-backend auto|cpu|vulkan|cuda|metal`,
+`--llama-device Vulkan1`, `--llama-backend-path PATH` (repeatable; explicitly loads and ABI-checks a user-supplied
+`b12110` ggml backend module or directory such as `/opt/llama-b12110/libggml-cuda.so` without requiring
+`GGML_BACKEND_PATH` — works with `--list-devices` and `--explicit-config`), `--require-gpu` (fail instead of falling
+back to the CPU), and `--list-devices` to print the loaded backends and devices. The startup banner prints where the
+model was placed.
 
 Prompt policy, default state fencing & cross-request prefix cache: `--policy v1|state-first-v1|tev1|decider` (use
 `state-first-v1` to share the evaluated `System + State` KV prefix across consecutive requests with different

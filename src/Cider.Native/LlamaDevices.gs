@@ -87,7 +87,9 @@ public class LlamaDeviceOptions {
     public var Logger ICiderLogger? = nil
     // Optional explicit absolute path to libllama (replaces CIDER_LLAMA_LIB in explicit mode).
     public var NativeLibraryPath string? = nil
-    // Optional explicit absolute paths to additional ggml backend plugins (replaces GGML_BACKEND_PATH).
+    // Optional explicit paths to additional ggml backend plugin files or directories (e.g. libggml-cuda.so
+    // or ggml-cuda.dll from ggml-org/llama.cpp b12110). Works in both default and ExplicitConfiguration
+    // modes without GGML_BACKEND_PATH; relative paths are rejected when ExplicitConfiguration is true.
     public var ExtraBackendPaths[]string = []string{}
 
     internal func CloneWith(explicitConfiguration bool, logger ICiderLogger?) LlamaDeviceOptions {
@@ -158,6 +160,36 @@ public class LlamaDeviceOptions {
             } else {
                 o.Device = trimmed
             }
+            return o
+        }
+
+        // Selects the CUDA backend and loads a user-supplied ggml-cuda module (file or directory from
+        // ggml-org/llama.cpp b12110) without requiring GGML_BACKEND_PATH.
+        public func Cuda(backendModulePath string, gpuLayers int32 = -1, requireGpu bool = true) LlamaDeviceOptions {
+            if string.IsNullOrWhiteSpace(backendModulePath) {
+                throw ArgumentException(
+                    "backendModulePath must point to a ggml-cuda shared library or directory.",
+                    "backendModulePath"
+                )
+            }
+            let o = LlamaDeviceOptions()
+            o.Backend = "cuda"
+            o.GpuLayers = gpuLayers
+            o.RequireGpu = requireGpu
+            o.ExtraBackendPaths = []string{backendModulePath.Trim()}
+            return o
+        }
+
+        // Explicit-configuration CUDA options: requires an absolute backendModulePath, ignores ambient
+        // env vars (including GGML_BACKEND_PATH), never falls back to CPU, and routes logs to logger.
+        public func ExplicitCuda(
+            backendModulePath string,
+            gpuLayers int32 = -1,
+            logger ICiderLogger? = nil
+        ) LlamaDeviceOptions {
+            let o = LlamaDeviceOptions.Cuda(backendModulePath, gpuLayers, true)
+            o.ExplicitConfiguration = true
+            o.Logger = logger
             return o
         }
 
@@ -307,6 +339,12 @@ public class LlamaPlacement {
 
 // Process-wide view of the ggml backends and devices that llama.cpp loaded, and device selection.
 public shared class LlamaRuntime {
+    // Upstream ggml-org/llama.cpp release tag bundled by Cider.Native.Runtime.* and required for
+    // user-supplied external backend modules (such as libggml-cuda.so / ggml-cuda.dll).
+    public const ExpectedLlamaRelease string = LlamaCppInterop.EXPECTED_LLAMA_RELEASE
+    // Expected GGML_BACKEND_API_VERSION from ggml/src/ggml-backend-impl.h in ExpectedLlamaRelease.
+    public const ExpectedGgmlBackendApiVersion int32 = LlamaCppInterop.EXPECTED_GGML_BACKEND_API_VERSION
+
     private let warnLock object = Object()
     private let warned HashSet[string] = HashSet[string]()
 
@@ -362,6 +400,16 @@ public shared class LlamaRuntime {
             rethrow
         }
     }
+
+    // Explicitly loads and ABI-verifies a user-supplied ggml backend module file or directory
+    // (for example libggml-cuda.so or ggml-cuda.dll from ggml-org/llama.cpp b12110), returning the
+    // registered backend name(s). Throws with loader/ABI diagnostics on mismatch.
+    public func LoadBackendModule(path string, explicitConfiguration bool = false)[]string ->
+    LlamaCppInterop.LoadExplicitBackendModules([]string{path}, explicitConfiguration)
+
+    // Explicitly loads and ABI-verifies one or more user-supplied ggml backend module files or directories.
+    public func LoadBackendModules(paths[]string, explicitConfiguration bool = false)[]string ->
+    LlamaCppInterop.LoadExplicitBackendModules(paths, explicitConfiguration)
 
     public func BackendLabel(backendName string) string {
         let lower = backendName.ToLowerInvariant()
@@ -699,8 +747,14 @@ public shared class LlamaRuntime {
         let all = if let provided = overrideDevices {
             provided
         } else {
-            if isExplicit {
-                LlamaCppInterop.EnsureBackendInitialized(true, o.NativeLibraryPath, o.ExtraBackendPaths, true)
+            let hasExplicitPaths = o.ExtraBackendPaths.Length > 0 || (o.NativeLibraryPath?.Length ?? 0) > 0
+            if isExplicit || hasExplicitPaths {
+                LlamaCppInterop.EnsureBackendInitialized(
+                    isExplicit,
+                    o.NativeLibraryPath,
+                    o.ExtraBackendPaths,
+                    isExplicit || o.Logger != nil
+                )
             }
             LlamaRuntime.Devices()
         }

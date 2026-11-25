@@ -1,5 +1,6 @@
 package Cider.Native
 
+import Cider
 import System
 import System.IO
 import System.Reflection
@@ -124,8 +125,15 @@ public delegate LlamaLogCallback(level int32, text nint, userData nint);
 @UnmanagedFunctionPointer(CallingConvention.Cdecl)
 internal delegate GgmlBackendScoreCallback() int32;
 
+// Native backend init probe matching `ggml_backend_reg_t ggml_backend_init(void)` exported by ggml backend plugins.
+@UnmanagedFunctionPointer(CallingConvention.Cdecl)
+internal delegate GgmlBackendInitCallback() nint;
+
 // Low-level P/Invoke bindings to libllama (llama.cpp 0.9.0) with automatic macOS Homebrew dylib resolution.
 public shared class LlamaCppInterop {
+    public const EXPECTED_LLAMA_RELEASE string = "b12110"
+    public const EXPECTED_GGML_BACKEND_API_VERSION int32 = 3
+
     public const LLAMA_TOKEN_NULL int32 = -1
     public const LLAMA_PROCESS_TYPE_ENCODE int32 = 0
     public const LLAMA_PROCESS_TYPE_DECODE int32 = 1
@@ -150,8 +158,8 @@ public shared class LlamaCppInterop {
     private var cachedGgmlHandle nint = IntPtr.Zero
     private var cachedGgmlBaseHandle nint = IntPtr.Zero
     private var nativeDir string = ""
-    private var loadedExtraBackends System.Collections.Generic.HashSet[string] =
-    System.Collections.Generic.HashSet[string](StringComparer.OrdinalIgnoreCase)
+    private var loadedExtraBackends System.Collections.Generic.Dictionary[string, string] =
+    System.Collections.Generic.Dictionary[string, string](StringComparer.OrdinalIgnoreCase)
     private var nativeLogCallbackDelegate LlamaLogCallback? = nil
     private var nativeLogCallbackPtr nint = IntPtr.Zero
     private var resolverRegistered bool = RegisterResolver()
@@ -594,33 +602,147 @@ public shared class LlamaCppInterop {
         }
     }
 
-    private func LoadExtraGgmlBackends(extraBackendPaths[]?string) {
+    private func LoadExtraGgmlBackends(extraBackendPaths[]?string, explicitConfiguration bool)[]string {
+        let loaded = System.Collections.Generic.List[string]()
         guard let paths = extraBackendPaths else {
-            return
+            return loaded.ToArray()
         }
         for rawPath in paths {
-            if string.IsNullOrWhiteSpace(rawPath) {
-                throw ArgumentException("ExtraBackendPaths must not contain empty paths.", "extraBackendPaths")
-            }
-            if !Path.IsPathFullyQualified(rawPath) {
-                throw ArgumentException(
-                    "ExtraBackendPaths requires absolute file paths (got '$rawPath').",
-                    "extraBackendPaths"
-                )
-            }
-            if !File.Exists(rawPath) {
-                throw FileNotFoundException("Extra ggml backend module not found at '$rawPath'.", rawPath)
-            }
-            let fullPath = Path.GetFullPath(rawPath)
-            if !loadedExtraBackends.Add(fullPath) {
-                continue
-            }
-            let reg = TryLoadSingleGgmlBackend(fullPath)
-            if reg == IntPtr.Zero {
-                loadedExtraBackends.Remove(fullPath)
-                throw InvalidOperationException("ggml_backend_load failed for explicit backend module '$fullPath'.")
+            let names = LoadValidatedBackendPath(rawPath, explicitConfiguration)
+            for name in names {
+                loaded.Add(name)
             }
         }
+        return loaded.ToArray()
+    }
+
+    internal func LoadValidatedBackendPath(rawPath string, explicitConfiguration bool)[]string {
+        if string.IsNullOrWhiteSpace(rawPath) {
+            throw ArgumentException("ExtraBackendPaths must not contain empty paths.", "extraBackendPaths")
+        }
+        let trimmed = rawPath.Trim()
+        if explicitConfiguration && !Path.IsPathFullyQualified(trimmed) {
+            throw ArgumentException(
+                "Explicit configuration requires absolute paths in ExtraBackendPaths (got '$trimmed').",
+                "extraBackendPaths"
+            )
+        }
+        let fullPath = Path.GetFullPath(trimmed)
+
+        if Directory.Exists(fullPath) {
+            let discovered = DiscoverBestBackendPaths(fullPath)
+            if discovered.Length == 0 {
+                throw FileNotFoundException(
+                    "No ggml backend module (for example libggml-cuda.so or ggml-cuda.dll from ggml-org/llama.cpp $EXPECTED_LLAMA_RELEASE) was found in directory '$fullPath'.",
+                    fullPath
+                )
+            }
+            let names = System.Collections.Generic.List[string]()
+            for modPath in discovered {
+                names.Add(LoadValidatedSingleGgmlBackend(modPath))
+            }
+            return names.ToArray()
+        }
+
+        if !File.Exists(fullPath) {
+            throw FileNotFoundException(
+                "Explicit ggml backend module not found at '$fullPath'. Supply a matching backend module from ggml-org/llama.cpp $EXPECTED_LLAMA_RELEASE (for example libggml-cuda.so on Linux or ggml-cuda.dll on Windows).",
+                fullPath
+            )
+        }
+        return []string{LoadValidatedSingleGgmlBackend(fullPath)}
+    }
+
+    internal func ProbeBackendModuleBeforeLoad(fullPath string) {
+        var handle nint = IntPtr.Zero
+        try {
+            handle = NativeLibrary.Load(fullPath)
+        } catch (ex Exception) {
+            throw InvalidOperationException(
+                "Failed to load explicit ggml backend module '$fullPath': ${ex.Message}. Ensure the module and its runtime dependencies (for CUDA: libcudart/libcublas on LD_LIBRARY_PATH or cudart64/cublas64 on PATH) come from the matching ggml-org/llama.cpp $EXPECTED_LLAMA_RELEASE release.",
+                ex
+            )
+        }
+        try {
+            if !NativeLibrary.TryGetExport(handle, "ggml_backend_init", out let initPtr) || initPtr == IntPtr.Zero {
+                throw InvalidOperationException(
+                    "Explicit ggml backend module '$fullPath' is not a compatible ggml backend plugin (missing required export 'ggml_backend_init'). Supply a backend module built from ggml-org/llama.cpp $EXPECTED_LLAMA_RELEASE (GGML_BACKEND_API_VERSION $EXPECTED_GGML_BACKEND_API_VERSION)."
+                )
+            }
+            if NativeLibrary.TryGetExport(handle, "ggml_backend_score", out let scorePtr) && scorePtr != IntPtr.Zero {
+                let scoreFn = Marshal.GetDelegateForFunctionPointer[GgmlBackendScoreCallback](scorePtr)
+                let score = scoreFn()
+                if score == 0 {
+                    throw InvalidOperationException(
+                        "Explicit ggml backend module '$fullPath' reported ggml_backend_score() == 0 (backend unsupported or no compatible device/driver available on this machine). Verify the GPU driver and matching ggml-org/llama.cpp $EXPECTED_LLAMA_RELEASE runtime libraries."
+                    )
+                }
+            }
+        } finally {
+            NativeLibrary.Free(handle)
+        }
+    }
+
+    internal func DiagnoseBackendLoadFailure(fullPath string) string {
+        var handle nint = IntPtr.Zero
+        try {
+            handle = NativeLibrary.Load(fullPath)
+        } catch (ex Exception) {
+            return ex.Message
+        }
+        try {
+            if !NativeLibrary.TryGetExport(handle, "ggml_backend_init", out let initPtr) || initPtr == IntPtr.Zero {
+                return "missing required export 'ggml_backend_init'"
+            }
+            let initFn = Marshal.GetDelegateForFunctionPointer[GgmlBackendInitCallback](initPtr)
+            let regPtr = initFn()
+            if regPtr == IntPtr.Zero {
+                return "ggml_backend_init() returned NULL (no compatible device or driver initialized)"
+            }
+            let apiVersion = Marshal.ReadInt32(regPtr)
+            if apiVersion != EXPECTED_GGML_BACKEND_API_VERSION {
+                return "incompatible ggml backend API version $apiVersion (expected $EXPECTED_GGML_BACKEND_API_VERSION for ggml-org/llama.cpp $EXPECTED_LLAMA_RELEASE)"
+            }
+            return "ggml_backend_load rejected the module despite API version $apiVersion"
+        } catch (ex Exception) {
+            return ex.Message
+        } finally {
+            NativeLibrary.Free(handle)
+        }
+    }
+
+    private func LoadValidatedSingleGgmlBackend(fullPath string) string {
+        if loadedExtraBackends.TryGetValue(fullPath, out let existingName) {
+            return existingName
+        }
+
+        ProbeBackendModuleBeforeLoad(fullPath)
+
+        let reg = TryLoadSingleGgmlBackend(fullPath)
+        if reg == IntPtr.Zero {
+            let reason = DiagnoseBackendLoadFailure(fullPath)
+            throw InvalidOperationException(
+                "Failed to register explicit ggml backend module '$fullPath': $reason. Supply a matching backend module from ggml-org/llama.cpp $EXPECTED_LLAMA_RELEASE."
+            )
+        }
+
+        let apiVersion = Marshal.ReadInt32(reg)
+        var regName = ""
+        try {
+            let namePtr = ggml_backend_reg_name(reg)
+            if namePtr != IntPtr.Zero {
+                regName = Marshal.PtrToStringUTF8(namePtr) ?? ""
+            }
+        } catch (Exception) { }
+        loadedExtraBackends[fullPath] = regName
+        LlamaLogDispatcher.EmitCiderDiagnostic(
+            CiderLogLevel.Info,
+            "Cider.Native",
+            "Loaded explicit ggml backend '$regName' (API v$apiVersion) from '$fullPath'",
+            nil,
+            true
+        )
+        return regName
     }
 
     private func TryLoadSingleGgmlBackend(modulePath string) nint {
@@ -638,8 +760,14 @@ public shared class LlamaCppInterop {
         }
     }
 
-    private func GetCurrentRid() string {
-        let arch = RuntimeInformation.ProcessArchitecture
+    internal func ResolveRid(
+        isOsx bool,
+        isLinux bool,
+        isWindows bool,
+        arch Architecture,
+        runtimeIdentifier string,
+        isMuslProcess bool
+    ) string {
         let archStr = switch arch {
             case Architecture.Arm64: "arm64"
             case Architecture.X64: "x64"
@@ -648,17 +776,49 @@ public shared class LlamaCppInterop {
         if archStr.Length == 0 {
             return ""
         }
-        if RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
+        if isOsx {
             return "osx-$archStr"
         }
-        if RuntimeInformation.IsOSPlatform(OSPlatform.Linux) {
+        if isLinux {
+            let ridLower = (runtimeIdentifier ?? "").Trim().ToLowerInvariant()
+            if isMuslProcess || ridLower.StartsWith("linux-musl") || ridLower.StartsWith("alpine") {
+                return "linux-musl-$archStr"
+            }
             return "linux-$archStr"
         }
-        if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) {
+        if isWindows {
             return "win-$archStr"
         }
         return ""
     }
+
+    internal func IsCurrentProcessMusl() bool {
+        if !RuntimeInformation.IsOSPlatform(OSPlatform.Linux) {
+            return false
+        }
+        let rid = (RuntimeInformation.RuntimeIdentifier ?? "").Trim().ToLowerInvariant()
+        if rid.StartsWith("linux-musl") || rid.StartsWith("alpine") {
+            return true
+        }
+        try {
+            if File.Exists("/proc/self/maps") {
+                let maps = File.ReadAllText("/proc/self/maps")
+                if maps.Contains("ld-musl-") || maps.Contains("libc.musl-") {
+                    return true
+                }
+            }
+        } catch (Exception) { }
+        return false
+    }
+
+    private func GetCurrentRid() string -> ResolveRid(
+        RuntimeInformation.IsOSPlatform(OSPlatform.OSX),
+        RuntimeInformation.IsOSPlatform(OSPlatform.Linux),
+        RuntimeInformation.IsOSPlatform(OSPlatform.Windows),
+        RuntimeInformation.ProcessArchitecture,
+        RuntimeInformation.RuntimeIdentifier,
+        IsCurrentProcessMusl()
+    )
 
     private func GetPlatformLlamaFileNames()[]string {
         if RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
@@ -772,9 +932,31 @@ public shared class LlamaCppInterop {
                     llama_backend_init()
                     backendInitialized = true
                 }
-                LoadExtraGgmlBackends(extraBackendPaths)
+                LoadExtraGgmlBackends(extraBackendPaths, explicitConfiguration)
             }
         )
+    }
+
+    // Explicitly validates and loads one or more external ggml backend modules or directories
+    // (such as a user-supplied CUDA module from ggml-org/llama.cpp b12110), returning the
+    // registered backend names.
+    public func LoadExplicitBackendModules(paths[]string, explicitConfiguration bool = false)[]string {
+        EnsureResolver()
+        let handle = TryLoadLlamaLibrary(explicitConfiguration, nil)
+        RequireLoadedHandle(handle, explicitConfiguration, nil)
+        LlamaLogDispatcher.ReconcileNativeHook(explicitConfiguration)
+        var loaded = []string{}
+        RunUnderSyncLockWithDeferredLogs(
+            () -> {
+                if !backendInitialized {
+                    LoadGgmlBackends(explicitConfiguration)
+                    llama_backend_init()
+                    backendInitialized = true
+                }
+                loaded = LoadExtraGgmlBackends(paths, explicitConfiguration)
+            }
+        )
+        return loaded
     }
 
     // Executes native init work under syncLock. Because LlamaLogDispatcher delivers all native log

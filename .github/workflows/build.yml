@@ -39,6 +39,12 @@ jobs:
         with:
           global-json-file: global.json
 
+      - name: Cache staged llama.cpp archives (including built linux-musl runtimes)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/cider-llama-runtimes/b12110
+          key: llama-runtimes-b12110-${{ runner.os }}-${{ hashFiles('build/stage-llama-runtimes.py') }}
+
       - name: Restore
         run: dotnet restore Cider.slnx
 
@@ -211,9 +217,94 @@ jobs:
           Write-Host "NativeAOT parity verified on $rid (Cider $version):"
           Write-Host $aotNorm
 
+  alpine-musl-smoke:
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: nuget-packages
+          path: ./nupkgs
+
+      - name: Smoke-test packed NuGet packages on stock Alpine (.NET 10) with zero apk add
+        run: |
+          docker run --rm \
+            -v "$PWD/nupkgs:/nupkgs:ro" \
+            mcr.microsoft.com/dotnet/sdk:10.0-alpine sh -eux -c '
+              pkg=$(ls /nupkgs/Cider.NET.*.nupkg | head -n 1)
+              ver=$(basename "$pkg" | sed -E "s/^Cider\.NET\.(.*)\.nupkg$/\1/")
+              echo "Testing Cider $ver on Alpine $(cat /etc/alpine-release)"
+
+              mkdir -p /work/app
+              cat > /work/app/NuGet.Config <<EOF
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="local" value="/nupkgs" />
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          EOF
+
+              cat > /work/app/AlpineSmoke.csproj <<EOF
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net10.0</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+              <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="Cider.NET" Version="$ver" />
+              <PackageReference Include="Cider.Native" Version="$ver" />
+              <PackageReference Include="Cider.Native.Runtime.linux-musl-x64" Version="$ver" />
+            </ItemGroup>
+          </Project>
+          EOF
+
+              cat > /work/app/Program.cs <<EOF
+          using System.Runtime.InteropServices;
+          using Cider;
+          using Cider.Native;
+
+          Console.WriteLine($"RID={RuntimeInformation.RuntimeIdentifier}");
+          LlamaRuntime.Initialize(explicitConfiguration: true);
+          var backends = LlamaRuntime.RegisteredBackends();
+          var devices = LlamaRuntime.Devices();
+          if (!LlamaCppInterop.IsLoaded || !backends.Any(b => b.Equals("CPU", StringComparison.OrdinalIgnoreCase)) || !devices.Any(d => d.Kind == LlamaDeviceKind.Cpu))
+          {
+              throw new InvalidOperationException($"Alpine native init failed: {LlamaRuntime.Describe()}");
+          }
+
+          using (var sampler = LlamaSampler.WithoutVocabulary(SamplingOptions.Greedy(), 4))
+          {
+              int tok = sampler.Sample(new[] { -1.0f, 0.2f, 2.5f, 0.1f }, null);
+              if (tok != 2) throw new InvalidOperationException($"Unexpected token {tok}");
+          }
+
+          var det = new DeterministicLogitBackend();
+          det.SetQuestionLogits("route", new Dictionary<string, double> { ["billing"] = 2.5, ["tech"] = -0.5 });
+          var client = new DecisionClient(det, "alpine-smoke", explicitConfiguration: true);
+          var req = DecisionRequest.Create(
+              "alpine-smoke",
+              "Duplicate charge on invoice #42.",
+              new NamedQuestion("route", Question.Choice("Route ticket.", new ChoiceOption("billing", "Billing"), new ChoiceOption("tech", "Tech"))));
+          var resp = client.Decide(req);
+          var choice = resp.GetAnswer("route")?.SelectedChoice;
+          if (choice != "billing") throw new InvalidOperationException($"Unexpected choice: {choice}");
+          Console.WriteLine($"ALPINE_OK backends={string.Join(",", backends)} choice={choice}");
+          EOF
+
+              dotnet run --project /work/app/AlpineSmoke.csproj -c Release --nologo
+
+              dotnet tool install Cider.Server --version "$ver" --tool-path /work/tool --configfile /work/app/NuGet.Config
+              /work/tool/cider-server --self-test --backend llamacpp
+            '
+
   publish-verify:
-    needs: [build, server-native-smoke, native-aot-smoke]
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' && needs.server-native-smoke.result == 'success' && needs.native-aot-smoke.result == 'success' }}
+    needs: [build, server-native-smoke, native-aot-smoke, alpine-musl-smoke]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' && needs.server-native-smoke.result == 'success' && needs.native-aot-smoke.result == 'success' && needs.alpine-musl-smoke.result == 'success' }}
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.verify.outputs.version }}
@@ -293,12 +384,12 @@ jobs:
         with:
           user: david-obando
 
-      - name: Push the six RID native runtime packages to NuGet
+      - name: Push the eight RID native runtime packages to NuGet
         env:
           NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
         run: python3 build/release-publish.py nuget-push --group runtime --nupkgs ./nupkgs
 
-      - name: Wait until the six RID native runtime packages are on NuGet
+      - name: Wait until the eight RID native runtime packages are on NuGet
         run: python3 build/check-rid-packages.py --packages ./nupkgs --wait-minutes 30
 
   publish-nuget-sdk:
@@ -326,7 +417,7 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Check that the six RID native runtime packages are on NuGet
+      - name: Check that the eight RID native runtime packages are on NuGet
         run: python3 build/check-rid-packages.py --packages ./nupkgs
 
       - name: Get a short-lived nuget.org API key (trusted publishing)

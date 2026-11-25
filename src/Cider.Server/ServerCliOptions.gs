@@ -3,6 +3,7 @@ package Cider.Server
 import Cider
 import Cider.Native
 import System
+import System.Collections.Generic
 import System.Globalization
 import System.IO
 import System.Text
@@ -33,6 +34,7 @@ public class ServerCliOptions {
     public var GpuLayers int32 = -1
     public var LlamaBackend string = "auto"
     public var LlamaDevice string? = nil
+    public var LlamaBackendPaths List[string] = List[string]()
     public var RequireGpu bool = false
     public var ListDevices bool = false
     public var Policy PromptPolicy = PromptPolicy.PromptStructureV1
@@ -176,6 +178,7 @@ public class ServerCliOptions {
         deviceOptions.RequireGpu = RequireGpu
         deviceOptions.ExplicitConfiguration = ExplicitConfig
         deviceOptions.Logger = logger
+        deviceOptions.ExtraBackendPaths = LlamaBackendPaths.ToArray()
         return deviceOptions
     }
 
@@ -223,6 +226,14 @@ public class ServerCliOptions {
                 SystemOneHttpBackend.ResolveConfiguredEndpoint(UpstreamUrl, true)
             }
         }
+        for backendPath in LlamaBackendPaths {
+            if !Path.IsPathFullyQualified(backendPath) {
+                throw ArgumentException(
+                    "--explicit-config requires absolute paths for --llama-backend-path (got '$backendPath').",
+                    "llamaBackendPath"
+                )
+            }
+        }
         if BackendKind == "llamacpp" && !SelfTest && !ListDevices {
             let explicitCpu = (LlamaBackend == "cpu" && LlamaDevice == nil) ||
                 (GpuLayers == 0 && LlamaBackend == "auto" && LlamaDevice == nil)
@@ -244,6 +255,11 @@ public class ServerCliOptions {
         if hasExplicitThreads && !(backend is LlamaCppBackend) && !(SelfTest && BackendKind == "llamacpp") {
             throw NotSupportedException(
                 "Backend '${backend.Name()}' does not support --threads or --threads-batch (requires --backend llamacpp)"
+            )
+        }
+        if LlamaBackendPaths.Count > 0 && !(backend is LlamaCppBackend) && !(SelfTest && BackendKind == "llamacpp") {
+            throw NotSupportedException(
+                "Backend '${backend.Name()}' does not support --llama-backend-path (requires --backend llamacpp)"
             )
         }
     }
@@ -335,6 +351,12 @@ public class ServerCliOptions {
                     i = i + 2
                 } else if arg == "--llama-device" && i + 1 < args.Length {
                     opts.LlamaDevice = args[i + 1].Trim()
+                    i = i + 2
+                } else if arg == "--llama-backend-path" {
+                    if i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]) {
+                        throw ArgumentException("Missing or empty value for --llama-backend-path", "llamaBackendPath")
+                    }
+                    opts.LlamaBackendPaths.Add(args[i + 1].Trim())
                     i = i + 2
                 } else if arg == "--require-gpu" {
                     opts.RequireGpu = true
@@ -546,6 +568,8 @@ llama.cpp backend options:
   --gpu-layers N                   GPU layers to offload (-1 = all, 0 = CPU only; default: -1)
   --llama-backend NAME             auto | cpu | vulkan | cuda | metal (default: auto)
   --llama-device DEVICES           Comma-separated ggml device names (e.g. Vulkan1)
+  --llama-backend-path PATH        Explicit path to an external ggml backend module or directory
+                                   (repeatable; e.g. /path/to/libggml-cuda.so from llama.cpp b12110)
   --require-gpu                    Fail instead of falling back to CPU
   --list-devices                   Print registered ggml backends/devices and exit
   --context-pool-size N            Independent llama_context slots sharing one model (alias: --concurrency; default: 1)

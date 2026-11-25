@@ -6,9 +6,11 @@
   <PropertyGroup>
     <_CiderHostRuntimeRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</_CiderHostRuntimeRid>
     <_CiderHostRuntimeRid Condition="'$(_CiderHostRuntimeRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</_CiderHostRuntimeRid>
+    <_CiderHostRuntimeRid Condition="$(_CiderHostRuntimeRid.StartsWith('alpine')) and $(_CiderHostRuntimeRid.EndsWith('-x64'))">linux-musl-x64</_CiderHostRuntimeRid>
+    <_CiderHostRuntimeRid Condition="$(_CiderHostRuntimeRid.StartsWith('alpine')) and $(_CiderHostRuntimeRid.EndsWith('-arm64'))">linux-musl-arm64</_CiderHostRuntimeRid>
     <_CiderHostRuntimeRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\out\host-llama-runtimes\$(MSBuildProjectName)'))</_CiderHostRuntimeRoot>
     <_CiderHostRuntimeDir>$(_CiderHostRuntimeRoot)/$(_CiderHostRuntimeRid)</_CiderHostRuntimeDir>
-    <_CiderHostRuntimeSupportedRid>$([System.String]::Copy(';linux-x64;linux-arm64;win-x64;win-arm64;osx-x64;osx-arm64;').Contains(';$(_CiderHostRuntimeRid);'))</_CiderHostRuntimeSupportedRid>
+    <_CiderHostRuntimeSupportedRid>$([System.String]::Copy(';linux-x64;linux-arm64;linux-musl-x64;linux-musl-arm64;win-x64;win-arm64;osx-x64;osx-arm64;').Contains(';$(_CiderHostRuntimeRid);'))</_CiderHostRuntimeSupportedRid>
   </PropertyGroup>
 
   <Target Name="CiderStageHostNativeRuntime"
