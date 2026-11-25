@@ -439,26 +439,8 @@ public class DecisionClient {
         }
         if backend is IPromptLayoutProvider provider {
             if let detected = provider.DetectedPromptLayout {
-                let clonedOpts = DecisionOptions()
-                clonedOpts.ChoiceTemperature = request.Options.ChoiceTemperature
-                clonedOpts.ScoreTemperature = request.Options.ScoreTemperature
-                clonedOpts.NoulTemperature = request.Options.NoulTemperature
-                clonedOpts.ChoiceLabelBiases = request.Options.ChoiceLabelBiases
-                clonedOpts.ScoreLabelBiases = request.Options.ScoreLabelBiases
-                clonedOpts.NoulLogitBias = request.Options.NoulLogitBias
-                clonedOpts.MinLabelMass = request.Options.MinLabelMass
-                clonedOpts.Permutations = request.Options.Permutations
-                clonedOpts.Policy = request.Options.Policy
+                let clonedOpts = request.Options.Clone()
                 clonedOpts.Layout = detected
-                clonedOpts.NoulMode = request.Options.NoulMode
-                clonedOpts.IncludeRawLogits = request.Options.IncludeRawLogits
-                clonedOpts.FenceNonce = request.Options.FenceNonce
-                clonedOpts.Timeout = request.Options.Timeout
-                clonedOpts.Deadline = request.Options.Deadline
-                clonedOpts.StateTruncation = request.Options.StateTruncation
-                clonedOpts.StateTruncationHeadRatio = request.Options.StateTruncationHeadRatio
-                clonedOpts.StateTruncationMarker = request.Options.StateTruncationMarker
-                clonedOpts.MaxContextTokens = request.Options.MaxContextTokens
 
                 let copy = DecisionRequest()
                 copy.Model = request.Model

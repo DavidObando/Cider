@@ -1184,9 +1184,9 @@ public class SystemOneHttpBackend : ILogitBackend {
                 sb.Append(",\"policy\":")
                 sb.Append(CanonicalJson.EscapeString(policyWire))
             }
-            if let layout = opts.Layout {
+            if let layoutWire = opts.LayoutName && layoutWire.Length > 0 {
                 sb.Append(",\"layout\":")
-                sb.Append(CanonicalJson.EscapeString(layout.Name))
+                sb.Append(CanonicalJson.EscapeString(layoutWire))
             }
             if let fn = opts.FenceNonce {
                 let wireNonce = if fn.Length == 0 {

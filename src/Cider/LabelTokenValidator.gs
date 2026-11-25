@@ -3,6 +3,7 @@ package Cider
 import System
 import System.Collections.Generic
 import System.Text
+import System.Threading
 
 // Validates that candidate answer labels encode to exactly one distinct vocabulary token at
 // the active assistant prefill readout boundary without splitting, merging, or colliding.
@@ -186,8 +187,10 @@ public shared class LabelTokenValidator {
         vocabSize int32 = 0,
         layoutName string = "",
         modelName string = "",
-        prefillDisplay string = ""
+        prefillDisplay string = "",
+        cancellationToken CancellationToken = default(CancellationToken)
     )[]int32 {
+        cancellationToken.ThrowIfCancellationRequested()
         let effectivePrefill = if prefillDisplay.Length > 0 {
             prefillDisplay
         } else {
@@ -202,6 +205,7 @@ public shared class LabelTokenValidator {
         let resolvedIds = [labels.Length]int32
         let seenTokenToLabel = map[int32, string]{}
         for i in 0 ... labels.Length {
+            cancellationToken.ThrowIfCancellationRequested()
             let labelStr = labels[i].LabelToken
             let tokenId = ValidateSingleLabelAtBoundary(
                 boundaryPrefix,

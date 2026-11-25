@@ -5,6 +5,7 @@ import Cider.Native
 import System
 import System.IO
 import System.Text
+import System.Threading
 import Xunit
 import Xunit.Abstractions
 
@@ -271,5 +272,17 @@ public class LlamaNonQwenLayoutIntegrationTests {
             client.ValidateLabels(plainReq)
         }
         Assert.Equal(cacheBefore, backend.BoundaryLabelCacheCount)
+
+        // 9. Oversized boundaryPrefix (> 256 chars) bypasses cache in ResolveLabelTokenIdAtBoundary,
+        //    and ValidateBranchLabels honours CancellationToken.
+        let longBoundary = String('x', 300) + layout.ChoicePrefill
+        let _ = backend.ResolveLabelTokenIdAtBoundary(longBoundary, "A", layout.Name, layout.ChoicePrefill)
+        Assert.Equal(cacheBefore, backend.BoundaryLabelCacheCount)
+
+        using let cancelledCts = CancellationTokenSource()
+        cancelledCts.Cancel()
+        Assert.Throws[OperationCanceledException](
+            () -> backend.ValidateBranchLabels(planned.Branches[0], layout.Name, nil, cancelledCts.Token)
+        )
     }
 }

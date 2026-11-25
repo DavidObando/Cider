@@ -155,7 +155,7 @@ public class ServerCliOptions {
     public func ApplyToDecisionOptions(options DecisionOptions) {
         options.Policy = Policy
         if let layoutName = PromptLayoutName && !string.IsNullOrWhiteSpace(layoutName) {
-            options.Layout = PromptLayoutRegistry.Get(layoutName)
+            options.LayoutName = layoutName
         }
         if let fn = FenceNonce {
             options.FenceNonce = fn
@@ -390,8 +390,8 @@ public class ServerCliOptions {
                     let rawLayout = args[i + 1].Trim()
                     if rawLayout.Equals("auto", StringComparison.OrdinalIgnoreCase) {
                         opts.PromptLayoutName = nil
-                    } else if let matched = PromptLayoutRegistry.TryGet(rawLayout) {
-                        opts.PromptLayoutName = matched.Name
+                    } else if PromptLayoutRegistry.TryGet(rawLayout) != nil {
+                        opts.PromptLayoutName = rawLayout
                     } else {
                         let supported = String.Join(", ", PromptLayoutRegistry.BuiltInNames)
                         throw ArgumentException(

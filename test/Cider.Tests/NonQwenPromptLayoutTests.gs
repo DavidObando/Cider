@@ -797,6 +797,157 @@ public class NonQwenPromptLayoutTests {
     }
 
     @Fact
+    public func CustomRegistryAlias_PreservedAcrossCli_OptionsClone_And_HttpTransport() {
+        let internalLayout = PromptLayout(
+            name: "internal-v1",
+            supportsSystemRole: true,
+            systemPrefix: "<<S>>\n",
+            systemSuffix: "\n<</S>>\n",
+            userPrefix: "<<U>>\n",
+            userSuffix: "\n<</U>>\n",
+            assistantPrefix: "<<A>>\n",
+            controlTokens: []string{"<<S>>", "<</S>>", "<<U>>", "<</U>>", "<<A>>"}
+        )
+        PromptLayoutRegistry.Register("deployed-alias-v1", internalLayout)
+        try {
+            // 1. CLI --layout deployed-alias-v1 preserves the registered alias key and ApplyToDecisionOptions succeeds
+            let cli = ServerCliOptions.Parse([]string{"--layout", "deployed-alias-v1"})
+            Assert.Equal("deployed-alias-v1", cli.PromptLayoutName)
+            let opts = DecisionOptions()
+            cli.ApplyToDecisionOptions(opts)
+            Assert.Equal("internal-v1", opts.Layout?.Name)
+            Assert.Equal("deployed-alias-v1", opts.LayoutName)
+
+            // 2. DecisionOptions.Clone() preserves every field including registered alias key and clones bias arrays
+            opts.ChoiceTemperature = 0.75
+            opts.ScoreTemperature = 1.25
+            opts.NoulTemperature = 0.9
+            opts.ChoiceLabelBiases = []float64{0.1, -0.2}
+            opts.ScoreLabelBiases = []float64{0.3, 0.4}
+            opts.NoulLogitBias = 0.15
+            opts.MinLabelMass = 0.25
+            opts.Permutations = 2
+            opts.Policy = PromptPolicy.StateFirstV1
+            opts.NoulMode = NoulScoringMode.RatingTokens1To9
+            opts.IncludeRawLogits = true
+            opts.FenceNonce = "0123456789abcdef"
+            opts.Timeout = TimeSpan.FromSeconds(5.0)
+            opts.Deadline = DateTimeOffset.UtcNow.AddMinutes(1.0)
+            opts.StateTruncation = StateTruncationPolicy.KeepHeadAndTail
+            opts.StateTruncationHeadRatio = 0.6
+            opts.StateTruncationMarker = "<cut>"
+            opts.MaxContextTokens = 1024
+
+            let cloned = opts.Clone()
+            Assert.Equal(opts.ChoiceTemperature, cloned.ChoiceTemperature)
+            Assert.Equal(opts.ScoreTemperature, cloned.ScoreTemperature)
+            Assert.Equal(opts.NoulTemperature, cloned.NoulTemperature)
+            Assert.Equal(opts.NoulLogitBias, cloned.NoulLogitBias)
+            Assert.Equal(opts.MinLabelMass, cloned.MinLabelMass)
+            Assert.Equal(opts.Permutations, cloned.Permutations)
+            Assert.Equal(opts.Policy, cloned.Policy)
+            Assert.Equal(opts.Layout, cloned.Layout)
+            Assert.Equal("deployed-alias-v1", cloned.LayoutName)
+            Assert.Equal(opts.NoulMode, cloned.NoulMode)
+            Assert.Equal(opts.IncludeRawLogits, cloned.IncludeRawLogits)
+            Assert.Equal(opts.FenceNonce, cloned.FenceNonce)
+            Assert.Equal(opts.Timeout, cloned.Timeout)
+            Assert.Equal(opts.Deadline, cloned.Deadline)
+            Assert.Equal(opts.StateTruncation, cloned.StateTruncation)
+            Assert.Equal(opts.StateTruncationHeadRatio, cloned.StateTruncationHeadRatio)
+            Assert.Equal(opts.StateTruncationMarker, cloned.StateTruncationMarker)
+            Assert.Equal(opts.MaxContextTokens, cloned.MaxContextTokens)
+            // Mutating cloned bias arrays must not affect original
+            cloned.ChoiceLabelBiases[0] = 9.9
+            Assert.Equal(0.1, opts.ChoiceLabelBiases[0])
+
+            // 3. SystemOneHttpBackend serializes the registered alias key ("deployed-alias-v1"), not "internal-v1"
+            let req = DecisionRequest.Create(
+                "test-model",
+                "Invoice #7",
+                NamedQuestion("q", Question.ChoiceFromKeys("Route ticket.", "billing", "tech"))
+            )
+            req.Options.LayoutName = "deployed-alias-v1"
+            let wireJson = SystemOneHttpBackend.SerializeSystemOneRequest(req)
+            Assert.Contains("\"layout\":\"deployed-alias-v1\"", wireJson)
+            Assert.DoesNotContain("\"layout\":\"internal-v1\"", wireJson)
+
+            // 4. Server accepts the wire payload with the alias key (HTTP 200) and renders the custom layout
+            let det = DeterministicLogitBackend()
+            let client = DecisionClient(det, "test-model")
+            using let server = SystemOneServer(client, "test-model")
+            let (status, _, _) = server.HandleRawRequest("POST", "/v1/systemone", nil, wireJson)
+            Assert.Equal(200, status)
+            Assert.StartsWith("<<S>>\n", det.LastPlannedBatch!!.SharedPrefix)
+        } finally {
+            Assert.True(PromptLayoutRegistry.Unregister("deployed-alias-v1"))
+        }
+    }
+
+    @Fact
+    public func BoundaryPrefix_PreservesLeadingWhitespaceVerbatim_AndMatchesFormatQuestionSuffix() {
+        let allLayouts = []PromptLayout{
+            PromptLayout.ChatML,
+            PromptLayout.Llama3,
+            PromptLayout.Gemma,
+            PromptLayout.Phi3,
+            PromptLayout.Mistral,
+            PromptLayout(
+                name: "leading-ws",
+                userSuffix: " \n### ",
+                assistantPrefix: "Answer:\n",
+                controlTokens: []string{"###", "Answer:"}
+            )
+        }
+        for layout in allLayouts {
+            let prefill = layout.ChoicePrefill
+            let suffix = layout.FormatQuestionSuffix("Question body", prefill)
+            let boundary = layout.GetReadoutBoundaryPrefix(prefill)
+            Assert.Equal(layout.UserSuffix + layout.AssistantPrefix + prefill, boundary)
+            Assert.EndsWith(boundary, suffix)
+        }
+        // Explicitly verify Mistral preserves the leading space before [/INST]
+        Assert.Equal(" [/INST]{\"answer\": \"", PromptLayout.Mistral.GetReadoutBoundaryPrefix("{\"answer\": \""))
+    }
+
+    @Fact
+    public func LabelValidation_ChecksCancellationBetweenCandidateLabels() {
+        using let cts = CancellationTokenSource()
+        var tokenizeCalls = 0
+        let labels = []LabelBinding{LabelBinding("A", "a"), LabelBinding("B", "b"), LabelBinding("C", "c")}
+
+        Assert.Throws[OperationCanceledException](
+            () -> LabelTokenValidator.ValidateBranchLabels(
+                "{\"answer\": \"",
+                labels,
+                text -> {
+                    tokenizeCalls = tokenizeCalls + 1
+                    if text.EndsWith("A", StringComparison.Ordinal) {
+                        cts.Cancel()
+                        return []int32{1, 2, 10}
+                    }
+                    return []int32{1, 2}
+                },
+                nil,
+                100,
+                "llama3",
+                "test",
+                "{\"answer\": \"",
+                cts.Token
+            )
+        )
+        // Stopped immediately after validating "A" (1 base call + 1 "A" call), never tokenized "B" or "C"
+        Assert.Equal(2, tokenizeCalls)
+
+        // Pre-cancelled token throws immediately in GgufTokenizer.ValidateBranchLabels
+        let tok = GgufTokenizer([]string{"A", "B"})
+        let br = PlannedQuestionBranch()
+        br.QuestionSuffix = "Q"
+        br.Labels = labels
+        Assert.Throws[OperationCanceledException](() -> tok.ValidateBranchLabels(br, "custom", "toy", cts.Token))
+    }
+
+    @Fact
     public func DecisionClient_AutoSelectsBackendDetectedPromptLayout_WithoutMutatingRequestOptions() {
         let fakeBackend = LayoutAwareFakeBackend(PromptLayout.Phi3)
         let client = DecisionClient(fakeBackend, "phi3-test")

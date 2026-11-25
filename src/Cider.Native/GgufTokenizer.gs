@@ -4,6 +4,7 @@ import Cider
 import System
 import System.Collections.Generic
 import System.Text
+import System.Threading
 
 // GPT-2 / Qwen byte-level BPE tokenizer initialized from GGUF vocabulary and merge tables.
 public class GgufTokenizer {
@@ -340,8 +341,10 @@ public class GgufTokenizer {
     public func ValidateBranchLabels(
         branch PlannedQuestionBranch,
         layoutName string = "",
-        modelName string = ""
+        modelName string = "",
+        cancellationToken CancellationToken = default(CancellationToken)
     )[]int32 {
+        cancellationToken.ThrowIfCancellationRequested()
         let compactBoundary = if branch.BoundaryPrefix.Length > 0 {
             branch.BoundaryPrefix
         } else {
@@ -350,6 +353,7 @@ public class GgufTokenizer {
         var activeBoundary = compactBoundary
         if branch.QuestionSuffix.Length > 0 {
             let suffixTokens = Encode(branch.QuestionSuffix, true)
+            cancellationToken.ThrowIfCancellationRequested()
             if compactBoundary.Length > 0 && branch.QuestionSuffix.EndsWith(compactBoundary, StringComparison.Ordinal) {
                 let compactTokens = Encode(compactBoundary, true)
                 if LabelTokenValidator.IsCompactBoundaryProvenEquivalent(
@@ -369,6 +373,7 @@ public class GgufTokenizer {
         }
         // Confirm each candidate exists in the vocabulary before boundary tokenization (guards unknown fallback).
         for i in 0 ... branch.Labels.Length {
+            cancellationToken.ThrowIfCancellationRequested()
             let _ = ResolveSingleTokenLabel(branch.Labels[i].LabelToken)
         }
         return LabelTokenValidator.ValidateBranchLabels(
@@ -379,7 +384,8 @@ public class GgufTokenizer {
             VocabSize,
             layoutName,
             modelName,
-            branch.AssistantPrefill
+            branch.AssistantPrefill,
+            cancellationToken
         )
     }
 

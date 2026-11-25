@@ -1593,8 +1593,8 @@ public class SystemOneServer : IDisposable {
                 }
                 if rawLayout.Equals("auto", StringComparison.OrdinalIgnoreCase) {
                     opts.Layout = nil
-                } else if let foundLayout = PromptLayoutRegistry.TryGet(rawLayout) {
-                    opts.Layout = foundLayout
+                } else if PromptLayoutRegistry.TryGet(rawLayout) != nil {
+                    opts.LayoutName = rawLayout
                 } else {
                     let supported = String.Join(", ", PromptLayoutRegistry.BuiltInNames)
                     return 422,
@@ -2036,29 +2036,10 @@ public class SystemOneServer : IDisposable {
         }
 
         private func CloneOptions(src DecisionOptions?) DecisionOptions {
-            let dst = DecisionOptions()
             if let s = src {
-                dst.ChoiceTemperature = s.ChoiceTemperature
-                dst.ScoreTemperature = s.ScoreTemperature
-                dst.NoulTemperature = s.NoulTemperature
-                dst.ChoiceLabelBiases = s.ChoiceLabelBiases
-                dst.ScoreLabelBiases = s.ScoreLabelBiases
-                dst.NoulLogitBias = s.NoulLogitBias
-                dst.MinLabelMass = s.MinLabelMass
-                dst.Permutations = s.Permutations
-                dst.Policy = s.Policy
-                dst.Layout = s.Layout
-                dst.NoulMode = s.NoulMode
-                dst.IncludeRawLogits = s.IncludeRawLogits
-                dst.FenceNonce = s.FenceNonce
-                dst.Timeout = s.Timeout
-                dst.Deadline = s.Deadline
-                dst.StateTruncation = s.StateTruncation
-                dst.StateTruncationHeadRatio = s.StateTruncationHeadRatio
-                dst.StateTruncationMarker = s.StateTruncationMarker
-                dst.MaxContextTokens = s.MaxContextTokens
+                return s.Clone()
             }
-            return dst
+            return DecisionOptions()
         }
     }
 }

@@ -86,9 +86,9 @@ public class PromptLayout {
     }
 
     // Returns the compact readout boundary context immediately preceding the answer label token.
+    // Preserves UserSuffix + AssistantPrefix verbatim so the returned string is always an exact suffix of FormatQuestionSuffix.
     public func GetReadoutBoundaryPrefix(assistantPrefill string) string {
-        let transition = (UserSuffix + AssistantPrefix).TrimStart()
-        return transition + assistantPrefill
+        return UserSuffix + AssistantPrefix + assistantPrefill
     }
 
     // Returns the assistant prefill string for a given Question and NoulScoringMode.

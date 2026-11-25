@@ -714,6 +714,7 @@ IDisposable {
     public func (ILogitBackend) Name() string -> Name()
 
     private const MaxBoundaryLabelCacheEntries int32 = 4096
+    private const MaxCachedBoundaryPrefixChars int32 = 256
 
     private func DetectPromptLayoutFromLoadedModel(tmpl string?, arch string) PromptLayout? {
         return LlamaCppBackend.ResolvePromptLayoutFromModel(
@@ -865,8 +866,13 @@ IDisposable {
             )
         }
 
-        let cacheKey = boundaryPrefix + "\u0000" + labelToken
-        if boundaryLabelTokenCache.TryGetValue(cacheKey, out let cachedId) {
+        let canCache = boundaryPrefix.Length <= MaxCachedBoundaryPrefixChars
+        let cacheKey = if canCache {
+            boundaryPrefix + "\u0000" + labelToken
+        } else {
+            ""
+        }
+        if canCache && boundaryLabelTokenCache.TryGetValue(cacheKey, out let cachedId) {
             return cachedId
         }
 
@@ -886,20 +892,24 @@ IDisposable {
             modelName,
             prefillDisplay
         )
-        CacheBoundaryLabelTokenId(cacheKey, resolvedId)
+        if canCache {
+            CacheBoundaryLabelTokenId(cacheKey, resolvedId)
+        }
         return resolvedId
     }
 
     // Validates that every candidate label on branch encodes to a single pairwise-distinct vocabulary token
     // at the branch's readout boundary, returning the exact readout token IDs.
-    // Uses the bounded compact boundary cache only when BoundaryPrefix is proven token-equivalent to the
-    // trailing tokens of QuestionSuffix (anchored by a native control/EOG token); otherwise validates
-    // directly against the full QuestionSuffix without caching request-specific suffixes.
+    // Uses the bounded compact boundary cache only when BoundaryPrefix is compact (<= 256 chars) and proven
+    // token-equivalent to the trailing tokens of QuestionSuffix (anchored by a native control/EOG token);
+    // otherwise validates directly against the full QuestionSuffix without caching request-specific suffixes.
     public func ValidateBranchLabels(
         branch PlannedQuestionBranch,
         layoutName string = "",
-        preTokenizedSuffix[]?int32 = nil
+        preTokenizedSuffix[]?int32 = nil,
+        cancellationToken CancellationToken = default(CancellationToken)
     )[]int32 {
+        cancellationToken.ThrowIfCancellationRequested()
         EnsureNotDisposed()
         let compactBoundary = if branch.BoundaryPrefix.Length > 0 {
             branch.BoundaryPrefix
@@ -923,14 +933,20 @@ IDisposable {
         } else {
             []int32{}
         }
+        cancellationToken.ThrowIfCancellationRequested()
 
         var useCompactCache = false
         var activeBoundary = compactBoundary
         var activeBaseTokens[]?int32 = nil
 
         if hasFullSuffix {
-            if compactBoundary.Length > 0 && branch.QuestionSuffix.EndsWith(compactBoundary, StringComparison.Ordinal) {
+            if compactBoundary.Length > 0 &&
+                compactBoundary.Length <= MaxCachedBoundaryPrefixChars &&
+                branch
+                .QuestionSuffix
+                .EndsWith(compactBoundary, StringComparison.Ordinal) {
                 let compactTokens = Tokenize(compactBoundary, false, true)
+                cancellationToken.ThrowIfCancellationRequested()
                 if LabelTokenValidator.IsCompactBoundaryProvenEquivalent(
                     branch.QuestionSuffix,
                     compactBoundary,
@@ -952,7 +968,7 @@ IDisposable {
                 activeBaseTokens = suffixTokens
             }
         } else {
-            useCompactCache = compactBoundary.Length > 0
+            useCompactCache = compactBoundary.Length > 0 && compactBoundary.Length <= MaxCachedBoundaryPrefixChars
             activeBoundary = compactBoundary
         }
 
@@ -961,6 +977,7 @@ IDisposable {
         let seenTokenToLabel = map[int32, string]{}
 
         for i in 0 ... labelCount {
+            cancellationToken.ThrowIfCancellationRequested()
             let labelStr = branch.Labels[i].LabelToken
             var tokenId = -1
             if useCompactCache {
@@ -993,7 +1010,17 @@ IDisposable {
                     CacheBoundaryLabelTokenId(cacheKey, tokenId)
                 }
             } else {
-                let baseTokens = activeBaseTokens ?? []int32{}
+                let baseTokens = if let existingBase = activeBaseTokens {
+                    existingBase
+                } else {
+                    let computed = if activeBoundary.Length > 0 {
+                        Tokenize(activeBoundary, false, true)
+                    } else {
+                        []int32{}
+                    }
+                    activeBaseTokens = computed
+                    computed
+                }
                 tokenId = LabelTokenValidator.ValidateSingleLabelAtBoundary(
                     activeBoundary,
                     labelStr,
@@ -1146,7 +1173,7 @@ IDisposable {
             let branch = batch.Branches[b]
             let sTok = Tokenize(branch.QuestionSuffix, false, true)
             branchSuffixTokens[b] = sTok
-            branchLabelTokenIds[b] = ValidateBranchLabels(branch, batch.LayoutName, sTok)
+            branchLabelTokenIds[b] = ValidateBranchLabels(branch, batch.LayoutName, sTok, cancellationToken)
             let total = prefixLen + sTok.Length
             if total > maxTotalTokens {
                 maxTotalTokens = total

@@ -366,7 +366,7 @@ IDisposable {
 
             cancellationToken.ThrowIfCancellationRequested()
 
-            let candidateIds = tokenizer.ValidateBranchLabels(branch, batch.LayoutName, ModelVersion)
+            let candidateIds = tokenizer.ValidateBranchLabels(branch, batch.LayoutName, ModelVersion, cancellationToken)
 
             let labelLogits = SelectiveLmHead.ComputeCandidateLogits(
                 outputWeightBytes,

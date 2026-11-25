@@ -1387,13 +1387,13 @@ public shared class LlamaCppInterop {
         let sysContentPtr = Marshal.StringToCoTaskMemUTF8(systemContent)
         let usrRolePtr = Marshal.StringToCoTaskMemUTF8("user")
         let usrContentPtr = Marshal.StringToCoTaskMemUTF8(userContent)
-        let msgArrayPtr = Marshal.AllocHGlobal(IntPtr.Size * 4)
+        let messages = []LlamaChatMessage{
+            LlamaChatMessage{role: sysRolePtr, content: sysContentPtr},
+            LlamaChatMessage{role: usrRolePtr, content: usrContentPtr}
+        }
+        let msgHandle = GCHandle.Alloc(messages, GCHandleType.Pinned)
         try {
-            Marshal.WriteIntPtr(msgArrayPtr, 0, sysRolePtr)
-            Marshal.WriteIntPtr(msgArrayPtr, IntPtr.Size, sysContentPtr)
-            Marshal.WriteIntPtr(msgArrayPtr, IntPtr.Size * 2, usrRolePtr)
-            Marshal.WriteIntPtr(msgArrayPtr, IntPtr.Size * 3, usrContentPtr)
-
+            let msgArrayPtr = msgHandle.AddrOfPinnedObject()
             let needed = llama_chat_apply_template(tmplPtr, msgArrayPtr, nuint(2), true, IntPtr.Zero, 0)
             if needed <= 0 || needed > 1048576 {
                 return nil
@@ -1412,7 +1412,7 @@ public shared class LlamaCppInterop {
         } catch (EntryPointNotFoundException) {
             return nil
         } finally {
-            Marshal.FreeHGlobal(msgArrayPtr)
+            msgHandle.Free()
             Marshal.FreeCoTaskMem(usrContentPtr)
             Marshal.FreeCoTaskMem(usrRolePtr)
             Marshal.FreeCoTaskMem(sysContentPtr)

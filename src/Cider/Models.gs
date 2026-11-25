@@ -138,9 +138,8 @@ public class DecisionOptions {
     public var MinLabelMass float64 = 0.10
     public var Permutations int32 = 1
     public var Policy PromptPolicy = PromptPolicy.PromptStructureV1
-    // Optional model-family prompt layout (e.g. PromptLayout.Llama3, PromptLayout.Gemma, or custom).
-    // When nil, backends implementing IPromptLayoutProvider use their detected layout, else PromptLayout.ChatML.
-    public var Layout PromptLayout? = nil
+    private var layout PromptLayout? = nil
+    private var explicitLayoutKey string? = nil
     public var NoulMode NoulScoringMode = NoulScoringMode.BinaryLabels
     public var IncludeRawLogits bool = false
     public var FenceNonce string? = nil
@@ -157,21 +156,73 @@ public class DecisionOptions {
     // Optional caller-specified context window ceiling in tokens (takes the smaller of this and the backend's window).
     public var MaxContextTokens int32? = nil
 
+    // Optional model-family prompt layout (e.g. PromptLayout.Llama3, PromptLayout.Gemma, or custom).
+    // When nil, backends implementing IPromptLayoutProvider use their detected layout, else PromptLayout.ChatML.
+    public prop Layout PromptLayout? {
+        get -> layout
+        set {
+            layout = value
+            explicitLayoutKey = nil
+        }
+    }
+
     // Convenience accessor to get or set Layout by registered name (setting nil/empty or "auto" clears Layout).
+    // Preserves the exact registered key/alias used to resolve Layout for CLI and HTTP wire transport.
     public prop LayoutName string? {
-        get -> Layout?.Name
+        get -> explicitLayoutKey ?? layout?.Name
         set {
             if let raw = value && !string.IsNullOrWhiteSpace(raw) {
                 let trimmed = raw.Trim()
                 if trimmed.Equals("auto", StringComparison.OrdinalIgnoreCase) {
-                    Layout = nil
+                    layout = nil
+                    explicitLayoutKey = nil
                 } else {
-                    Layout = PromptLayoutRegistry.Get(trimmed)
+                    layout = PromptLayoutRegistry.Get(trimmed)
+                    explicitLayoutKey = trimmed
                 }
             } else {
-                Layout = nil
+                layout = nil
+                explicitLayoutKey = nil
             }
         }
+    }
+
+    // Returns a copy of this DecisionOptions instance preserving every configuration field and registered layout key.
+    public func Clone() DecisionOptions {
+        let copy = DecisionOptions()
+        copy.ChoiceTemperature = ChoiceTemperature
+        copy.ScoreTemperature = ScoreTemperature
+        copy.NoulTemperature = NoulTemperature
+        copy.ChoiceLabelBiases = if ChoiceLabelBiases.Length > 0 {
+            let arr = [ChoiceLabelBiases.Length]float64
+            Array.Copy(ChoiceLabelBiases, arr, ChoiceLabelBiases.Length)
+            arr
+        } else {
+            []float64{}
+        }
+        copy.ScoreLabelBiases = if ScoreLabelBiases.Length > 0 {
+            let arr = [ScoreLabelBiases.Length]float64
+            Array.Copy(ScoreLabelBiases, arr, ScoreLabelBiases.Length)
+            arr
+        } else {
+            []float64{}
+        }
+        copy.NoulLogitBias = NoulLogitBias
+        copy.MinLabelMass = MinLabelMass
+        copy.Permutations = Permutations
+        copy.Policy = Policy
+        copy.layout = layout
+        copy.explicitLayoutKey = explicitLayoutKey
+        copy.NoulMode = NoulMode
+        copy.IncludeRawLogits = IncludeRawLogits
+        copy.FenceNonce = FenceNonce
+        copy.Timeout = Timeout
+        copy.Deadline = Deadline
+        copy.StateTruncation = StateTruncation
+        copy.StateTruncationHeadRatio = StateTruncationHeadRatio
+        copy.StateTruncationMarker = StateTruncationMarker
+        copy.MaxContextTokens = MaxContextTokens
+        return copy
     }
 }
 
