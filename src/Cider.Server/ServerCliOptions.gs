@@ -53,6 +53,8 @@ public class ServerCliOptions {
     public var ShowHelp bool = false
     public var StateTruncation StateTruncationPolicy = StateTruncationPolicy.Reject
     public var StateTruncationHeadRatio float64 = 0.5
+    public var CalibrationFile string? = nil
+    public var RequireAllQuestionsCalibrated bool = false
 
     // Resolves the server API key from --api-key-file, --api-key-stdin, deprecated --api-key,
     // or the CIDER_API_KEY environment variable fallback. Rejects conflicting or empty explicit secrets.
@@ -174,6 +176,55 @@ public class ServerCliOptions {
         if ContextSize > 0 {
             options.MaxContextTokens = ContextSize
         }
+        options.RequireAllQuestionsCalibrated = RequireAllQuestionsCalibrated
+    }
+
+    // Loads and validates --calibration-file onto client at server startup (fail-closed on model_hash,
+    // prompt_policy, or effective prompt_layout mismatch).
+    public func LoadAndValidateCalibration(client DecisionClient, backend ILogitBackend) CalibrationProfile? {
+        guard let calPath = CalibrationFile && !string.IsNullOrWhiteSpace(calPath) else {
+            return nil
+        }
+        let profile = client.LoadCalibration(calPath)
+        client.RequireAllQuestionsCalibrated = RequireAllQuestionsCalibrated
+
+        if profile.PromptPolicy != client.DefaultOptions.Policy {
+            let expectedPol = CalibrationProfile.FormatPolicyName(profile.PromptPolicy)
+            let actualPol = CalibrationProfile.FormatPolicyName(client.DefaultOptions.Policy)
+            throw CalibrationMismatchException(
+                CalibrationMismatchKind.PromptPolicy,
+                "Calibration file '$calPath' prompt_policy '$expectedPol' does not match server --policy '$actualPol'.",
+                expectedPol,
+                actualPol
+            )
+        }
+
+        let effectiveLayout = if let explicitLayout = client.DefaultOptions.Layout {
+            explicitLayout.Name
+        } else if (
+            client
+                .DefaultOptions
+                .Policy == PromptPolicy.PromptStructureV1 ||
+                client
+                .DefaultOptions
+                .Policy == PromptPolicy.StateFirstV1
+        ) &&
+            backend is IPromptLayoutProvider provider {
+            provider.DetectedPromptLayout?.Name ?? PromptLayout.ChatML.Name
+        } else {
+            PromptLayout.ChatML.Name
+        }
+
+        if !profile.PromptLayout.Equals(effectiveLayout, StringComparison.OrdinalIgnoreCase) {
+            throw CalibrationMismatchException(
+                CalibrationMismatchKind.PromptLayout,
+                "Calibration file '$calPath' prompt_layout '${profile.PromptLayout}' does not match server effective layout '$effectiveLayout'.",
+                profile.PromptLayout,
+                effectiveLayout
+            )
+        }
+
+        return profile
     }
 
     // Builds LlamaDeviceOptions from parsed CLI options, propagating ExplicitConfig.
@@ -246,6 +297,14 @@ public class ServerCliOptions {
                 throw ArgumentException(
                     "--explicit-config requires an absolute --embedding-gguf file path; Ollama tags and relative paths are disabled (got '$embPath').",
                     "embeddingGguf"
+                )
+            }
+        }
+        if let calPath = CalibrationFile {
+            if !Path.IsPathFullyQualified(calPath) {
+                throw ArgumentException(
+                    "--explicit-config requires an absolute --calibration-file path (got '$calPath').",
+                    "calibrationFile"
                 )
             }
         }
@@ -592,6 +651,15 @@ public class ServerCliOptions {
                         opts.StateTruncationHeadRatio = Math.Clamp(parsedRatio, 0.0, 1.0)
                     }
                     i = i + 2
+                } else if arg == "--calibration-file" {
+                    if i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]) {
+                        throw ArgumentException("Missing or empty value for --calibration-file", "calibrationFile")
+                    }
+                    opts.CalibrationFile = args[i + 1].Trim()
+                    i = i + 2
+                } else if arg == "--require-all-calibrated" {
+                    opts.RequireAllQuestionsCalibrated = true
+                    i = i + 1
                 } else if arg == "--self-test" {
                     opts.SelfTest = true
                     i = i + 1
@@ -621,6 +689,11 @@ public class ServerCliOptions {
         }
 
         public func HelpText() string -> `Usage: cider-server [options]
+       cider-server calibrate [calibrate-options]
+
+Subcommands:
+  calibrate                        Fit per-question calibration parameters from a labeled JSONL dataset
+                                   and write a versioned JSON calibration profile (run 'cider-server calibrate --help')
 
 Server options:
   --port N                         HTTP port to listen on over 127.0.0.1 (default: 8080)
@@ -672,6 +745,8 @@ Prompt, cache, and budgeting options:
   --context-size N                 Context window token budget (alias: --n-ctx; default: 8192 for llamacpp)
   --state-truncation POLICY        reject | middle | head | tail (default: reject)
   --state-truncation-head-ratio R  Fraction of state kept at head under middle truncation (0..1; default: 0.5)
+  --calibration-file PATH          Versioned JSON calibration profile to validate at startup and apply per question_id
+  --require-all-calibrated         Reject requests containing any question_id absent from --calibration-file
 `
     }
 }

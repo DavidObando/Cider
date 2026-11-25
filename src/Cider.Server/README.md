@@ -37,6 +37,13 @@ cider-server --self-test
 
 # Check native library loading and initialization, then run the deterministic smoke test (no model needed)
 cider-server --self-test --backend llamacpp
+
+# Fit a versioned calibration profile from labeled JSONL examples and serve with it
+cider-server calibrate --dataset ./labels.jsonl --output ./calibration.json \
+  --backend llamacpp --gguf qwen3-0.6b.gguf --model qwen3:0.6b --policy state-first-v1 \
+  --target-selective-accuracy 0.90
+cider-server --port 8080 --backend llamacpp --gguf qwen3-0.6b.gguf --model qwen3:0.6b \
+  --policy state-first-v1 --calibration-file ./calibration.json
 ```
 
 Local IPC & authentication: `--socket PATH` listens on a user-only Unix domain socket (`0600`, bound inside a `0700`
@@ -73,6 +80,14 @@ Explicit-configuration mode: `--explicit-config` disables all ambient environmen
 `CIDER_LLAMA_*`, `GGML_BACKEND_PATH`, `OLLAMA_MODELS`), requires explicit `--backend`, `--model`, and an explicit
 absolute `--gguf` path (for `llamacpp`/`managed`, plus absolute `--embedding-gguf` when supplied) or `--ollama-url` / `--upstream-url` (for `ollama`/`systemone`),
 disables silent GPU-to-CPU fallback, and forwards explicit mode to the backend.
+
+Packaged calibration workflow & `--calibration-file`: run `cider-server calibrate --dataset <jsonl> --output <cal.json>`
+(with `--backend llamacpp|deterministic|managed|ollama`, `--gguf`, `--layout`, `--policy`, `--permutations`,
+`--target-selective-accuracy`, `--min-selective-coverage`, `--fit-label-biases`, `--no-noul-bias`, and `--explicit-config`)
+to fit per-`question_id` temperatures, optional label biases, and Platt Noul bias, print before/after metrics and
+suggested confidence thresholds, and write a schema v1 calibration JSON file. Pass `--calibration-file <path>` (and
+optional `--require-all-calibrated`) in serving mode to validate `model_hash`, `prompt_policy`, and effective
+`prompt_layout` fail-closed at startup and apply per-question calibrations to `/v1/systemone` requests (ADR-0018).
 
 Dedicated embeddings model: pass `--embedding-gguf PATH_OR_TAG` (and optional `--embedding-model NAME` and
 `--embedding-context-size N`) to serve `POST /v1/embeddings` from a dedicated `LlamaEmbedder` GGUF (respecting

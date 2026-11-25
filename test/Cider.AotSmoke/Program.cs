@@ -153,6 +153,85 @@ Console.WriteLine($"canonical_json={canonical}");
 Console.WriteLine($"brier={brier.ToString("F6", culture)}");
 Console.WriteLine($"layouts=detected:{detectedLlama?.Name},gemma:{gemmaLayout.Name},add_special:{llamaPlan.AddSpecialPrefixTokens},label_ids:{validatedIds[0]}:{validatedIds[1]}");
 
+// Packaged calibration workflow (fit -> serialize -> deserialize -> apply -> reject mismatched model_hash)
+var calBackend = new DeterministicLogitBackend
+{
+    ModelVersion = "aot-cal-v1",
+    ModelHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    LogitProvider = (qid, state) =>
+    {
+        var txt = state.TextValue;
+        if (qid == "route")
+        {
+            return txt.Contains("err", StringComparison.Ordinal)
+                ? new Dictionary<string, double> { ["billing"] = 4.0, ["tech"] = 0.0 }
+                : new Dictionary<string, double> { ["billing"] = 3.0, ["tech"] = 0.0 };
+        }
+        return txt.Contains("yes", StringComparison.Ordinal)
+            ? new Dictionary<string, double> { ["true"] = 2.8, ["false"] = 0.0 }
+            : new Dictionary<string, double> { ["true"] = 0.9, ["false"] = 0.0 };
+    },
+};
+var calFitClient = new DecisionClient(calBackend, "aot-cal-v1", explicitConfiguration: true, logger: logger);
+var routeQ = Question.Choice("Route ticket", new ChoiceOption("billing", "Billing"), new ChoiceOption("tech", "Tech"));
+var refundQ = Question.Noul("Refund?");
+var calExamples = new[]
+{
+    CalibrationExample.Choice("route", "ok-1", routeQ, "billing"),
+    CalibrationExample.Choice("route", "ok-2", routeQ, "billing"),
+    CalibrationExample.Choice("route", "ok-3", routeQ, "billing"),
+    CalibrationExample.Choice("route", "err-1", routeQ, "tech"),
+    CalibrationExample.Noul("refund", "yes-1", refundQ, true),
+    CalibrationExample.Noul("refund", "yes-2", refundQ, true),
+    CalibrationExample.Noul("refund", "no-1", refundQ, false),
+    CalibrationExample.Noul("refund", "no-2", refundQ, false),
+};
+var calFitOpts = new CalibrationFitOptions
+{
+    Policy = PromptPolicy.StateFirstV1,
+    TargetSelectiveAccuracy = 0.75,
+    FitNoulBias = true,
+    Permutations = 1,
+};
+var fitDetailed = CalibrationWorkflow.FitDetailed(calFitClient, calExamples, calFitOpts);
+var calJson = fitDetailed.Profile.ToJson(indented: false);
+var reloadedProfile = CalibrationProfile.FromJson(calJson);
+
+var calRunClient = new DecisionClient(calBackend, "aot-cal-v1", explicitConfiguration: true, logger: logger);
+calRunClient.SetCalibration(reloadedProfile);
+var calVerifyReq = DecisionRequest.Create("aot-cal-v1", "ok-1", new NamedQuestion("route", routeQ), new NamedQuestion("refund", refundQ));
+calVerifyReq.Options.Policy = PromptPolicy.StateFirstV1;
+calVerifyReq.Options.FenceNonce = "0123456789abcdef";
+var calVerifyResp = calRunClient.Decide(calVerifyReq);
+var expectedRouteProb = fitDetailed.QuestionResults["route"].Predictions[0].ProbabilitiesAfter[0];
+var actualRouteProb = calVerifyResp.GetAnswer("route")!.ChoiceProbabilities["billing"];
+if (Math.Abs(expectedRouteProb - actualRouteProb) > 1e-9)
+{
+    throw new InvalidOperationException($"Calibration AOT parity mismatch: expected={expectedRouteProb}, actual={actualRouteProb}");
+}
+
+// Verify mismatched model_hash is strictly rejected
+var mismatchedBackend = new DeterministicLogitBackend
+{
+    ModelVersion = "aot-cal-v2",
+    ModelHash = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+};
+var mismatchedClient = new DecisionClient(mismatchedBackend, "aot-cal-v2", explicitConfiguration: true, logger: logger);
+bool hashMismatchRejected = false;
+try
+{
+    mismatchedClient.SetCalibration(reloadedProfile);
+}
+catch (CalibrationMismatchException ex) when (ex.MismatchKind == CalibrationMismatchKind.ModelHash)
+{
+    hashMismatchRejected = true;
+}
+if (!hashMismatchRejected)
+{
+    throw new InvalidOperationException("Mismatched model_hash was not rejected by DecisionClient.SetCalibration.");
+}
+Console.WriteLine($"calibration.entries={reloadedProfile.Entries.Count} route_t={reloadedProfile.GetEntry("route")!.Temperature.ToString("F4", culture)} route_p={actualRouteProb.ToString("F6", culture)} hash_rejected={hashMismatchRejected}");
+
 // Embeddings API (DeterministicLogitBackend + EmbeddingMath + provenance)
 var embOpts = new EmbeddingOptions { Pooling = EmbeddingPooling.Mean, Normalize = true };
 var embSync = backend.Embed(["duplicate invoice refund request", "invoice billing refund", "gardening tips for tomatoes"], embOpts);

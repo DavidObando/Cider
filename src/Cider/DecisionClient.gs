@@ -6,13 +6,18 @@ import System.Diagnostics
 import System.Threading
 import System.Threading.Tasks
 
+internal data class RawBranchEvaluation(Batch PlannedPromptBatch, ScoreResult BatchScoreResult)
+
 // High-level orchestrator that validates requests, plans shared-prefix prompt branches,
 // invokes an ILogitBackend, applies temperature calibration & permutation averaging,
 // and returns strongly typed System One answers.
 public class DecisionClient {
     private let backend ILogitBackend
+    private var calibration CalibrationProfile? = nil
+    private var calibrationVerifiedHash string? = nil
     public var DefaultModel string = "jev-latest"
     public var DefaultOptions DecisionOptions = DecisionOptions()
+    public var RequireAllQuestionsCalibrated bool = false
     public let ExplicitConfiguration bool
     public var Logger ICiderLogger? = nil
 
@@ -39,6 +44,83 @@ public class DecisionClient {
     }
 
     public prop Backend ILogitBackend -> backend
+    public prop Calibration CalibrationProfile? -> calibration
+
+    // Loads a versioned calibration profile from JSON on disk, validates its schema and model hash
+    // against the active backend, and attaches it to this DecisionClient.
+    public func LoadCalibration(
+        path string,
+        expectedModelHash string? = nil,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) CalibrationProfile {
+        let profile = CalibrationProfile.LoadFromFile(path)
+        SetCalibration(profile, expectedModelHash, cancellationToken)
+        return profile
+    }
+
+    // Validates and attaches a CalibrationProfile to this DecisionClient (fail-closed on model_hash mismatch).
+    public func SetCalibration(
+        profile CalibrationProfile,
+        expectedModelHash string? = nil,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) {
+        profile.Validate()
+        if backend is SystemOneHttpBackend {
+            throw NotSupportedException(
+                "Client-side CalibrationProfile cannot be applied over SystemOneHttpBackend passthrough; configure --calibration-file on cider-server instead."
+            )
+        }
+        ValidateCalibrationModelIdentity(profile, expectedModelHash, cancellationToken)
+        calibration = profile
+        calibrationVerifiedHash = expectedModelHash
+    }
+
+    // Removes any CalibrationProfile attached via LoadCalibration or SetCalibration.
+    public func ClearCalibration() {
+        calibration = nil
+        calibrationVerifiedHash = nil
+    }
+
+    // Resolves the canonical prompt layout name effective for the supplied options and active backend.
+    internal func ResolveEffectiveLayoutName(options DecisionOptions) string {
+        if let explicitLayout = options.Layout {
+            return explicitLayout.Name
+        }
+        if options.Policy == PromptPolicy.PromptStructureV1 || options.Policy == PromptPolicy.StateFirstV1 {
+            if backend is IPromptLayoutProvider provider {
+                if let detected = provider.DetectedPromptLayout {
+                    return detected.Name
+                }
+            }
+        }
+        return PromptLayout.ChatML.Name
+    }
+
+    // Evaluates a single uncalibrated DecisionRequest and returns the planned branches and raw branch logits
+    // for CalibrationWorkflow fitting (preserving all permutation branches and ignoring any attached calibration).
+    internal func EvaluateRawBranches(
+        request DecisionRequest,
+        cancellationToken CancellationToken
+    ) RawBranchEvaluation {
+        cancellationToken.ThrowIfCancellationRequested()
+        let effectiveRequest = ResolveEffectiveRequest(request, includeClientCalibration: false)
+        let (batch, _) = PlanResolvedRequest(effectiveRequest, cancellationToken)
+        let scoreResult = backend.ScoreBatch(batch, effectiveRequest, cancellationToken)
+        return RawBranchEvaluation(batch, scoreResult)
+    }
+
+    internal async func EvaluateRawBranchesAsync(
+        request DecisionRequest,
+        cancellationToken CancellationToken
+    ) RawBranchEvaluation {
+        cancellationToken.ThrowIfCancellationRequested()
+        let effectiveRequest = ResolveEffectiveRequest(request, includeClientCalibration: false)
+        let (batch, _) = PlanResolvedRequest(effectiveRequest, cancellationToken)
+        let scoreResult = await backend.ScoreBatchAsync(batch, effectiveRequest, cancellationToken).ConfigureAwait(
+            false
+        )
+        return RawBranchEvaluation(batch, scoreResult)
+    }
 
     // Counts exact prompt tokens for a planned DecisionRequest against the effective context window.
     // Throws NotSupportedException if the configured backend does not implement ITokenCountingBackend.
@@ -249,6 +331,26 @@ public class DecisionClient {
             }
 
             ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
+            let effectiveRequest = ResolveEffectiveRequest(request, includeClientCalibration: true)
+            if effectiveRequest.Options.Calibration != nil {
+                try {
+                    ValidateCalibrationForRequest(effectiveRequest, effectiveToken)
+                } catch (ex OperationCanceledException) {
+                    if cancellationToken.IsCancellationRequested {
+                        throw OperationCanceledException(ex.Message, ex, cancellationToken)
+                    }
+                    if let dt = deadlineTimer && dt.IsExpired {
+                        throw DecisionDeadlineExceededException(
+                            FormatDeadlineMessage(budget, deadline, false),
+                            budget,
+                            deadline,
+                            ex
+                        )
+                    }
+                    rethrow
+                }
+            }
+
             if backend is SystemOneHttpBackend httpBackend {
                 StateBudgeter.ValidateBudgetOptions(request.Options)
                 var passthroughResp DecisionResponse
@@ -280,12 +382,12 @@ public class DecisionClient {
             var localBudget StateBudgetInfo? = nil
             var scoreResult BatchScoreResult
             try {
-                let (plannedBatch, budgetInfo) = PlanForExecution(request, effectiveToken)
+                let (plannedBatch, budgetInfo) = PlanResolvedRequest(effectiveRequest, effectiveToken)
                 batch = plannedBatch
                 localBudget = budgetInfo
                 batch.EffectiveDeadline = effectiveDeadline
                 ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
-                scoreResult = backend.ScoreBatch(batch, request, effectiveToken)
+                scoreResult = backend.ScoreBatch(batch, effectiveRequest, effectiveToken)
             } catch (ex OperationCanceledException) {
                 if cancellationToken.IsCancellationRequested {
                     throw OperationCanceledException(ex.Message, ex, cancellationToken)
@@ -305,7 +407,7 @@ public class DecisionClient {
             }
 
             ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
-            let resp = BuildResponse(batch, request, scoreResult, localBudget)
+            let resp = BuildResponse(batch, effectiveRequest, scoreResult, localBudget)
             ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
             return resp
         } finally {
@@ -350,6 +452,26 @@ public class DecisionClient {
             }
 
             ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
+            let effectiveRequest = ResolveEffectiveRequest(request, includeClientCalibration: true)
+            if effectiveRequest.Options.Calibration != nil {
+                try {
+                    await ValidateCalibrationForRequestAsync(effectiveRequest, effectiveToken).ConfigureAwait(false)
+                } catch (ex OperationCanceledException) {
+                    if cancellationToken.IsCancellationRequested {
+                        throw OperationCanceledException(ex.Message, ex, cancellationToken)
+                    }
+                    if let dt = deadlineTimer && dt.IsExpired {
+                        throw DecisionDeadlineExceededException(
+                            FormatDeadlineMessage(budget, deadline, false),
+                            budget,
+                            deadline,
+                            ex
+                        )
+                    }
+                    rethrow
+                }
+            }
+
             if backend is SystemOneHttpBackend httpBackend {
                 StateBudgeter.ValidateBudgetOptions(request.Options)
                 var passthroughResp DecisionResponse
@@ -386,12 +508,14 @@ public class DecisionClient {
             var localBudget StateBudgetInfo? = nil
             var scoreResult BatchScoreResult
             try {
-                let (plannedBatch, budgetInfo) = PlanForExecution(request, effectiveToken)
+                let (plannedBatch, budgetInfo) = PlanResolvedRequest(effectiveRequest, effectiveToken)
                 batch = plannedBatch
                 localBudget = budgetInfo
                 batch.EffectiveDeadline = effectiveDeadline
                 ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
-                scoreResult = await backend.ScoreBatchAsync(batch, request, effectiveToken).ConfigureAwait(false)
+                scoreResult = await backend.ScoreBatchAsync(batch, effectiveRequest, effectiveToken).ConfigureAwait(
+                    false
+                )
             } catch (ex OperationCanceledException) {
                 if cancellationToken.IsCancellationRequested {
                     throw OperationCanceledException(ex.Message, ex, cancellationToken)
@@ -411,7 +535,7 @@ public class DecisionClient {
             }
 
             ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
-            let resp = BuildResponse(batch, request, scoreResult, localBudget)
+            let resp = BuildResponse(batch, effectiveRequest, scoreResult, localBudget)
             ThrowIfCancelledOrTimedOut(cancellationToken, deadlineTimer, effectiveDeadline, budget, deadline)
             return resp
         } finally {
@@ -429,42 +553,289 @@ public class DecisionClient {
         }
     }
 
-    private func ResolveEffectiveRequest(request DecisionRequest) DecisionRequest {
-        if request.Options.Layout != nil {
-            return request
-        }
-        let policy = request.Options.Policy
-        if policy != PromptPolicy.PromptStructureV1 && policy != PromptPolicy.StateFirstV1 {
-            return request
-        }
-        if backend is IPromptLayoutProvider provider {
-            if let detected = provider.DetectedPromptLayout {
-                let clonedOpts = request.Options.Clone()
-                clonedOpts.Layout = detected
-
-                let copy = DecisionRequest()
-                copy.Model = request.Model
-                copy.HasExplicitModel = request.HasExplicitModel
-                copy.State = request.State
-                copy.Questions = request.Questions
-                copy.Options = clonedOpts
-                return copy
+    private func ResolveEffectiveRequest(
+        request DecisionRequest,
+        includeClientCalibration bool = true
+    ) DecisionRequest {
+        var detectedLayout PromptLayout? = nil
+        if request.Options.Layout == nil {
+            let policy = request.Options.Policy
+            if policy == PromptPolicy.PromptStructureV1 || policy == PromptPolicy.StateFirstV1 {
+                if backend is IPromptLayoutProvider provider {
+                    detectedLayout = provider.DetectedPromptLayout
+                }
             }
         }
-        return request
+
+        let attachCalibration CalibrationProfile? = if includeClientCalibration && request.Options.Calibration == nil {
+            calibration
+        } else {
+            nil
+        }
+        let inheritRequireAll = includeClientCalibration &&
+            RequireAllQuestionsCalibrated &&
+            !request
+            .Options
+            .RequireAllQuestionsCalibrated
+
+        if detectedLayout == nil && attachCalibration == nil && !inheritRequireAll {
+            return request
+        }
+
+        let clonedOpts = request.Options.Clone()
+        if let detected = detectedLayout {
+            clonedOpts.Layout = detected
+        }
+        if let cal = attachCalibration {
+            clonedOpts.Calibration = cal
+        }
+        if inheritRequireAll {
+            clonedOpts.RequireAllQuestionsCalibrated = true
+        }
+
+        let copy = DecisionRequest()
+        copy.Model = request.Model
+        copy.HasExplicitModel = request.HasExplicitModel
+        copy.State = request.State
+        copy.Questions = request.Questions
+        copy.Options = clonedOpts
+        return copy
     }
 
-    private func PlanForExecution(request DecisionRequest, cancellationToken CancellationToken)(
+    private func PlanResolvedRequest(effectiveRequest DecisionRequest, cancellationToken CancellationToken)(
         batch PlannedPromptBatch,
         budget StateBudgetInfo?
     ) {
-        let effectiveRequest = ResolveEffectiveRequest(request)
         if backend is ITokenCountingBackend tokenizer {
             let (planned, info) = StateBudgeter.PlanWithBudget(effectiveRequest, tokenizer, cancellationToken)
             return planned, info
         }
         StateBudgeter.ValidateForNonTokenCountingBackend(effectiveRequest.Options, backend.Name())
         return PromptPlanner.Plan(effectiveRequest), nil
+    }
+
+    private func ValidateCalibrationModelIdentity(
+        profile CalibrationProfile,
+        expectedModelHash string?,
+        cancellationToken CancellationToken
+    ) {
+        if backend is IModelIdentityProvider idProvider {
+            let actualHash = idProvider.GetModelHash(cancellationToken)
+            VerifyModelHashValues(profile.ModelHash, actualHash, expectedModelHash)
+            return
+        }
+        VerifyModelHashWithoutProvider(profile.ModelHash, expectedModelHash)
+    }
+
+    private async func ValidateCalibrationModelIdentityAsync(
+        profile CalibrationProfile,
+        expectedModelHash string?,
+        cancellationToken CancellationToken
+    ) {
+        if backend is IModelIdentityProvider idProvider {
+            let actualHash = await idProvider.GetModelHashAsync(cancellationToken).ConfigureAwait(false)
+            VerifyModelHashValues(profile.ModelHash, actualHash, expectedModelHash)
+            return
+        }
+        VerifyModelHashWithoutProvider(profile.ModelHash, expectedModelHash)
+    }
+
+    private func VerifyModelHashValues(profileHash string, actualHash string, expectedModelHash string?) {
+        if let exp = expectedModelHash && exp.Length > 0 {
+            if !string.Equals(exp, profileHash, StringComparison.Ordinal) {
+                throw CalibrationMismatchException(
+                    CalibrationMismatchKind.ModelHash,
+                    "Calibration profile model_hash '$profileHash' does not match caller expectedModelHash '$exp'.",
+                    profileHash,
+                    exp
+                )
+            }
+            if !string.Equals(exp, actualHash, StringComparison.Ordinal) {
+                throw CalibrationMismatchException(
+                    CalibrationMismatchKind.ModelHash,
+                    "Active backend model_hash '$actualHash' does not match caller expectedModelHash '$exp'.",
+                    exp,
+                    actualHash
+                )
+            }
+        }
+        if !string.Equals(profileHash, actualHash, StringComparison.Ordinal) {
+            throw CalibrationMismatchException(
+                CalibrationMismatchKind.ModelHash,
+                "Calibration profile model_hash '$profileHash' does not match active backend model_hash '$actualHash'.",
+                profileHash,
+                actualHash
+            )
+        }
+    }
+
+    private func VerifyModelHashWithoutProvider(profileHash string, expectedModelHash string?) {
+        if let exp = expectedModelHash && exp.Length > 0 {
+            if !CalibrationProfile.IsValidSha256Hex(exp) {
+                throw CalibrationMismatchException(
+                    CalibrationMismatchKind.ModelHash,
+                    "Caller expectedModelHash '$exp' is not a valid 64-character lowercase SHA-256 hex digest.",
+                    profileHash,
+                    exp
+                )
+            }
+            if !string.Equals(profileHash, exp, StringComparison.Ordinal) {
+                throw CalibrationMismatchException(
+                    CalibrationMismatchKind.ModelHash,
+                    "Calibration profile model_hash '$profileHash' does not match caller expectedModelHash '$exp'.",
+                    profileHash,
+                    exp
+                )
+            }
+            return
+        }
+        throw CalibrationMismatchException(
+            CalibrationMismatchKind.MissingModelIdentity,
+            "Backend '${backend.Name()}' does not implement IModelIdentityProvider and cannot verify calibration profile model_hash '$profileHash'. Pass expectedModelHash explicitly to assert model identity.",
+            profileHash,
+            nil
+        )
+    }
+
+    private func ResolveExpectedHashForProfile(profile CalibrationProfile, options DecisionOptions) string? {
+        if let optExpected = options.ExpectedModelHash && optExpected.Length > 0 {
+            return optExpected
+        }
+        if Object.ReferenceEquals(profile, calibration) {
+            return calibrationVerifiedHash
+        }
+        return nil
+    }
+
+    private func ValidateCalibrationForRequest(effectiveRequest DecisionRequest, cancellationToken CancellationToken) {
+        guard let profile = effectiveRequest.Options.Calibration else {
+            return
+        }
+        profile.Validate()
+        if backend is SystemOneHttpBackend {
+            throw NotSupportedException(
+                "Client-side CalibrationProfile cannot be applied over SystemOneHttpBackend passthrough; configure --calibration-file on cider-server instead."
+            )
+        }
+        let expectedHash = ResolveExpectedHashForProfile(profile, effectiveRequest.Options)
+        ValidateCalibrationModelIdentity(profile, expectedHash, cancellationToken)
+        ValidateCalibrationStructureAgainstRequest(profile, effectiveRequest)
+    }
+
+    private async func ValidateCalibrationForRequestAsync(
+        effectiveRequest DecisionRequest,
+        cancellationToken CancellationToken
+    ) {
+        guard let profile = effectiveRequest.Options.Calibration else {
+            return
+        }
+        profile.Validate()
+        if backend is SystemOneHttpBackend {
+            throw NotSupportedException(
+                "Client-side CalibrationProfile cannot be applied over SystemOneHttpBackend passthrough; configure --calibration-file on cider-server instead."
+            )
+        }
+        let expectedHash = ResolveExpectedHashForProfile(profile, effectiveRequest.Options)
+        await ValidateCalibrationModelIdentityAsync(profile, expectedHash, cancellationToken).ConfigureAwait(false)
+        ValidateCalibrationStructureAgainstRequest(profile, effectiveRequest)
+    }
+
+    private func ValidateCalibrationStructureAgainstRequest(
+        profile CalibrationProfile,
+        effectiveRequest DecisionRequest
+    ) {
+        if profile.PromptPolicy != effectiveRequest.Options.Policy {
+            let expectedPol = CalibrationProfile.FormatPolicyName(profile.PromptPolicy)
+            let actualPol = CalibrationProfile.FormatPolicyName(effectiveRequest.Options.Policy)
+            throw CalibrationMismatchException(
+                CalibrationMismatchKind.PromptPolicy,
+                "Calibration profile prompt_policy '$expectedPol' does not match request policy '$actualPol'.",
+                expectedPol,
+                actualPol
+            )
+        }
+
+        let effectiveLayoutName = PromptPlanner.ResolveLayout(effectiveRequest.Options).Name
+        if !profile.PromptLayout.Equals(effectiveLayoutName, StringComparison.OrdinalIgnoreCase) {
+            throw CalibrationMismatchException(
+                CalibrationMismatchKind.PromptLayout,
+                "Calibration profile prompt_layout '${profile.PromptLayout}' does not match effective request layout '$effectiveLayoutName'.",
+                profile.PromptLayout,
+                effectiveLayoutName
+            )
+        }
+
+        let requireAll = effectiveRequest.Options.RequireAllQuestionsCalibrated || RequireAllQuestionsCalibrated
+        for i in 0 ... effectiveRequest.Questions.Length {
+            let nq = effectiveRequest.Questions[i]
+            let q = nq.Definition
+            if let entry = profile.GetEntry(nq.Id) {
+                if entry.QuestionType != q.Kind {
+                    let expectedType = CalibrationProfile.FormatQuestionType(entry.QuestionType)
+                    let actualType = CalibrationProfile.FormatQuestionType(q.Kind)
+                    throw CalibrationMismatchException(
+                        CalibrationMismatchKind.QuestionType,
+                        "Calibration entry '${nq.Id}' has question_type '$expectedType', but request question is '$actualType'.",
+                        expectedType,
+                        actualType,
+                        nq.Id
+                    )
+                }
+                if q.Kind == QuestionKind.Choice &&
+                    entry
+                    .LabelBiases
+                    .Length > 0 &&
+                    entry
+                    .LabelBiases
+                    .Length != q
+                    .Choices
+                    .Length {
+                    throw CalibrationMismatchException(
+                        CalibrationMismatchKind.LabelBiasLength,
+                        "Calibration entry '${nq.Id}' has ${entry.LabelBiases.Length} label_biases, but Choice question has ${q.Choices.Length} options.",
+                        entry.LabelBiases.Length.ToString(),
+                        q.Choices.Length.ToString(),
+                        nq.Id
+                    )
+                }
+                if q.Kind == QuestionKind.Score &&
+                    entry
+                    .LabelBiases
+                    .Length > 0 &&
+                    entry
+                    .LabelBiases
+                    .Length != q
+                    .Rubric
+                    .Length {
+                    throw CalibrationMismatchException(
+                        CalibrationMismatchKind.LabelBiasLength,
+                        "Calibration entry '${nq.Id}' has ${entry.LabelBiases.Length} label_biases, but Score question has ${q.Rubric.Length} rubric levels.",
+                        entry.LabelBiases.Length.ToString(),
+                        q.Rubric.Length.ToString(),
+                        nq.Id
+                    )
+                }
+                if q.Kind == QuestionKind.Noul && entry.NoulStrategy != effectiveRequest.Options.NoulMode {
+                    let expectedStrat = CalibrationProfile.FormatNoulStrategy(entry.NoulStrategy)
+                    let actualStrat = CalibrationProfile.FormatNoulStrategy(effectiveRequest.Options.NoulMode)
+                    throw CalibrationMismatchException(
+                        CalibrationMismatchKind.NoulStrategy,
+                        "Calibration entry '${nq.Id}' requires noul_strategy '$expectedStrat', but request NoulMode is '$actualStrat'.",
+                        expectedStrat,
+                        actualStrat,
+                        nq.Id
+                    )
+                }
+            } else if requireAll {
+                throw CalibrationMismatchException(
+                    CalibrationMismatchKind.MissingQuestionEntry,
+                    "Calibration profile has no entry for question '${nq.Id}' and RequireAllQuestionsCalibrated is enabled.",
+                    nq.Id,
+                    nil,
+                    nq.Id
+                )
+            }
+        }
     }
 
     private func ResolveDeadlineBudget(options DecisionOptions, explicitTimeout TimeSpan?)(
@@ -603,7 +974,8 @@ public class DecisionClient {
                 }
             }
 
-            let answer = BuildAnswer(q, qBranches, qResults, request.Options, questionMinMass)
+            let calEntry = request.Options.Calibration?.GetEntry(nq.Id)
+            let answer = BuildAnswer(q, qBranches, qResults, request.Options, questionMinMass, calEntry)
             namedAnswers[qIdx] = NamedAnswer(nq.Id, answer)
             answerMap[nq.Id] = answer
         }
@@ -721,7 +1093,8 @@ public class DecisionClient {
         branches List[PlannedQuestionBranch],
         results List[BranchLogitResult],
         options DecisionOptions,
-        labelMass float64
+        labelMass float64,
+        calEntry CalibrationEntry? = nil
     ) Answer {
         var rawLogitsMap map[string, float64]? = nil
         if options.IncludeRawLogits && branches.Count > 0 && results.Count > 0 {
@@ -747,7 +1120,18 @@ public class DecisionClient {
 
             let accumProbs = [n]float64
             let permCount = Math.Min(branches.Count, results.Count)
-            let choiceBiases[]?float64 = if options.ChoiceLabelBiases.Length > 0 {
+            let choiceTemp = if let ce = calEntry {
+                ce.Temperature
+            } else {
+                options.ChoiceTemperature
+            }
+            let choiceBiases[]?float64 = if let ce = calEntry {
+                if ce.LabelBiases.Length > 0 {
+                    ce.LabelBiases
+                } else {
+                    nil
+                }
+            } else if options.ChoiceLabelBiases.Length > 0 {
                 options.ChoiceLabelBiases
             } else {
                 nil
@@ -755,7 +1139,7 @@ public class DecisionClient {
             for pIdx in 0 ... permCount {
                 let br = branches[pIdx]
                 let rs = results[pIdx]
-                let probs = DecisionMath.SoftmaxWithBias(rs.LabelLogits, options.ChoiceTemperature, choiceBiases)
+                let probs = DecisionMath.SoftmaxWithBias(rs.LabelLogits, choiceTemp, choiceBiases)
                 let len = Math.Min(br.Labels.Length, probs.Length)
                 for i in 0 ... len {
                     let semKey = br.Labels[i].SemanticKey
@@ -799,7 +1183,18 @@ public class DecisionClient {
             let n = q.Rubric.Length
             let accumProbs = [n]float64
             let permCount = Math.Min(branches.Count, results.Count)
-            let scoreBiases[]?float64 = if options.ScoreLabelBiases.Length > 0 {
+            let scoreTemp = if let ce = calEntry {
+                ce.Temperature
+            } else {
+                options.ScoreTemperature
+            }
+            let scoreBiases[]?float64 = if let ce = calEntry {
+                if ce.LabelBiases.Length > 0 {
+                    ce.LabelBiases
+                } else {
+                    nil
+                }
+            } else if options.ScoreLabelBiases.Length > 0 {
                 options.ScoreLabelBiases
             } else {
                 nil
@@ -807,7 +1202,7 @@ public class DecisionClient {
             for pIdx in 0 ... permCount {
                 let br = branches[pIdx]
                 let rs = results[pIdx]
-                let probs = DecisionMath.SoftmaxWithBias(rs.LabelLogits, options.ScoreTemperature, scoreBiases)
+                let probs = DecisionMath.SoftmaxWithBias(rs.LabelLogits, scoreTemp, scoreBiases)
                 let len = Math.Min(br.Labels.Length, probs.Length)
                 for i in 0 ... len {
                     let semKey = br.Labels[i].SemanticKey
@@ -851,28 +1246,26 @@ public class DecisionClient {
         }
 
         // Noul
+        let noulTemp = if let ce = calEntry {
+            ce.Temperature
+        } else {
+            options.NoulTemperature
+        }
+        let noulBias = if let ce = calEntry {
+            ce.NoulLogitBias
+        } else {
+            options.NoulLogitBias
+        }
         var noulProb = 0.5
         if options.NoulMode == NoulScoringMode.RatingTokens1To9 {
-            noulProb = DecisionMath.NoulFromRatingDigits(results[0].LabelLogits, options.NoulTemperature)
+            noulProb = DecisionMath.NoulFromRatingDigits(results[0].LabelLogits, noulTemp)
         } else {
             let (fwdTrue, fwdFalse) = ExtractBinaryNoulLogits(branches[0], results[0])
             if branches.Count >= 2 && results.Count >= 2 {
                 let (revTrue, revFalse) = ExtractBinaryNoulLogits(branches[1], results[1])
-                noulProb = DecisionMath.NoulFromPermutedLogits(
-                    fwdTrue,
-                    fwdFalse,
-                    revTrue,
-                    revFalse,
-                    options.NoulTemperature,
-                    options.NoulLogitBias
-                )
+                noulProb = DecisionMath.NoulFromPermutedLogits(fwdTrue, fwdFalse, revTrue, revFalse, noulTemp, noulBias)
             } else {
-                noulProb = DecisionMath.NoulFromBinaryLogits(
-                    fwdTrue,
-                    fwdFalse,
-                    options.NoulTemperature,
-                    options.NoulLogitBias
-                )
+                noulProb = DecisionMath.NoulFromBinaryLogits(fwdTrue, fwdFalse, noulTemp, noulBias)
             }
         }
 

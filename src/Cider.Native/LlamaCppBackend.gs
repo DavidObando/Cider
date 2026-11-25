@@ -19,6 +19,7 @@ ITokenCountingBackend,
 IPromptLayoutProvider,
 ILabelTokenValidatingBackend,
 IEmbeddingBackend,
+IModelIdentityProvider,
 IDisposable {
     private let contextPool ContextSlotPool[LlamaContextSlot]
     private let embeddingRunner LlamaEmbeddingRunner
@@ -621,8 +622,19 @@ IDisposable {
 
     public prop ModelPath string -> modelPath
     public prop ModelName string -> modelName
-    public prop ModelHash string -> embeddingRunner.ModelHash
+    public prop ModelIdentifier string -> modelName
+    public prop ModelHash string -> GetModelHash(CancellationToken.None)
     public prop EmbeddingDimensions int32 -> embeddingRunner.Dimensions
+
+    public func GetModelHash(cancellationToken CancellationToken = default(CancellationToken)) string {
+        EnsureNotDisposed()
+        return embeddingRunner.GetOrComputeModelHash(cancellationToken)
+    }
+
+    public func GetModelHashAsync(cancellationToken CancellationToken = default(CancellationToken)) Task[string] {
+        EnsureNotDisposed()
+        return embeddingRunner.GetOrComputeModelHashAsync(cancellationToken)
+    }
     public prop VocabSize int32 -> nVocab
     public prop ContextWindowTokens int32 -> actualContextSize
     public prop IsHybridOrRecurrent bool -> isHybridOrRecurrent

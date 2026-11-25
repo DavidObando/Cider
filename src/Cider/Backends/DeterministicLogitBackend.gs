@@ -7,9 +7,13 @@ import System.Text
 import System.Threading
 import System.Threading.Tasks
 
-// Programmable in-memory ILogitBackend and IEmbeddingBackend for deterministic unit testing, calibration
-// fitting, permutation-invariance testing, token budgeting tests, and low-label-mass fault injection.
-public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend, IEmbeddingBackend {
+// Programmable in-memory ILogitBackend, IEmbeddingBackend, and IModelIdentityProvider for deterministic
+// unit testing, calibration fitting, permutation-invariance testing, token budgeting tests, and
+// low-label-mass fault injection.
+public class DeterministicLogitBackend : ILogitBackend,
+ITokenCountingBackend,
+IEmbeddingBackend,
+IModelIdentityProvider {
     public var ModelVersion string = "cider-deterministic-1.0"
     public var DefaultLabelMass float64 = 0.99
     public var PositionBiasFirstSlot float64 = 0.0
@@ -18,8 +22,12 @@ public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend, I
     public var SimulatedSuffixTokens int32 = 16
     // Configurable embedding vector dimensionality for deterministic embedding tests (must be > 0).
     public var EmbeddingDimensions int32 = 64
+    // Optional explicit 64-character lowercase SHA-256 hex model hash override for identity and calibration tests.
+    public var ModelHash string? = nil
     // Optional explicit SHA-256 hex model hash override for deterministic embedding provenance tests.
     public var EmbeddingModelHash string? = nil
+    // Optional per-(questionId, state) logit provider invoked before fixed SetQuestionLogits entries.
+    public var LogitProvider((string, StateValue) -> map[string, float64]?)? = nil
     // Configurable context window in tokens (0 = unbounded by default).
     private var contextWindowTokens int32 = 0
     // Optional custom token counter (text, addSpecial, parseSpecial) -> token count for deterministic tests.
@@ -28,6 +36,26 @@ public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend, I
     private let semanticLogits map[string, map[string, float64]] = map[string, map[string, float64]]{}
     private let questionLabelMass map[string, float64] = map[string, float64]{}
     public var LastPlannedBatch PlannedPromptBatch? = nil
+
+    public prop ModelIdentifier string -> ModelVersion
+
+    public func GetModelHash(cancellationToken CancellationToken = default(CancellationToken)) string {
+        cancellationToken.ThrowIfCancellationRequested()
+        if let explicitHash = ModelHash && explicitHash.Length > 0 {
+            return explicitHash
+        }
+        if let embHash = EmbeddingModelHash && embHash.Length > 0 {
+            return embHash
+        }
+        return EmbeddingMath.Sha256HexUtf8(ModelVersion)
+    }
+
+    public func GetModelHashAsync(cancellationToken CancellationToken = default(CancellationToken)) Task[string] {
+        if cancellationToken.IsCancellationRequested {
+            return Task.FromCanceled[string](cancellationToken)
+        }
+        return Task.FromResult[string](GetModelHash(cancellationToken))
+    }
 
     public prop ContextWindowTokens int32 {
         get -> contextWindowTokens
@@ -327,7 +355,10 @@ public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend, I
             let logits = [labelCount]float64
 
             var configuredMap map[string, float64]? = nil
-            if semanticLogits.TryGetValue(branch.QuestionId, out let foundMap) {
+            if let provider = LogitProvider {
+                configuredMap = provider(branch.QuestionId, request.State)
+            }
+            if configuredMap == nil && semanticLogits.TryGetValue(branch.QuestionId, out let foundMap) {
                 configuredMap = foundMap
             }
 
@@ -418,11 +449,7 @@ public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend, I
         } else {
             opts.Pooling
         }
-        let modelHash = if let explicitHash = EmbeddingModelHash && explicitHash.Length > 0 {
-            explicitHash
-        } else {
-            EmbeddingMath.Sha256HexUtf8(ModelVersion)
-        }
+        let modelHash = GetModelHash(cancellationToken)
 
         let count = texts.Length
         let embeddings = [count][]float32

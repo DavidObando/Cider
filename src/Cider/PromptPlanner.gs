@@ -228,7 +228,18 @@ public shared class PromptPlanner {
             cancellationToken.ThrowIfCancellationRequested()
             let nq = request.Questions[i]
             let q = nq.Definition
-            let requestedPerms = if request.Options.Permutations >= 1 {
+            let calPerm = if let cal = request.Options.Calibration {
+                if let entry = cal.GetEntry(nq.Id) {
+                    entry.Permutations
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+            let requestedPerms = if calPerm >= 1 {
+                calPerm
+            } else if request.Options.Permutations >= 1 {
                 request.Options.Permutations
             } else {
                 1
