@@ -2,9 +2,12 @@ package Cider.Native
 
 import Cider
 import System
+import System.Buffers.Binary
+import System.Globalization
 import System.IO
 import System.Runtime.InteropServices
 import System.Security.Cryptography
+import System.Text
 import System.Threading
 import System.Threading.Tasks
 
@@ -12,33 +15,166 @@ import System.Threading.Tasks
 // mid-load replacement or modification of the pathname is detected and rejected cleanly.
 internal data class BoundFileSnapshot(Length int64, LastWriteUtcTicks int64, HeadTailFingerprint string)
 
-// Cancellation-aware SHA-256 hasher bound to the exact GGUF file handle opened at model-load time.
-// Holding the read-only FileStream (with FileShare.Read | FileShare.Delete) until hashing completes
-// ensures replacing or unlinking the pathname after model load never alters or empties the provenance
-// digest, and streaming through IncrementalHash lets request timeouts, caller cancellation, and
-// Dispose() interrupt multi-GB hashing immediately without blocking the embedding context semaphore.
+// Holds the ordered set of read-only FileStreams and pre-load snapshots for a single-file or
+// multi-shard split GGUF model so every loaded shard is bound before native load, verified after
+// load, and included in a deterministic combined SHA-256 provenance digest.
+internal class BoundModelFiles : IDisposable {
+    public let Paths[]string
+    public let Snapshots[]BoundFileSnapshot
+    public let IsSplit bool
+    public let NativeLoadPath string
+    public let LoadedViaFileDescriptor bool
+    private var streams[]?FileStream
+
+    private init(
+        paths[]string,
+        streams[]FileStream,
+        snapshots[]BoundFileSnapshot,
+        isSplit bool,
+        nativeLoadPath string,
+        loadedViaFileDescriptor bool
+    ) {
+        Paths = paths
+        this.streams = streams
+        Snapshots = snapshots
+        IsSplit = isSplit
+        NativeLoadPath = nativeLoadPath
+        LoadedViaFileDescriptor = loadedViaFileDescriptor
+    }
+
+    public prop ShardCount int32 -> Paths.Length
+
+    // Verifies that every bound shard pathname still matches its pre-load handle and snapshot.
+    public func VerifyAllAfterLoad() {
+        if LoadedViaFileDescriptor {
+            return
+        }
+        guard let currentStreams = streams else {
+            throw ObjectDisposedException("BoundModelFiles")
+        }
+        for i in 0 ... currentStreams.Length {
+            BoundFileHasher.VerifyPathMatchesBoundStream(currentStreams[i], Paths[i], Snapshots[i])
+        }
+    }
+
+    // Transfers ownership of all bound shard streams into a BoundFileHasher.
+    public func DetachIntoHasher(ownerTypeName string) BoundFileHasher {
+        guard let currentStreams = streams else {
+            throw ObjectDisposedException("BoundModelFiles")
+        }
+        streams = nil
+        let asStreams = [currentStreams.Length]Stream
+        for i in 0 ... currentStreams.Length {
+            asStreams[i] = currentStreams[i]
+        }
+        return BoundFileHasher(asStreams, ownerTypeName)
+    }
+
+    // Computes the deterministic SHA-256 digest across all bound shard streams and disposes them.
+    public func ComputeCombinedHashAndDispose(cancellationToken CancellationToken = default(CancellationToken)) string {
+        guard let currentStreams = streams else {
+            throw ObjectDisposedException("BoundModelFiles")
+        }
+        streams = nil
+        let asStreams = [currentStreams.Length]Stream
+        for i in 0 ... currentStreams.Length {
+            asStreams[i] = currentStreams[i]
+        }
+        try {
+            return BoundFileHasher.ComputeSha256HexFromStreams(asStreams, cancellationToken)
+        } finally {
+            for s in currentStreams {
+                try {
+                    s.Dispose()
+                } catch (Exception) { }
+            }
+        }
+    }
+
+    public func (IDisposable) Dispose() {
+        Dispose()
+    }
+
+    public func Dispose() {
+        if let currentStreams = streams {
+            streams = nil
+            for s in currentStreams {
+                try {
+                    s.Dispose()
+                } catch (Exception) { }
+            }
+        }
+    }
+
+    shared {
+        public func OpenForModelLoad(filePath string) BoundModelFiles {
+            let (paths, isSplit) = BoundFileHasher.ResolveModelFilePaths(filePath)
+            let count = paths.Length
+            let openedStreams = [count]FileStream
+            let snapshots = [count]BoundFileSnapshot
+            var openedCount = 0
+            try {
+                for i in 0 ... count {
+                    let s = BoundFileHasher.OpenForModelLoad(paths[i])
+                    openedStreams[i] = s
+                    openedCount = openedCount + 1
+                    snapshots[i] = BoundFileHasher.CaptureSnapshot(s, paths[i])
+                }
+            } catch (Exception) {
+                for j in 0 ... openedCount {
+                    try {
+                        openedStreams[j].Dispose()
+                    } catch (Exception) { }
+                }
+                rethrow
+            }
+
+            let (loadPath, viaFd) = if !isSplit && count == 1 {
+                BoundFileHasher.ResolveNativeLoadPath(openedStreams[0], filePath)
+            } else {
+                (filePath, false)
+            }
+            return BoundModelFiles(paths, openedStreams, snapshots, isSplit, loadPath, viaFd)
+        }
+    }
+}
+
+// Cancellation-aware SHA-256 hasher bound to the exact GGUF file handle(s) opened at model-load time.
+// Holding the read-only FileStream(s) until hashing completes ensures replacing or unlinking any
+// shard pathname after model load never alters or empties the provenance digest, and streaming
+// through IncrementalHash lets request timeouts, caller cancellation, and Dispose() interrupt
+// multi-GB hashing immediately without blocking the embedding context semaphore.
 internal class BoundFileHasher : IDisposable {
     private let hashSemaphore SemaphoreSlim = SemaphoreSlim(1, 1)
     private let disposeCts CancellationTokenSource = CancellationTokenSource()
     private let ownerTypeName string
-    private var boundStream Stream?
+    private var boundStreams[]?Stream
     private var cachedHash string? = nil
     private var disposed int32 = 0
     internal var OnChunkRead(() -> void)? = nil
 
     public init(stream Stream?, ownerTypeName string) {
-        boundStream = stream
+        boundStreams = if let s = stream {
+            []Stream{s}
+        } else {
+            nil
+        }
+        this.ownerTypeName = ownerTypeName
+    }
+
+    public init(streams[]?Stream, ownerTypeName string) {
+        boundStreams = streams
         this.ownerTypeName = ownerTypeName
     }
 
     private init(precomputedHash string, ownerTypeName string) {
-        boundStream = nil
+        boundStreams = nil
         cachedHash = precomputedHash
         this.ownerTypeName = ownerTypeName
     }
 
     public prop IsCached bool -> Volatile.Read(in cachedHash) != nil
-    public prop HasOpenStream bool -> Volatile.Read(in boundStream) != nil
+    public prop HasOpenStream bool -> Volatile.Read(in boundStreams) != nil
 
     public func GetOrComputeHash(cancellationToken CancellationToken = default(CancellationToken)) string {
         if let existing = Volatile.Read(in cachedHash) {
@@ -62,10 +198,10 @@ internal class BoundFileHasher : IDisposable {
                 return existing
             }
             EnsureNotDisposed()
-            guard let stream = boundStream else {
+            guard let streams = boundStreams && streams.Length > 0 else {
                 throw InvalidOperationException("Bound GGUF file stream is unavailable for provenance hashing.")
             }
-            let digest = BoundFileHasher.ComputeSha256HexFromStream(stream, linkedCts.Token, OnChunkRead)
+            let digest = BoundFileHasher.ComputeSha256HexFromStreams(streams, linkedCts.Token, OnChunkRead)
             Volatile.Write(ref cachedHash, digest)
             CloseBoundStreamLocked()
             return digest
@@ -102,10 +238,14 @@ internal class BoundFileHasher : IDisposable {
                     return existing
                 }
                 EnsureNotDisposed()
-                guard let stream = boundStream else {
+                guard let streams = boundStreams && streams.Length > 0 else {
                     throw InvalidOperationException("Bound GGUF file stream is unavailable for provenance hashing.")
                 }
-                let digest = await BoundFileHasher.ComputeSha256HexFromStreamAsync(stream, linkedCts.Token, OnChunkRead)
+                let digest = await BoundFileHasher.ComputeSha256HexFromStreamsAsync(
+                    streams,
+                    linkedCts.Token,
+                    OnChunkRead
+                )
                     .ConfigureAwait(false)
                 Volatile.Write(ref cachedHash, digest)
                 CloseBoundStreamLocked()
@@ -153,11 +293,13 @@ internal class BoundFileHasher : IDisposable {
     }
 
     private func CloseBoundStreamLocked() {
-        if let s = boundStream {
-            boundStream = nil
-            try {
-                s.Dispose()
-            } catch (Exception) { }
+        if let streams = boundStreams {
+            boundStreams = nil
+            for s in streams {
+                try {
+                    s.Dispose()
+                } catch (Exception) { }
+            }
         }
     }
 
@@ -188,33 +330,82 @@ internal class BoundFileHasher : IDisposable {
             return BoundFileSnapshot(len, mtimeTicks, fingerprint)
         }
 
-        // Returns true when filePath uses llama.cpp's split-GGUF shard naming convention
-        // (`<prefix>-<index>-of-<count>.gguf`, e.g. `model-00001-of-00003.gguf`), where llama.cpp
-        // derives sibling shard paths from the filename string.
-        public func IsSplitGgufPath(filePath string) bool {
+        // Parses llama.cpp's split-GGUF shard naming convention (`<prefix>-<index>-of-<count>.gguf`).
+        internal func TryParseSplitGgufPath(filePath string)(
+            isSplit bool,
+            directory string,
+            stemPrefix string,
+            indexWidth int32,
+            totalCount int32,
+            extension string
+        ) {
             if string.IsNullOrWhiteSpace(filePath) {
-                return false
+                return false, "", "", 0, 0, ""
             }
             let fileName = Path.GetFileName(filePath)
             if !fileName.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) {
-                return false
+                return false, "", "", 0, 0, ""
             }
+            let ext = fileName[(fileName.Length - 5) ..]
             let stem = fileName[.. (fileName.Length - 5)]
             let ofIdx = stem.LastIndexOf("-of-", StringComparison.OrdinalIgnoreCase)
             if ofIdx <= 1 {
-                return false
+                return false, "", "", 0, 0, ""
             }
             let totalPart = stem[(ofIdx + 4) ..]
             if !IsAsciiDigits(totalPart) {
-                return false
+                return false, "", "", 0, 0, ""
             }
             let prefix = stem[.. ofIdx]
             let dashIdx = prefix.LastIndexOf('-')
             if dashIdx < 0 || dashIdx >= prefix.Length - 1 {
-                return false
+                return false, "", "", 0, 0, ""
             }
             let indexPart = prefix[(dashIdx + 1) ..]
-            return IsAsciiDigits(indexPart)
+            if !IsAsciiDigits(indexPart) {
+                return false, "", "", 0, 0, ""
+            }
+            if !Int32.TryParse(totalPart, NumberStyles.None, CultureInfo.InvariantCulture, out let parsedTotal) ||
+                parsedTotal < 1 ||
+                parsedTotal > 1024 {
+                return false, "", "", 0, 0, ""
+            }
+            let dir = Path.GetDirectoryName(filePath) ?? ""
+            let basePrefix = prefix[.. dashIdx]
+            let width = Math.Max(indexPart.Length, totalPart.Length)
+            return true, dir, basePrefix, width, parsedTotal, ext
+        }
+
+        // Returns true when filePath uses llama.cpp's split-GGUF shard naming convention
+        // (`<prefix>-<index>-of-<count>.gguf`, e.g. `model-00001-of-00003.gguf`), where llama.cpp
+        // derives sibling shard paths from the filename string.
+        public func IsSplitGgufPath(filePath string) bool {
+            let (isSplit, _, _, _, _, _) = TryParseSplitGgufPath(filePath)
+            return isSplit
+        }
+
+        // Resolves all ordered shard paths (`1..count`) for a split GGUF, or returns `[filePath]`
+        // for a single-file GGUF.
+        public func ResolveModelFilePaths(filePath string)(paths[]string, isSplit bool) {
+            let (parsedSplit, dir, basePrefix, width, totalCount, ext) = TryParseSplitGgufPath(filePath)
+            if !parsedSplit {
+                return []string{filePath}, false
+            }
+            if totalCount <= 1 {
+                return []string{filePath}, true
+            }
+            let totalFormatted = totalCount.ToString("D$width", CultureInfo.InvariantCulture)
+            let shards = [totalCount]string
+            for shardNum in 1 ... (totalCount + 1) {
+                let idxFormatted = shardNum.ToString("D$width", CultureInfo.InvariantCulture)
+                let shardName = "$basePrefix-$idxFormatted-of-$totalFormatted$ext"
+                shards[shardNum - 1] = if dir.Length > 0 {
+                    Path.Combine(dir, shardName)
+                } else {
+                    shardName
+                }
+            }
+            return shards, true
         }
 
         private func IsAsciiDigits(value string) bool {
@@ -331,46 +522,102 @@ internal class BoundFileHasher : IDisposable {
             stream Stream,
             cancellationToken CancellationToken = default(CancellationToken),
             onChunkRead(() -> void)? = nil
+        ) string -> ComputeSha256HexFromStreams([]Stream{stream}, cancellationToken, onChunkRead)
+
+        public func ComputeSha256HexFromStreams(
+            streams[]Stream,
+            cancellationToken CancellationToken = default(CancellationToken),
+            onChunkRead(() -> void)? = nil
         ) string {
-            if stream.CanSeek {
-                stream.Seek(0L, SeekOrigin.Begin)
-            }
             using let hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
+            let isMultiShard = streams.Length > 1
+            if isMultiShard {
+                let header = Encoding.UTF8.GetBytes("cider-split-gguf-v1\n")
+                hasher.AppendData(header)
+                let countBuf = [4]uint8
+                BinaryPrimitives.WriteInt32LittleEndian(countBuf.AsSpan(), streams.Length)
+                hasher.AppendData(countBuf)
+            }
+            let shardMetaBuf = [12]uint8
             let buffer = [HashChunkBytes]uint8
-            while true {
-                cancellationToken.ThrowIfCancellationRequested()
-                let read = stream.Read(buffer, 0, buffer.Length)
-                if read <= 0 {
-                    break
+            for sIdx in 0 ... streams.Length {
+                let stream = streams[sIdx]
+                if stream.CanSeek {
+                    stream.Seek(0L, SeekOrigin.Begin)
                 }
-                hasher.AppendData(buffer, 0, read)
-                if let hook = onChunkRead {
-                    hook()
+                if isMultiShard {
+                    BinaryPrimitives.WriteInt32LittleEndian(shardMetaBuf.AsSpan(0, 4), sIdx)
+                    let shardLen = if stream.CanSeek {
+                        stream.Length
+                    } else {
+                        -1L
+                    }
+                    BinaryPrimitives.WriteInt64LittleEndian(shardMetaBuf.AsSpan(4, 8), shardLen)
+                    hasher.AppendData(shardMetaBuf)
+                }
+                while true {
+                    cancellationToken.ThrowIfCancellationRequested()
+                    let read = stream.Read(buffer, 0, buffer.Length)
+                    if read <= 0 {
+                        break
+                    }
+                    hasher.AppendData(buffer, 0, read)
+                    if let hook = onChunkRead {
+                        hook()
+                    }
                 }
             }
             cancellationToken.ThrowIfCancellationRequested()
             return EmbeddingMath.ToLowerHex(hasher.GetHashAndReset())
         }
 
-        public async func ComputeSha256HexFromStreamAsync(
+        public func ComputeSha256HexFromStreamAsync(
             stream Stream,
             cancellationToken CancellationToken = default(CancellationToken),
             onChunkRead(() -> void)? = nil
+        ) Task[string] -> ComputeSha256HexFromStreamsAsync([]Stream{stream}, cancellationToken, onChunkRead)
+
+        public async func ComputeSha256HexFromStreamsAsync(
+            streams[]Stream,
+            cancellationToken CancellationToken = default(CancellationToken),
+            onChunkRead(() -> void)? = nil
         ) string {
-            if stream.CanSeek {
-                stream.Seek(0L, SeekOrigin.Begin)
-            }
             using let hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
+            let isMultiShard = streams.Length > 1
+            if isMultiShard {
+                let header = Encoding.UTF8.GetBytes("cider-split-gguf-v1\n")
+                hasher.AppendData(header)
+                let countBuf = [4]uint8
+                BinaryPrimitives.WriteInt32LittleEndian(countBuf.AsSpan(), streams.Length)
+                hasher.AppendData(countBuf)
+            }
+            let shardMetaBuf = [12]uint8
             let buffer = [HashChunkBytes]uint8
-            while true {
-                cancellationToken.ThrowIfCancellationRequested()
-                let read = await stream.ReadAsync(buffer, 0, buffer.Length, cancellationToken).ConfigureAwait(false)
-                if read <= 0 {
-                    break
+            for sIdx in 0 ... streams.Length {
+                let stream = streams[sIdx]
+                if stream.CanSeek {
+                    stream.Seek(0L, SeekOrigin.Begin)
                 }
-                hasher.AppendData(buffer, 0, read)
-                if let hook = onChunkRead {
-                    hook()
+                if isMultiShard {
+                    BinaryPrimitives.WriteInt32LittleEndian(shardMetaBuf.AsSpan(0, 4), sIdx)
+                    let shardLen = if stream.CanSeek {
+                        stream.Length
+                    } else {
+                        -1L
+                    }
+                    BinaryPrimitives.WriteInt64LittleEndian(shardMetaBuf.AsSpan(4, 8), shardLen)
+                    hasher.AppendData(shardMetaBuf)
+                }
+                while true {
+                    cancellationToken.ThrowIfCancellationRequested()
+                    let read = await stream.ReadAsync(buffer, 0, buffer.Length, cancellationToken).ConfigureAwait(false)
+                    if read <= 0 {
+                        break
+                    }
+                    hasher.AppendData(buffer, 0, read)
+                    if let hook = onChunkRead {
+                        hook()
+                    }
                 }
             }
             cancellationToken.ThrowIfCancellationRequested()
@@ -1252,23 +1499,15 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
             rethrow
         }
 
-        // Open the exact GGUF file before model load, bind native loading to the same inode/identity
-        // (/proc/self/fd/<fd> on Linux, FileShare.Read on Windows, plus post-load identity check), and
-        // precompute its SHA-256 digest during initialization so provenance always matches loaded weights.
+        // Open all GGUF file shard(s) before model load, bind native loading to the same identity
+        // (/proc/self/fd/<fd> for single-file GGUFs on Linux, FileShare.Read on Windows, plus
+        // post-load verification across every shard), and precompute the deterministic SHA-256 digest
+        // during initialization so provenance always matches all loaded weights.
         var precomputedHash = ""
-        var boundStream FileStream? = nil
-        var preSnapshot BoundFileSnapshot = BoundFileSnapshot(0L, 0L, "")
-        var nativeLoadPath = validPath
-        var loadedViaFd = false
+        var boundFiles BoundModelFiles? = nil
         try {
-            let opened = BoundFileHasher.OpenForModelLoad(validPath)
-            boundStream = opened
-            preSnapshot = BoundFileHasher.CaptureSnapshot(opened, validPath)
-            let (resolvedLoadPath, viaFd) = BoundFileHasher.ResolveNativeLoadPath(opened, validPath)
-            nativeLoadPath = resolvedLoadPath
-            loadedViaFd = viaFd
+            boundFiles = BoundModelFiles.OpenForModelLoad(validPath)
         } catch (Exception) {
-            boundStream?.Dispose()
             scopeReg?.Dispose()
             rethrow
         }
@@ -1288,9 +1527,9 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
                 threads,
                 threadsBatch
             )
-            loaded = LlamaLoadedModel.Load(nativeLoadPath, options, initialParams)
+            loaded = LlamaLoadedModel.Load(boundFiles.NativeLoadPath, options, initialParams)
         } catch (Exception) {
-            boundStream?.Dispose()
+            boundFiles.Dispose()
             abortControl.FreeNative()
             scopeReg?.Dispose()
             rethrow
@@ -1308,12 +1547,9 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
 
         var initialCtx = loaded.Context
         try {
-            if !loadedViaFd {
-                BoundFileHasher.VerifyPathMatchesBoundStream(boundStream, validPath, preSnapshot)
-            }
-            precomputedHash = BoundFileHasher.ComputeSha256HexFromStream(boundStream, CancellationToken.None)
-            boundStream.Dispose()
-            boundStream = nil
+            boundFiles.VerifyAllAfterLoad()
+            precomputedHash = boundFiles.ComputeCombinedHashAndDispose(CancellationToken.None)
+            boundFiles = nil
             vocabPtr = LlamaCppInterop.llama_model_get_vocab(loaded.Model)
             let isEncOnly = LlamaCppInterop.llama_model_has_encoder(loaded.Model) != uint8(0) &&
                 LlamaCppInterop.llama_model_has_decoder(loaded.Model) == uint8(0)
@@ -1346,7 +1582,7 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
             )
             logRegistration = scopeReg
         } catch (Exception) {
-            boundStream?.Dispose()
+            boundFiles?.Dispose()
             if initialCtx != IntPtr.Zero {
                 try {
                     LlamaCppInterop.llama_set_abort_callback(initialCtx, IntPtr.Zero, IntPtr.Zero)

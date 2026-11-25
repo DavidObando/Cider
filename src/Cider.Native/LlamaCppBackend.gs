@@ -236,22 +236,14 @@ IDisposable {
             rethrow
         }
 
-        // Retain a read-only handle to the exact GGUF file opened for model loading and bind native
-        // loading to the same inode/identity (/proc/self/fd/<fd> on Linux, FileShare.Read on Windows,
-        // plus post-load identity check) so ModelHash always describes the exact loaded weights.
-        var boundModelStream FileStream? = nil
-        var preSnapshot BoundFileSnapshot = BoundFileSnapshot(0L, 0L, "")
-        var nativeLoadPath = validPath
-        var loadedViaFd = false
+        // Retain read-only handles to every GGUF file shard opened for model loading and bind native
+        // loading to the same identity (/proc/self/fd/<fd> for single-file GGUFs on Linux,
+        // FileShare.Read on Windows, plus post-load verification across all shards) so ModelHash
+        // always describes the exact loaded weights across every shard.
+        var boundFiles BoundModelFiles? = nil
         try {
-            let opened = BoundFileHasher.OpenForModelLoad(validPath)
-            boundModelStream = opened
-            preSnapshot = BoundFileHasher.CaptureSnapshot(opened, validPath)
-            let (resolvedLoadPath, viaFd) = BoundFileHasher.ResolveNativeLoadPath(opened, validPath)
-            nativeLoadPath = resolvedLoadPath
-            loadedViaFd = viaFd
+            boundFiles = BoundModelFiles.OpenForModelLoad(validPath)
         } catch (Exception) {
-            boundModelStream?.Dispose()
             for s in 0 ... maxConcurrency {
                 abortControls[s].FreeNative()
             }
@@ -261,9 +253,9 @@ IDisposable {
 
         var loaded LlamaLoadedModel
         try {
-            loaded = LlamaLoadedModel.LoadPool(nativeLoadPath, options, contextParamsPerSlot)
+            loaded = LlamaLoadedModel.LoadPool(boundFiles.NativeLoadPath, options, contextParamsPerSlot)
         } catch (Exception) {
-            boundModelStream?.Dispose()
+            boundFiles.Dispose()
             for s in 0 ... maxConcurrency {
                 abortControls[s].FreeNative()
             }
@@ -284,9 +276,7 @@ IDisposable {
         }
 
         try {
-            if !loadedViaFd {
-                BoundFileHasher.VerifyPathMatchesBoundStream(boundModelStream, validPath, preSnapshot)
-            }
+            boundFiles.VerifyAllAfterLoad()
             vocabPtr = LlamaCppInterop.llama_model_get_vocab(loadedModel)
             nVocab = LlamaCppInterop.llama_vocab_n_tokens(vocabPtr)
             isHybridOrRecurrent = LlamaCppInterop.llama_model_is_hybrid(loadedModel) != uint8(0) ||
@@ -329,9 +319,8 @@ IDisposable {
             actualContextSize = int32(Math.Min(minResolvedCtx, uint32(Int32.MaxValue)))
             contextPool = ContextSlotPool[LlamaContextSlot](slots)
             let embedAbortControl = SlotAbortControl()
-            let streamForHasher = boundModelStream
-            boundModelStream = nil
-            let modelFileHasher = BoundFileHasher(streamForHasher, "LlamaCppBackend")
+            let modelFileHasher = boundFiles.DetachIntoHasher("LlamaCppBackend")
+            boundFiles = nil
             try {
                 embeddingRunner = LlamaEmbeddingRunner(
                     loadedModel,
@@ -355,7 +344,7 @@ IDisposable {
             }
             logRegistration = scopeReg
         } catch (Exception) {
-            boundModelStream?.Dispose()
+            boundFiles?.Dispose()
             for s in 0 ... createdContexts.Length {
                 let ctx = createdContexts[s]
                 if ctx != IntPtr.Zero {

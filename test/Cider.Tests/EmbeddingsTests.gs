@@ -915,4 +915,59 @@ public class EmbeddingsTests {
             } catch (Exception) { }
         }
     }
+
+    @Fact
+    public async func BoundModelFiles_SplitGguf_BindsVerifiesAndHashesAllShardsDeterministically() {
+        let scratchDir = MakeShortScratchDir("shd")
+        try {
+            let shard1 = Path.Combine(scratchDir, "model-00001-of-00002.gguf")
+            let shard2 = Path.Combine(scratchDir, "model-00002-of-00002.gguf")
+            File.WriteAllBytes(shard1, Encoding.UTF8.GetBytes("shard-one-weights-v1"))
+            File.WriteAllBytes(shard2, Encoding.UTF8.GetBytes("shard-two-weights-v1"))
+
+            // 1. Opening either shard resolves both shards in 1..2 order, preserves pathname, and produces
+            //    the exact same deterministic combined digest regardless of which shard path was passed.
+            var hashInitial = ""
+            using let boundFrom1 = BoundModelFiles.OpenForModelLoad(shard1)
+            Assert.True(boundFrom1.IsSplit)
+            Assert.Equal(2, boundFrom1.ShardCount)
+            Assert.Equal(shard1, boundFrom1.NativeLoadPath)
+            Assert.False(boundFrom1.LoadedViaFileDescriptor)
+            boundFrom1.VerifyAllAfterLoad()
+            using let hasher1 = boundFrom1.DetachIntoHasher("TestSplit")
+            hashInitial = await hasher1.GetOrComputeHashAsync(CancellationToken.None)
+            Assert.Equal(64, hashInitial.Length)
+            Assert.False(hasher1.HasOpenStream)
+
+            using let boundFrom2 = BoundModelFiles.OpenForModelLoad(shard2)
+            Assert.Equal(2, boundFrom2.ShardCount)
+            let hashFrom2 = boundFrom2.ComputeCombinedHashAndDispose(CancellationToken.None)
+            Assert.Equal(hashInitial, hashFrom2)
+
+            // 2. Modifying sibling shard 2 changes the combined ModelHash while shard 1 is untouched.
+            File.WriteAllBytes(shard2, Encoding.UTF8.GetBytes("shard-two-weights-v2-modified"))
+            using let boundModified = BoundModelFiles.OpenForModelLoad(shard1)
+            let hashModified = boundModified.ComputeCombinedHashAndDispose(CancellationToken.None)
+            Assert.Equal(64, hashModified.Length)
+            Assert.NotEqual(hashInitial, hashModified)
+
+            // 3. Replacing sibling shard 2 between open and post-load verify fails VerifyAllAfterLoad
+            //    on Unix (and is blocked by FileShare.Read on Windows).
+            using let boundMidLoad = BoundModelFiles.OpenForModelLoad(shard1)
+            let replacementShard2 = Path.Combine(scratchDir, "replacement-shard2.gguf")
+            File.WriteAllBytes(replacementShard2, Encoding.UTF8.GetBytes("swapped-shard-two-mid-load"))
+            if !OperatingSystem.IsWindows() {
+                File.Move(replacementShard2, shard2, true)
+                Assert.Throws[IOException](() -> boundMidLoad.VerifyAllAfterLoad())
+            } else {
+                Assert.Throws[IOException](() -> File.Delete(shard2))
+            }
+        } finally {
+            try {
+                if Directory.Exists(scratchDir) {
+                    Directory.Delete(scratchDir, true)
+                }
+            } catch (Exception) { }
+        }
+    }
 }
