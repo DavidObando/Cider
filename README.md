@@ -81,6 +81,14 @@ dotnet add package Cider.Native
 dotnet tool install --global Cider.Server
 ```
 
+## NativeAOT Compatibility
+
+Both **`Cider.NET`** and **`Cider.Native`** are marked `<IsAotCompatible>true</IsAotCompatible>` (emitting `IsTrimmable=True` and `IsAotCompatible=True` assembly metadata) and are safe to embed in-process inside NativeAOT hosts (`<PublishAot>true</PublishAot>`) across Linux, Windows, and macOS (`x64` and `arm64`):
+
+- Zero reflection-based JSON serialization (`JsonDocument` / `CanonicalJson` only) and zero `IL2xxx`/`IL3xxx` trim or AOT warnings across all types in both libraries.
+- Pure blittable `@StructLayout(LayoutKind.Sequential)` P/Invoke interop, statically rooted unmanaged callbacks, and `NativeLibrary.SetDllImportResolver` + `AppContext.BaseDirectory` resolution.
+- Verified in CI on `ubuntu-latest`, `windows-latest`, and `macos-latest` via [`test/Cider.AotSmoke`](test/Cider.AotSmoke) (publishing with `PublishAot=true`, rooting both libraries in full, treating all `IL2xxx`/`IL3xxx` diagnostics as errors, and asserting exact JIT/NativeAOT decision parity). See [ADR-0014](docs/adr/0014-native-aot-compatibility.md).
+
 ## Design Document & ADRs
 
 See **[`docs/DESIGN.md`](docs/DESIGN.md)** for the full architecture and engineering specification, and **[`docs/adr/`](docs/adr/)** for the Architecture Decision Records (starting from [`0000-template.md`](docs/adr/0000-template.md)). `docs/DESIGN.md` covers:

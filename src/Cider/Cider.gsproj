@@ -5,6 +5,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>Cider</AssemblyName>
     <RootNamespace>Cider</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
     <PackageId>Cider.NET</PackageId>
     <Title>Cider.NET — System One Decision Model Library for .NET</Title>
     <Description>Low-level Jev-compatible System One decision model library (Choice, Score, Noul) for .NET written in G#, supporting small Qwen models via in-process GGUF or Ollama/SystemOne HTTP backends.</Description>
