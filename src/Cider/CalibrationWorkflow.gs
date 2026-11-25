@@ -347,7 +347,15 @@ public shared class CalibrationWorkflow {
         let sortedCorrect = [n]bool
         var totalCorrect = 0
         for i in 0 ... n {
-            sortedConfs[i] = Math.Clamp(confidences[i], 0.0, 1.0)
+            let rawConf = confidences[i]
+            if !Double.IsFinite(rawConf) {
+                throw ArgumentOutOfRangeException(
+                    "confidences",
+                    rawConf,
+                    "Confidence at index $i must be a finite number (got $rawConf)."
+                )
+            }
+            sortedConfs[i] = Math.Clamp(rawConf, 0.0, 1.0)
             let ok = correct[i]
             sortedCorrect[i] = ok
             if ok {
@@ -380,13 +388,13 @@ public shared class CalibrationWorkflow {
             if cov > 0.0 && cov + 1e-12 >= minSelectiveCoverage && acc + 1e-12 >= targetSelectiveAccuracy {
                 return tau, acc, cov
             }
-            // Drop all samples tied at tau before advancing to the next strictly higher threshold.
-            while idx < n && sortedConfs[idx] == tau {
+            // Drop the current sample and any samples tied at tau before advancing to the next strictly higher threshold.
+            do {
                 if sortedCorrect[idx] {
                     remainingCorrect = remainingCorrect - 1
                 }
                 idx = idx + 1
-            }
+            } while idx < n && sortedConfs[idx] == tau
         }
 
         cancellationToken.ThrowIfCancellationRequested()

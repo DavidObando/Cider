@@ -1016,6 +1016,25 @@ public class CalibrationWorkflowTests {
         Assert.Null(tLarge)
         Assert.Equal(0.0, accLarge, 12)
         Assert.Equal(0.0, covLarge, 12)
+
+        // NaN and non-finite confidences are rejected immediately instead of hanging
+        Assert.Throws[ArgumentOutOfRangeException](
+            () -> CalibrationWorkflow.SuggestConfidenceThreshold([]float64{Double.NaN}, []bool{false}, 0.90)
+        )
+        Assert.Throws[ArgumentOutOfRangeException](
+            () -> CalibrationWorkflow.SuggestConfidenceThreshold(
+                []float64{0.8, Double.PositiveInfinity},
+                []bool{true, false},
+                0.90
+            )
+        )
+        Assert.Throws[ArgumentOutOfRangeException](
+            () -> CalibrationWorkflow.SuggestConfidenceThreshold(
+                []float64{Double.NegativeInfinity},
+                []bool{false},
+                0.90
+            )
+        )
     }
 
     @Fact
