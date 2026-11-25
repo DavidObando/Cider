@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+    <IlcSingleWarn>false</IlcSingleWarn>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <IlcTreatWarningsAsErrors>true</IlcTreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(CiderPackageVersion)' != ''">
+    <_CiderAotSmokeRid Condition="'$(CiderTargetRid)' != ''">$(CiderTargetRid)</_CiderAotSmokeRid>
+    <_CiderAotSmokeRid Condition="'$(_CiderAotSmokeRid)' == '' and '$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</_CiderAotSmokeRid>
+    <_CiderAotSmokeRid Condition="'$(_CiderAotSmokeRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</_CiderAotSmokeRid>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(CiderPackageVersion)' == ''">
+    <ProjectReference Include="..\..\src\Cider\Cider.gsproj" />
+    <ProjectReference Include="..\..\src\Cider.Native\Cider.Native.gsproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(CiderPackageVersion)' != ''">
+    <PackageReference Include="Cider.NET" Version="$(CiderPackageVersion)" />
+    <PackageReference Include="Cider.Native" Version="$(CiderPackageVersion)" />
+    <PackageReference Include="Cider.Native.Runtime.$(_CiderAotSmokeRid)" Version="$(CiderPackageVersion)" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(PublishAot)' == 'true'">
+    <TrimmerRootAssembly Include="Cider" RootMode="All" />
+    <TrimmerRootAssembly Include="Cider.Native" RootMode="All" />
+  </ItemGroup>
+
+  <Import Project="..\..\build\Cider.HostNativeRuntime.targets"
+          Condition="'$(CiderPackageVersion)' == '' and Exists('..\..\build\Cider.HostNativeRuntime.targets')" />
+
+</Project>

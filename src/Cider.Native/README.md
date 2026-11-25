@@ -162,6 +162,10 @@ undefined symbols) and point `GGML_BACKEND_PATH` at the module:
 
 The CUDA and Vulkan devices of one card are then both listed; `auto` prefers CUDA.
 
+## NativeAOT Compatibility
+
+`Cider.Native` is marked `<IsAotCompatible>true</IsAotCompatible>` and verified in CI under `PublishAot=true` on Linux, Windows, and macOS with zero `IL2xxx`/`IL3xxx` warnings and exact JIT/NativeAOT parity. When publishing a NativeAOT host for a target RID, include `<PackageReference Include="Cider.Native.Runtime.<rid>" Version="..." />` alongside `Cider.Native` so the prebuilt `libllama`/`ggml` shared libraries are copied next to the native executable.
+
 ## License
 
 MIT — see [LICENSE](https://github.com/DavidObando/Cider/blob/main/LICENSE).

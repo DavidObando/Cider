@@ -88,6 +88,14 @@ jobs:
           name: nuget-packages
           path: out/bin/Release/nupkgs/*
 
+      - name: Upload NativeAOT smoke sample sources
+        uses: actions/upload-artifact@v5
+        with:
+          name: aot-smoke-src
+          path: |
+            test/Cider.AotSmoke/Cider.AotSmoke.csproj
+            test/Cider.AotSmoke/Program.cs
+
   server-native-smoke:
     needs: [build]
     strategy:
@@ -128,9 +136,84 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
+  native-aot-smoke:
+    needs: [build]
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Ensure NativeAOT linker prerequisites on Linux
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang zlib1g-dev
+          fi
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: nuget-packages
+          path: ./nupkgs
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: aot-smoke-src
+          path: ./aot-smoke
+
+      - name: Publish NativeAOT smoke sample and verify JIT/AOT parity
+        shell: pwsh
+        run: |
+          $env:NUGET_PACKAGES = Join-Path $env:RUNNER_TEMP "cider-aot-smoke-packages"
+          $package = Get-ChildItem ./nupkgs/Cider.NET.*.nupkg
+          $version = $package.Name -replace '^Cider\.NET\.(.*)\.nupkg$', '$1'
+          $arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'arm64' } else { 'x64' }
+          $osPrefix = if ($IsWindows) { 'win' } elseif ($IsMacOS) { 'osx' } else { 'linux' }
+          $rid = "$osPrefix-$arch"
+          $nupkgsFull = (Resolve-Path ./nupkgs).Path
+          @"
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="local" value="$nupkgsFull" />
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          "@ | Set-Content ./aot-smoke/NuGet.Config
+
+          dotnet build ./aot-smoke/Cider.AotSmoke.csproj -c Release -p:CiderPackageVersion=$version -p:CiderTargetRid=$rid --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $jitOutput = (& dotnet run --project ./aot-smoke/Cider.AotSmoke.csproj -c Release --no-build -p:CiderPackageVersion=$version -p:CiderTargetRid=$rid) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          dotnet publish ./aot-smoke/Cider.AotSmoke.csproj -c Release -r $rid -p:PublishAot=true -p:CiderPackageVersion=$version -p:CiderTargetRid=$rid -o ./aot-pub --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $exe = if ($IsWindows) { "./aot-pub/Cider.AotSmoke.exe" } else { "./aot-pub/Cider.AotSmoke" }
+          $aotOutput = (& $exe) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $jitNorm = $jitOutput.Replace("`r`n", "`n").Trim()
+          $aotNorm = $aotOutput.Replace("`r`n", "`n").Trim()
+          if (-not [string]::Equals($jitNorm, $aotNorm, [System.StringComparison]::Ordinal)) {
+            Write-Host "=== JIT OUTPUT ==="
+            Write-Host $jitNorm
+            Write-Host "=== NATIVEAOT OUTPUT ==="
+            Write-Host $aotNorm
+            Write-Error "NativeAOT output differed from JIT output on $rid."
+            exit 1
+          }
+          Write-Host "NativeAOT parity verified on $rid (Cider $version):"
+          Write-Host $aotNorm
+
   publish-verify:
-    needs: [build, server-native-smoke]
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' && needs.server-native-smoke.result == 'success' }}
+    needs: [build, server-native-smoke, native-aot-smoke]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' && needs.server-native-smoke.result == 'success' && needs.native-aot-smoke.result == 'success' }}
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.verify.outputs.version }}

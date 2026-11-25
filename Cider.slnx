@@ -21,6 +21,7 @@
     <Project Path="bench/Cider.Bench/Cider.Bench.gsproj" Type="C#" />
   </Folder>
   <Folder Name="/test/">
+    <Project Path="test/Cider.AotSmoke/Cider.AotSmoke.csproj" Type="C#" />
     <Project Path="test/Cider.Tests/Cider.Tests.gsproj" Type="C#" />
   </Folder>
 </Solution>

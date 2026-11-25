@@ -5,6 +5,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>Cider.Native</AssemblyName>
     <RootNamespace>Cider.Native</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
     <PackageId>Cider.Native</PackageId>
     <Title>Cider.Native — In-Process GGUF &amp; Metal/CPU Engine for Cider</Title>
     <Description>In-process GGUF v3 weight loader, byte-level BPE tokenizer, K-row selective LM-head projection engine, and libllama Metal/CPU P/Invoke backend for Cider.NET.</Description>
