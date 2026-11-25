@@ -89,14 +89,23 @@ Both **`Cider.NET`** and **`Cider.Native`** are marked `<IsAotCompatible>true</I
 - Pure blittable `@StructLayout(LayoutKind.Sequential)` P/Invoke interop, statically rooted unmanaged callbacks, and `NativeLibrary.SetDllImportResolver` + `AppContext.BaseDirectory` resolution.
 - Verified in CI on `ubuntu-latest`, `windows-latest`, and `macos-latest` via [`test/Cider.AotSmoke`](test/Cider.AotSmoke) (publishing with `PublishAot=true`, rooting both libraries in full, treating all `IL2xxx`/`IL3xxx` diagnostics as errors, and asserting exact JIT/NativeAOT decision parity). See [ADR-0014](docs/adr/0014-native-aot-compatibility.md).
 
+## Benchmarks & Empirical Evidence
+
+See **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** for reproducible cross-platform measurements (load time, RSS memory, fresh vs. warm `StateFirstV1` latency across `128–2,048` token states, 56-item accuracy/calibration, and 24-pair behavioral prompt-injection testing) on Linux x64 Vulkan GPU, Linux x64 CPU-only, and Apple M5 Max Metal, reproducible with one command:
+
+```sh
+dotnet run --project bench/Cider.Bench/Cider.Bench.gsproj -c Release -- \
+  --suite evidence --gguf <model.gguf> --llama-backend vulkan
+```
+
 ## Design Document & ADRs
 
 See **[`docs/DESIGN.md`](docs/DESIGN.md)** for the full architecture and engineering specification, and **[`docs/adr/`](docs/adr/)** for the Architecture Decision Records (starting from [`0000-template.md`](docs/adr/0000-template.md)). `docs/DESIGN.md` covers:
 
 - Mathematical formulation of the `Choice`, `Score`, and `Noul` primitives and Jev 1.13 confidence equations
 - Small Qwen model investigation (`Qwen3-0.6B/1.7B/4B`, `Qwen3.5`, `Tev1-0.8B/4B`, `Mapika/decider-2b/4b`, and local `qwen3.8:27b`), including empirical findings on pure-attention vs. hybrid SSM (`qwen35`) prefix caching
-- Low-level G# execution backends (direct GGUF / `libllama` Metal in-process engine, selective LM-head projection, and Ollama `/api/generate` raw prefill logprob readout)
-- Target performance SLOs and measured Apple M5 Max benchmark results (`11.7 ms` p50 single decision, `38,000×` selective LM-head speedup)
+- Low-level G# execution backends (direct GGUF / `libllama` Metal/Vulkan/CPU/CUDA in-process engine, selective LM-head projection, and Ollama `/api/generate` raw prefill logprob readout)
+- Target performance SLOs and legacy Apple M5 Max 12-question measurements (`11.7 ms` p50 via Ollama HTTP, `33.4 ms` p50 via in-process `llamacpp-metal`, `38,000×` selective LM-head speedup) — see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for current cross-platform load time, CPU vs. Vulkan scaling, 56-item accuracy, and behavioral injection evidence
 - Four-tier test and benchmark battery for mathematical invariants, calibration (ECE/Brier), latency, and adversarial state-injection resistance
 
 ## Building, Testing & Packing
