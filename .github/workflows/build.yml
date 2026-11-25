@@ -200,7 +200,7 @@ jobs:
 
           $jitNorm = $jitOutput.Replace("`r`n", "`n").Trim()
           $aotNorm = $aotOutput.Replace("`r`n", "`n").Trim()
-          if ($jitNorm -ne $aotNorm) {
+          if (-not [string]::Equals($jitNorm, $aotNorm, [System.StringComparison]::Ordinal)) {
             Write-Host "=== JIT OUTPUT ==="
             Write-Host $jitNorm
             Write-Host "=== NATIVEAOT OUTPUT ==="
