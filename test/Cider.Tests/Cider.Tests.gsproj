@@ -19,6 +19,7 @@
     <ProjectReference Include="..\..\src\Cider\Cider.gsproj" />
     <ProjectReference Include="..\..\src\Cider.Native\Cider.Native.gsproj" />
     <ProjectReference Include="..\..\src\Cider.Server\Cider.Server.gsproj" />
+    <ProjectReference Include="..\..\bench\Cider.Bench\Cider.Bench.gsproj" />
   </ItemGroup>
 
 </Project>

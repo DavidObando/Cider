@@ -134,7 +134,49 @@ public class NoulBenchItem {
     }
 }
 
+func PrintBenchUsage() {
+    Console.WriteLine("Cider.Bench — Reproducible Benchmark, Calibration, and Evidence Harness")
+    Console.WriteLine()
+    Console.WriteLine("Evidence Suites (one-command reproducible reporting):")
+    Console.WriteLine("  --suite evidence|perf|quality|injection|all")
+    Console.WriteLine("  --gguf <path|ollama-tag>       GGUF model file path or Ollama tag (default: qwen3:0.6b)")
+    Console.WriteLine("  --backend llamacpp|deterministic")
+    Console.WriteLine("                                 Backend mode (use deterministic for weight-free CI smoke runs)")
+    Console.WriteLine("  --llama-backend auto|cpu|vulkan|cuda|metal")
+    Console.WriteLine("  --llama-device <name>          Specific ggml device name (e.g. Vulkan1, CUDA0)")
+    Console.WriteLine("  --gpu-layers <N>               Override GPU layer offload (-1 = all, 0 = CPU)")
+    Console.WriteLine("  --threads <N>                  CPU threads per context slot (0 = llama.cpp default)")
+    Console.WriteLine("  --threads-batch <N>            CPU batch threads per context slot (0 = llama.cpp default)")
+    Console.WriteLine("  --context-pool-size <N>        Concurrent llama_context pool slots (default: 1)")
+    Console.WriteLine("  --layout <name>                Override prompt layout (e.g. chatml, llama3, gemma, auto)")
+    Console.WriteLine("  --state-lengths <csv>          Target state token lengths (default: 128,512,1024,2048)")
+    Console.WriteLine("  --iterations <N>               Timed iterations per state length (default: 7)")
+    Console.WriteLine("  --markdown <path>              Write reproducible Markdown report to file")
+    Console.WriteLine("  --json <path>                  Write machine-readable JSON report to file")
+    Console.WriteLine()
+    Console.WriteLine("Legacy / Decoding Modes:")
+    Console.WriteLine(
+        "  --decoding <model.gguf>        Run token generation, grammar, and snapshot/rollback benchmarks"
+    )
+    Console.WriteLine("  --skip-live | --micro-only     Run only core pipeline + SelectiveLmHead microbenchmarks")
+    Console.WriteLine("  --native | --all-models        Include additional live backends in default mode")
+}
+
+func WriteFileEnsuringDirectory(path string, content string) {
+    let dir = Path.GetDirectoryName(Path.GetFullPath(path))
+    if let d = dir && d.Length > 0 {
+        Directory.CreateDirectory(d)
+    }
+    File.WriteAllText(path, content)
+}
+
 func Main(args[]string) {
+    let evidenceOpts = EvidenceMath.ParseCliArgs(args)
+    if evidenceOpts.ShowHelp {
+        PrintBenchUsage()
+        return
+    }
+
     var skipLive = false
     var forceNative = false
     var runAllModels = false
@@ -168,6 +210,49 @@ func Main(args[]string) {
         device.Device = decodingDevice
         device.GpuLayers = decodingGpuLayers
         DecodingBench.Run(decodingModel, device)
+        return
+    }
+
+    if evidenceOpts.IsEvidenceMode {
+        if evidenceOpts.RunLegacyMicro {
+            Console.WriteLine("# Cider Legacy Core Microbenchmarks")
+            Console.WriteLine()
+            let (
+                fanOutStats,
+                singleStats,
+                allocPerReqBytes,
+                allocPerDecisionBytes,
+                dotRowAllocBytes,
+                k4ProjAllocBytes
+            ) = RunCorePipelineAndAllocationBenchmarks()
+            let lmHeadRows = RunSelectiveLmHeadBenchmarks()
+            Console.WriteLine(
+                "- 1-Question `Decide` (`DeterministicLogitBackend`): p50 `${FmtF2(singleStats.P50Us)} us`, p95 `${FmtF2(singleStats.P95Us)} us`, alloc `${allocPerDecisionBytes} B/dec`"
+            )
+            Console.WriteLine(
+                "- 5-Question Fan-Out: p50 `${FmtF2(fanOutStats.P50Us)} us`, alloc `${allocPerReqBytes} B/req`; `DotRow` `${dotRowAllocBytes} B/dec`, `ComputeCandidateLogits` `${k4ProjAllocBytes} B/call`"
+            )
+            for row in lmHeadRows {
+                Console.WriteLine(
+                    "- `SelectiveLmHead` `${row.QuantType}`: K=4 `${FmtF2(row.K4LatencyUs)} us` vs Full `${FmtF2(row.FullVocabLatencyMs)} ms` (`${FmtF0(row.SpeedupFactor)}x`)"
+                )
+            }
+            Console.WriteLine()
+        }
+
+        let report = EvidenceRunner.Run(evidenceOpts)
+        let md = EvidenceReporter.RenderMarkdown(report)
+        Console.Write(md)
+
+        if let mdPath = evidenceOpts.MarkdownOutputPath && mdPath.Length > 0 {
+            WriteFileEnsuringDirectory(mdPath, md)
+            Console.Error.WriteLine("Wrote Markdown evidence report to $mdPath")
+        }
+        if let jsonPath = evidenceOpts.JsonOutputPath && jsonPath.Length > 0 {
+            let json = EvidenceReporter.RenderJson(report)
+            WriteFileEnsuringDirectory(jsonPath, json)
+            Console.Error.WriteLine("Wrote JSON evidence report to $jsonPath")
+        }
         return
     }
 
