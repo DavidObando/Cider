@@ -133,11 +133,25 @@ Console.WriteLine($"token_count.fits={tokenCount.FitsContextWindow} prefix={toke
 Console.WriteLine($"state_budget.truncated={truncResp.StateBudget.StateTruncated} used={truncResp.StateBudget.StateTokensUsed} dropped={truncResp.StateBudget.StateTokensDropped}");
 Console.WriteLine($"outcome.cancelled={cancelledOutcome.Status} outcome.deadline={deadlineOutcome.Status}");
 
-// Calibration & canonical JSON helpers
+// Calibration, prompt layouts, label validation & canonical JSON helpers
 var canonical = CanonicalJson.CanonicalizeJsonText("{\"z\":1,\"a\":\"ok\",\"nested\":{\"b\":true,\"a\":2.5}}");
 var brier = DecisionMath.BrierScore(new[] { 0.9, 0.2 }, new[] { true, false });
+var detectedLlama = PromptLayoutRegistry.DetectFromGgufMetadata("<|start_header_id|>user<|end_header_id|><|eot_id|>", "llama");
+var gemmaLayout = PromptLayout.ByName("gemma");
+var llamaReq = BuildRequest(PromptPolicy.StateFirstV1, ticketState);
+llamaReq.Options.Layout = detectedLlama;
+var llamaPlan = PromptPlanner.Plan(llamaReq);
+var validatedIds = LabelTokenValidator.ValidateBranchLabels(
+    "{\"answer\": \"",
+    new[] { new LabelBinding("A", "a"), new LabelBinding("B", "b") },
+    s => s == "{\"answer\": \"" ? new[] { 1, 2 } : (s.EndsWith("A", StringComparison.Ordinal) ? new[] { 1, 2, 10 } : new[] { 1, 2, 11 }),
+    id => id.ToString(culture),
+    100,
+    "llama3",
+    "aot-smoke");
 Console.WriteLine($"canonical_json={canonical}");
 Console.WriteLine($"brier={brier.ToString("F6", culture)}");
+Console.WriteLine($"layouts=detected:{detectedLlama?.Name},gemma:{gemmaLayout.Name},add_special:{llamaPlan.AddSpecialPrefixTokens},label_ids:{validatedIds[0]}:{validatedIds[1]}");
 
 // 2. Cider.Native: SelectiveLmHead + synthetic GGUF v3 parser
 float[] hidden = [1.0f, -0.5f, 2.0f, 0.25f];

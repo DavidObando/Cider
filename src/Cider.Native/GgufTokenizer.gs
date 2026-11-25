@@ -4,6 +4,7 @@ import Cider
 import System
 import System.Collections.Generic
 import System.Text
+import System.Threading
 
 // GPT-2 / Qwen byte-level BPE tokenizer initialized from GGUF vocabulary and merge tables.
 public class GgufTokenizer {
@@ -22,7 +23,26 @@ public class GgufTokenizer {
             "<|im_end|>",
             "<|endoftext|>",
             "<think>",
-            "</think>"
+            "</think>",
+            "<|begin_of_text|>",
+            "<|end_of_text|>",
+            "<|start_header_id|>",
+            "<|end_header_id|>",
+            "<|eot_id|>",
+            "<|eom_id|>",
+            "<bos>",
+            "<eos>",
+            "<start_of_turn>",
+            "<end_of_turn>",
+            "<pad>",
+            "<|system|>",
+            "<|user|>",
+            "<|assistant|>",
+            "<|end|>",
+            "[INST]",
+            "[/INST]",
+            "<s>",
+            "</s>"
         }
 
         public func FromGguf(gguf GgufFile) GgufTokenizer {
@@ -220,10 +240,20 @@ public class GgufTokenizer {
     }
 
     // Resolves a single-token option label (e.g., "A", "B", "0", "1", "AA") to its exact vocabulary token ID.
-    // Throws DecisionValidationException if the label is missing or splits into multiple tokens.
+    // Throws InvalidLabelTokenException (subclass of DecisionValidationException) if the label is missing or splits into multiple tokens.
     public func ResolveSingleTokenLabel(labelToken string) int32 {
         if string.IsNullOrEmpty(labelToken) {
-            throw DecisionValidationException(422, "labels", "Option label token must not be empty")
+            throw InvalidLabelTokenException(
+                "",
+                LabelTokenValidationFailure.EmptyLabel,
+                0,
+                []int32{},
+                []string{},
+                "",
+                "",
+                "",
+                "Option label token must not be empty"
+            )
         }
 
         let bpeLabel = ToByteLevelString(labelToken)
@@ -238,9 +268,15 @@ public class GgufTokenizer {
             if tokenToId.TryGetValue(labelToken, out let exactRawId) {
                 return exactRawId
             }
-            throw DecisionValidationException(
-                422,
-                "labels.$labelToken",
+            throw InvalidLabelTokenException(
+                labelToken,
+                LabelTokenValidationFailure.NotSingleToken,
+                encoded.Length,
+                encoded,
+                GetTokenPieces(encoded),
+                "",
+                "",
+                "",
                 "Option label '$labelToken' splits into ${encoded.Length} tokens instead of a single atomic token"
             )
         }
@@ -253,15 +289,117 @@ public class GgufTokenizer {
         }
 
         let fallback = Encode(labelToken, false)
-        if fallback.Length == 1 {
+        if fallback.Length == 1 && MatchesExactTokenText(fallback[0], labelToken, bpeLabel) {
             return fallback[0]
         }
 
-        throw DecisionValidationException(
-            422,
-            "labels.$labelToken",
+        throw InvalidLabelTokenException(
+            labelToken,
+            LabelTokenValidationFailure.NotSingleToken,
+            fallback.Length,
+            fallback,
+            GetTokenPieces(fallback),
+            "",
+            "",
+            "",
             "Option label '$labelToken' does not resolve to a single vocabulary token"
         )
+    }
+
+    // Validates that labelToken encodes to exactly 1 token at the given readout boundaryPrefix
+    // without splitting or merging with the preceding prefill token, and exists in the vocabulary.
+    public func ResolveSingleTokenLabelAtBoundary(
+        boundaryPrefix string,
+        labelToken string,
+        layoutName string = "",
+        modelName string = "",
+        prefillDisplay string = ""
+    ) int32 {
+        // First confirm the label itself is represented as a single vocabulary entry (not an unknown fallback).
+        let _ = ResolveSingleTokenLabel(labelToken)
+        let baseTokens = if boundaryPrefix.Length > 0 {
+            Encode(boundaryPrefix, true)
+        } else {
+            []int32{}
+        }
+        return LabelTokenValidator.ValidateSingleLabelAtBoundary(
+            boundaryPrefix,
+            labelToken,
+            baseTokens,
+            text -> Encode(text, true),
+            id -> GetTokenById(id),
+            VocabSize,
+            layoutName,
+            modelName,
+            prefillDisplay
+        )
+    }
+
+    // Validates every candidate label on a PlannedQuestionBranch at the readout boundary and enforces distinct IDs.
+    // Uses compact BoundaryPrefix only when proven token-equivalent to the trailing tokens of QuestionSuffix
+    // (anchored by a recognized special token); otherwise validates directly against the full QuestionSuffix.
+    public func ValidateBranchLabels(
+        branch PlannedQuestionBranch,
+        layoutName string = "",
+        modelName string = "",
+        cancellationToken CancellationToken = default(CancellationToken)
+    )[]int32 {
+        cancellationToken.ThrowIfCancellationRequested()
+        let compactBoundary = if branch.BoundaryPrefix.Length > 0 {
+            branch.BoundaryPrefix
+        } else {
+            branch.AssistantPrefill
+        }
+        var activeBoundary = compactBoundary
+        if branch.QuestionSuffix.Length > 0 {
+            let suffixTokens = Encode(branch.QuestionSuffix, true)
+            cancellationToken.ThrowIfCancellationRequested()
+            if compactBoundary.Length > 0 && branch.QuestionSuffix.EndsWith(compactBoundary, StringComparison.Ordinal) {
+                let compactTokens = Encode(compactBoundary, true)
+                if LabelTokenValidator.IsCompactBoundaryProvenEquivalent(
+                    branch.QuestionSuffix,
+                    compactBoundary,
+                    suffixTokens,
+                    compactTokens,
+                    id -> IsSpecialTokenString(GetTokenById(id))
+                ) {
+                    activeBoundary = compactBoundary
+                } else {
+                    activeBoundary = branch.QuestionSuffix
+                }
+            } else {
+                activeBoundary = branch.QuestionSuffix
+            }
+        }
+        // Confirm each candidate exists in the vocabulary before boundary tokenization (guards unknown fallback).
+        for i in 0 ... branch.Labels.Length {
+            cancellationToken.ThrowIfCancellationRequested()
+            let _ = ResolveSingleTokenLabel(branch.Labels[i].LabelToken)
+        }
+        return LabelTokenValidator.ValidateBranchLabels(
+            activeBoundary,
+            branch.Labels,
+            text -> Encode(text, true),
+            id -> GetTokenById(id),
+            VocabSize,
+            layoutName,
+            modelName,
+            branch.AssistantPrefill,
+            cancellationToken
+        )
+    }
+
+    private func MatchesExactTokenText(tokenId int32, rawLabel string, bpeLabel string) bool {
+        let tok = GetTokenById(tokenId)
+        return tok == rawLabel || tok == bpeLabel
+    }
+
+    private func GetTokenPieces(ids[]int32)[]string {
+        let pieces = [ids.Length]string
+        for i in 0 ... ids.Length {
+            pieces[i] = GetTokenById(ids[i])
+        }
+        return pieces
     }
 
     public func TryResolveSingleTokenLabel(labelToken string, out tokenId int32) bool {

@@ -11,6 +11,12 @@ public shared class CanonicalJson {
     // Returns a JSON-quoted string with standard JSON escaping, leaving non-ASCII Unicode unescaped
     // and escaping ChatML control tokens (<|) and think tags (<think>, </think>) as \u003c.
     public func EscapeString(value string) string {
+        return EscapeString(value, nil)
+    }
+
+    // Returns a JSON-quoted string with standard JSON escaping and escapes both built-in ChatML/think
+    // control tokens and any additional layout-specific control tokens as \uXXXX unicode escapes.
+    public func EscapeString(value string, extraControlTokens[]?string) string {
         let sb = StringBuilder(value.Length + 2)
         sb.Append('"')
         for i in 0 ... value.Length {
@@ -30,8 +36,9 @@ public shared class CanonicalJson {
                 sb.Append("\\r")
             } else if c == '\t' {
                 sb.Append("\\t")
-            } else if c == '<' && IsControlTokenPrefix(value, i) {
-                sb.Append("\\u003c")
+            } else if IsControlTokenAt(value, i, extraControlTokens) {
+                sb.Append("\\u")
+                sb.Append(code.ToString("x4"))
             } else if code < 0x20 {
                 sb.Append("\\u")
                 sb.Append(code.ToString("x4"))
@@ -45,13 +52,18 @@ public shared class CanonicalJson {
 
     // Replaces ChatML control token prefixes (<|) and think tags (<think>, </think>) with \u003c escapes.
     public func SanitizeControlTokens(text string) string {
+        return SanitizeControlTokens(text, nil)
+    }
+
+    // Replaces built-in control tokens and any layout-specific control tokens with \uXXXX escapes.
+    public func SanitizeControlTokens(text string, extraControlTokens[]?string) string {
         if text.Length == 0 {
             return text
         }
 
         var needsSanitize = false
         for i in 0 ... text.Length {
-            if text[i] == '<' && IsControlTokenPrefix(text, i) {
+            if IsControlTokenAt(text, i, extraControlTokens) {
                 needsSanitize = true
                 break
             }
@@ -63,8 +75,9 @@ public shared class CanonicalJson {
         let sb = StringBuilder(text.Length + 16)
         for i in 0 ... text.Length {
             let c = text[i]
-            if c == '<' && IsControlTokenPrefix(text, i) {
-                sb.Append("\\u003c")
+            if IsControlTokenAt(text, i, extraControlTokens) {
+                sb.Append("\\u")
+                sb.Append(int32(c).ToString("x4"))
             } else {
                 sb.Append(c)
             }
@@ -75,7 +88,32 @@ public shared class CanonicalJson {
     // Sanitizes unquoted untrusted text (such as instructions or descriptions) so embedded control tokens
     // (<|im_start|>, <|im_end|>, <|endoftext|>, <think>, </think>) cannot break ChatML prompt boundaries.
     public func SanitizeUntrustedText(text string) string {
-        return SanitizeControlTokens(text)
+        return SanitizeControlTokens(text, nil)
+    }
+
+    // Sanitizes unquoted untrusted text against both default and layout-specific control tokens.
+    public func SanitizeUntrustedText(text string, extraControlTokens[]?string) string {
+        return SanitizeControlTokens(text, extraControlTokens)
+    }
+
+    private func IsControlTokenAt(text string, index int32, extraControlTokens[]?string) bool {
+        if index < 0 || index >= text.Length {
+            return false
+        }
+        if text[index] == '<' && IsControlTokenPrefix(text, index) {
+            return true
+        }
+        if let extras = extraControlTokens {
+            let len = text.Length
+            for tok in extras {
+                if tok.Length > 0 && index + tok.Length <= len && text[index] == tok[0] {
+                    if text.AsSpan(index, tok.Length).SequenceEqual(tok.AsSpan()) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
     }
 
     private func IsControlTokenPrefix(text string, index int32) bool {
@@ -111,6 +149,11 @@ public shared class CanonicalJson {
 
     // Parses a JSON string and renders it to compact canonical JSON with ordinal-sorted object keys.
     public func CanonicalizeJsonText(jsonText string) string {
+        return CanonicalizeJsonText(jsonText, nil)
+    }
+
+    // Parses a JSON string and renders it to compact canonical JSON while escaping layout-specific control tokens.
+    public func CanonicalizeJsonText(jsonText string, extraControlTokens[]?string) string {
         if string.IsNullOrWhiteSpace(jsonText) {
             throw DecisionValidationException(422, "state", "Invalid JSON state")
         }
@@ -118,7 +161,7 @@ public shared class CanonicalJson {
         try {
             using let doc = JsonDocument.Parse(jsonText)
             let sb = StringBuilder(jsonText.Length)
-            WriteCanonicalElement(doc.RootElement, sb)
+            WriteCanonicalElement(doc.RootElement, sb, extraControlTokens)
             return sb.ToString()
         } catch (e DecisionValidationException) {
             rethrow
@@ -129,13 +172,18 @@ public shared class CanonicalJson {
 
     // Formats an ordered array of strings as a compact JSON array ["...",...].
     public func FormatStringArray(items[]string) string {
+        return FormatStringArray(items, nil)
+    }
+
+    // Formats an ordered array of strings as a compact JSON array while escaping layout-specific control tokens.
+    public func FormatStringArray(items[]string, extraControlTokens[]?string) string {
         let sb = StringBuilder()
         sb.Append('[')
         for i in 0 ... items.Length {
             if i > 0 {
                 sb.Append(',')
             }
-            sb.Append(EscapeString(items[i]))
+            sb.Append(EscapeString(items[i], extraControlTokens))
         }
         sb.Append(']')
         return sb.ToString()
@@ -178,7 +226,7 @@ public shared class CanonicalJson {
         return true
     }
 
-    private func WriteCanonicalElement(elem JsonElement, sb StringBuilder) {
+    private func WriteCanonicalElement(elem JsonElement, sb StringBuilder, extraControlTokens[]?string) {
         let kind = elem.ValueKind
         if kind == JsonValueKind.Object {
             let props = List[JsonProperty]()
@@ -207,9 +255,9 @@ public shared class CanonicalJson {
                 if i > 0 {
                     sb.Append(',')
                 }
-                sb.Append(EscapeString(arr[i].Name))
+                sb.Append(EscapeString(arr[i].Name, extraControlTokens))
                 sb.Append(':')
-                WriteCanonicalElement(arr[i].Value, sb)
+                WriteCanonicalElement(arr[i].Value, sb, extraControlTokens)
             }
             sb.Append('}')
         } else if kind == JsonValueKind.Array {
@@ -220,11 +268,11 @@ public shared class CanonicalJson {
                     sb.Append(',')
                 }
                 first = false
-                WriteCanonicalElement(item, sb)
+                WriteCanonicalElement(item, sb, extraControlTokens)
             }
             sb.Append(']')
         } else if kind == JsonValueKind.String {
-            sb.Append(EscapeString(elem.GetString() ?? ""))
+            sb.Append(EscapeString(elem.GetString() ?? "", extraControlTokens))
         } else if kind == JsonValueKind.Number {
             sb.Append(elem.GetRawText())
         } else if kind == JsonValueKind.True {

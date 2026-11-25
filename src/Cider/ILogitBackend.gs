@@ -17,6 +17,8 @@ public class PlannedQuestionBranch {
     public var SharedPrefix string = ""
     public var QuestionSuffix string = ""
     public var AssistantPrefill string = ""
+    // Compact readout boundary context (turn transition + assistant prefill) used for single-token label validation.
+    public var BoundaryPrefix string = ""
     public var FullPrompt string = ""
     public var Labels[]LabelBinding = []LabelBinding{}
 }
@@ -25,6 +27,9 @@ public class PlannedQuestionBranch {
 public class PlannedPromptBatch {
     public var Model string = ""
     public var Policy PromptPolicy = PromptPolicy.PromptStructureV1
+    public var LayoutName string = "chatml"
+    // True when the backend should pass add_special=true when tokenizing SharedPrefix; false when SharedPrefix already begins with the layout's BOS token.
+    public var AddSpecialPrefixTokens bool = true
     public var FenceNonce string = ""
     public var SharedPrefix string = ""
     public var Branches[]PlannedQuestionBranch = []PlannedQuestionBranch{}
@@ -63,6 +68,20 @@ public interface ITokenCountingBackend {
 
     // Counts exact tokens for the given text using the backend's tokenizer.
     func CountTokens(text string, addSpecial bool = false, parseSpecial bool = true) int32;
+}
+
+// Optional capability implemented by model-backed ILogitBackends that can detect a default PromptLayout
+// from GGUF metadata (tokenizer.chat_template / general.architecture).
+public interface IPromptLayoutProvider {
+    prop DetectedPromptLayout PromptLayout? {
+        get;
+    }
+}
+
+// Optional capability implemented by tokenizer-backed ILogitBackends that can validate all candidate
+// answer labels against the readout prefill boundary before running inference.
+public interface ILabelTokenValidatingBackend {
+    func ValidateLabelTokens(batch PlannedPromptBatch);
 }
 
 internal shared class LogitBackendDefaults {

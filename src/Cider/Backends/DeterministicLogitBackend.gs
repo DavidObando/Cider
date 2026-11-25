@@ -47,7 +47,25 @@ public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend {
             "<|im_end|>",
             "<|endoftext|>",
             "<think>",
-            "</think>"
+            "</think>",
+            "<|begin_of_text|>",
+            "<|end_of_text|>",
+            "<|start_header_id|>",
+            "<|end_header_id|>",
+            "<|eot_id|>",
+            "<|eom_id|>",
+            "<bos>",
+            "<eos>",
+            "<start_of_turn>",
+            "<end_of_turn>",
+            "<|system|>",
+            "<|user|>",
+            "<|assistant|>",
+            "<|end|>",
+            "[INST]",
+            "[/INST]",
+            "<s>",
+            "</s>"
         }
 
         // Deterministic, allocation-free, surrogate-pair-aware token estimator:
@@ -60,7 +78,7 @@ public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend {
             var i = 0
             let len = text.Length
             while i < len {
-                if parseSpecial && text[i] == '<' {
+                if parseSpecial && (text[i] == '<' || text[i] == '[') {
                     var matchedLen = 0
                     for m in specialTokenMarkers {
                         if i + m.Length <= len && text.AsSpan(i, m.Length).SequenceEqual(m.AsSpan()) {
@@ -128,7 +146,7 @@ public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend {
     ) BatchScoreResult {
         cancellationToken.ThrowIfCancellationRequested()
         if contextWindowTokens > 0 && batch.Branches.Length > 0 {
-            let prefixTok = CountTokens(batch.SharedPrefix, true, true)
+            let prefixTok = CountTokens(batch.SharedPrefix, batch.AddSpecialPrefixTokens, true)
             var maxTotal = prefixTok
             for i in 0 ... batch.Branches.Length {
                 let total = prefixTok + CountTokens(batch.Branches[i].QuestionSuffix, false, true)

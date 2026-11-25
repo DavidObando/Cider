@@ -53,9 +53,11 @@ GPU selection & CUDA (llama.cpp backend): `--gpu-layers N` (default `-1`, all), 
 back to the CPU), and `--list-devices` to print the loaded backends and devices. The startup banner prints where the
 model was placed.
 
-Prompt policy, default state fencing & cross-request prefix cache: `--policy v1|state-first-v1|tev1|decider` (use
+Prompt policy, model-family layouts, default state fencing & cross-request prefix cache: `--policy v1|state-first-v1|tev1|decider` (use
 `state-first-v1` to share the evaluated `System + State` KV prefix across consecutive requests with different
-questions), `--fence-nonce process|auto|none|<token>` (defaults to a per-process random 64-bit hex nonce so untrusted
+questions), `--layout auto|chatml|llama3|gemma|phi3|mistral` (alias `--prompt-layout`, default `auto` — automatically
+detected from GGUF `tokenizer.chat_template` / `general.architecture` for `llamacpp`/`managed`, falling back to
+`chatml`), `--fence-nonce process|auto|none|<token>` (defaults to a per-process random 64-bit hex nonce so untrusted
 state is cryptographically fenced by default while keeping cross-request KV prefix reuse active), `--no-prefix-cache`,
 `--prefix-cache-entries N`, and `--prefix-cache-max-mb N`.
 
@@ -75,7 +77,7 @@ disables silent GPU-to-CPU fallback, and forwards explicit mode to the backend.
 ## Endpoints & Wire Contract
 
 - `POST /v1/systemone` and `POST /v1/classifier`: Evaluates `choice`, `score`, and `noul` questions over a shared `state` or `messages` payload.
-  - **Per-request options**: `permutations`, `min_label_mass`, `policy` (`v1`, `state_first_v1`, `tev1`, `decider`), `fence_nonce` (`auto`, `none`, or `[A-Za-z0-9_-]{1,64}`), `noul_strategy` (`binary`, `rating_1_to_9`), `choice_temperature`, `score_temperature`, `noul_temperature`, `noul_logit_bias`, `choice_label_biases`, `score_label_biases`, `state_truncation` (`reject`, `middle`/`keep_head_and_tail`, `head`/`keep_head`, `tail`/`keep_tail`), `state_truncation_head_ratio` (`(0, 1)`), `state_truncation_marker`, `max_context_tokens`, `include_raw_logits`, and `timeout_ms`.
+  - **Per-request options**: `permutations`, `min_label_mass`, `policy` (`v1`, `state_first_v1`, `tev1`, `decider`), `layout` (`auto`, `chatml`, `llama3`, `gemma`, `phi3`, `mistral`, or any registered custom layout name), `fence_nonce` (`auto`, `none`, or `[A-Za-z0-9_-]{1,64}`), `noul_strategy` (`binary`, `rating_1_to_9`), `choice_temperature`, `score_temperature`, `noul_temperature`, `noul_logit_bias`, `choice_label_biases`, `score_label_biases`, `state_truncation` (`reject`, `middle`/`keep_head_and_tail`, `head`/`keep_head`, `tail`/`keep_tail`), `state_truncation_head_ratio` (`(0, 1)`), `state_truncation_marker`, `max_context_tokens`, `include_raw_logits`, and `timeout_ms`.
   - **Wire answer parity**: All `choice`, `score`, and `noul` answers include `confidence`, `entropy_confidence`, `top_probability`, and `label_mass` (plus `probabilities` / `legend` where applicable and `raw_logits` when `include_raw_logits: true`), preserving Jev 1.13 compatibility while matching the in-process `DecisionClient` `Answer` fields.
 - `GET /v1/models`: Returns the served model inventory in OpenAI list format.
 - `GET /health`: Health probe returning `{"status":"ok","model":"..."}`.

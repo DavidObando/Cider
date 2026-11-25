@@ -1,5 +1,6 @@
 package Cider.Native
 
+import Cider
 import System
 import System.Buffers.Binary
 import System.Collections.Generic
@@ -325,6 +326,19 @@ public class GgufFile : IDisposable {
     }
 
     public func GetArchitecture() string -> GetString("general.architecture", "qwen3")
+
+    public func GetChatTemplate() string? {
+        let tmpl = GetString("tokenizer.chat_template", "")
+        return if tmpl.Length > 0 {
+            tmpl
+        } else {
+            nil
+        }
+    }
+
+    public func DetectPromptLayout() PromptLayout? {
+        return PromptLayoutRegistry.DetectFromGgufMetadata(GetChatTemplate(), GetString("general.architecture", ""))
+    }
 
     public func GetEmbeddingLength() int32 {
         let arch = GetArchitecture()

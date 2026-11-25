@@ -1583,6 +1583,28 @@ public class SystemOneServer : IDisposable {
                 }
             }
 
+            if root.TryGetProperty("layout", out let layoutElem) {
+                if layoutElem.ValueKind != JsonValueKind.String {
+                    return 422, FormatDetailErrorJson([]string{"body", "layout"}, "layout must be a string")
+                }
+                let rawLayout = (layoutElem.GetString() ?? "").Trim()
+                if rawLayout.Length == 0 {
+                    return 422, FormatDetailErrorJson([]string{"body", "layout"}, "layout must not be empty")
+                }
+                if rawLayout.Equals("auto", StringComparison.OrdinalIgnoreCase) {
+                    opts.Layout = nil
+                } else if PromptLayoutRegistry.TryGet(rawLayout) != nil {
+                    opts.LayoutName = rawLayout
+                } else {
+                    let supported = String.Join(", ", PromptLayoutRegistry.BuiltInNames)
+                    return 422,
+                    FormatDetailErrorJson(
+                        []string{"body", "layout"},
+                        "Unknown layout '$rawLayout'; expected auto or one of: $supported"
+                    )
+                }
+            }
+
             if root.TryGetProperty("fence_nonce", out let fenceElem) {
                 if fenceElem.ValueKind != JsonValueKind.String {
                     return 422, FormatDetailErrorJson([]string{"body", "fence_nonce"}, "fence_nonce must be a string")
@@ -2014,28 +2036,10 @@ public class SystemOneServer : IDisposable {
         }
 
         private func CloneOptions(src DecisionOptions?) DecisionOptions {
-            let dst = DecisionOptions()
             if let s = src {
-                dst.ChoiceTemperature = s.ChoiceTemperature
-                dst.ScoreTemperature = s.ScoreTemperature
-                dst.NoulTemperature = s.NoulTemperature
-                dst.ChoiceLabelBiases = s.ChoiceLabelBiases
-                dst.ScoreLabelBiases = s.ScoreLabelBiases
-                dst.NoulLogitBias = s.NoulLogitBias
-                dst.MinLabelMass = s.MinLabelMass
-                dst.Permutations = s.Permutations
-                dst.Policy = s.Policy
-                dst.NoulMode = s.NoulMode
-                dst.IncludeRawLogits = s.IncludeRawLogits
-                dst.FenceNonce = s.FenceNonce
-                dst.Timeout = s.Timeout
-                dst.Deadline = s.Deadline
-                dst.StateTruncation = s.StateTruncation
-                dst.StateTruncationHeadRatio = s.StateTruncationHeadRatio
-                dst.StateTruncationMarker = s.StateTruncationMarker
-                dst.MaxContextTokens = s.MaxContextTokens
+                return s.Clone()
             }
-            return dst
+            return DecisionOptions()
         }
     }
 }
