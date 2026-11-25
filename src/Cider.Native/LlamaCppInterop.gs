@@ -113,6 +113,13 @@ public struct LlamaSamplerChainParams {
     public var no_perf uint8
 }
 
+// Sequential C struct matching struct llama_chat_message in llama.h (const char * role; const char * content;).
+@StructLayout(LayoutKind.Sequential)
+public struct LlamaChatMessage {
+    public var role nint
+    public var content nint
+}
+
 // Native abort callback matching `typedef bool (*ggml_abort_callback)(void * data)` (C bool = 1-byte uint8).
 @UnmanagedFunctionPointer(CallingConvention.Cdecl)
 public delegate LlamaAbortCallback(userData nint) uint8;
@@ -1303,6 +1310,116 @@ public shared class LlamaCppInterop {
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_vocab_eos(vocab nint) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_vocab_get_add_bos(vocab nint) uint8;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_model_chat_template(model nint, name nint) nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_model_meta_val_str(model nint, key nint, buf nint, bufSize nuint) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_chat_apply_template(
+        tmpl nint,
+        chat nint,
+        nMsg nuint,
+        @MarshalAs(UnmanagedType.U1) addAss bool,
+        buf nint,
+        length int32
+    ) int32;
+
+    // Reads a GGUF string metadata entry from a loaded llama_model (e.g. "general.architecture").
+    public func ReadModelMetaString(model nint, key string) string? {
+        if model == IntPtr.Zero || string.IsNullOrEmpty(key) {
+            return nil
+        }
+        let keyPtr = Marshal.StringToCoTaskMemUTF8(key)
+        try {
+            let needed = llama_model_meta_val_str(model, keyPtr, IntPtr.Zero, nuint(0))
+            if needed <= 0 {
+                return nil
+            }
+            let bufSize = needed + 1
+            let buf = Marshal.AllocHGlobal(bufSize)
+            try {
+                let written = llama_model_meta_val_str(model, keyPtr, buf, nuint(bufSize))
+                if written <= 0 {
+                    return nil
+                }
+                return Marshal.PtrToStringUTF8(buf, Math.Min(written, needed))
+            } finally {
+                Marshal.FreeHGlobal(buf)
+            }
+        } catch (EntryPointNotFoundException) {
+            return nil
+        } finally {
+            Marshal.FreeCoTaskMem(keyPtr)
+        }
+    }
+
+    // Reads the default chat template stored on a loaded llama_model (llama_model_chat_template or GGUF metadata).
+    public func ReadModelChatTemplate(model nint) string? {
+        if model == IntPtr.Zero {
+            return nil
+        }
+        try {
+            let tmplPtr = llama_model_chat_template(model, IntPtr.Zero)
+            if tmplPtr != IntPtr.Zero {
+                let tmpl = Marshal.PtrToStringUTF8(tmplPtr)
+                if let t = tmpl && t.Length > 0 {
+                    return t
+                }
+            }
+        } catch (EntryPointNotFoundException) { }
+        return ReadModelMetaString(model, "tokenizer.chat_template")
+    }
+
+    // Applies llama.cpp's built-in chat template renderer to a two-message (system + user) probe.
+    // Returns nil if the template is unrecognized by llama_chat_apply_template.
+    public func TryApplyChatTemplate(chatTemplate string, systemContent string, userContent string) string? {
+        if string.IsNullOrWhiteSpace(chatTemplate) {
+            return nil
+        }
+        let tmplPtr = Marshal.StringToCoTaskMemUTF8(chatTemplate)
+        let sysRolePtr = Marshal.StringToCoTaskMemUTF8("system")
+        let sysContentPtr = Marshal.StringToCoTaskMemUTF8(systemContent)
+        let usrRolePtr = Marshal.StringToCoTaskMemUTF8("user")
+        let usrContentPtr = Marshal.StringToCoTaskMemUTF8(userContent)
+        let msgArrayPtr = Marshal.AllocHGlobal(IntPtr.Size * 4)
+        try {
+            Marshal.WriteIntPtr(msgArrayPtr, 0, sysRolePtr)
+            Marshal.WriteIntPtr(msgArrayPtr, IntPtr.Size, sysContentPtr)
+            Marshal.WriteIntPtr(msgArrayPtr, IntPtr.Size * 2, usrRolePtr)
+            Marshal.WriteIntPtr(msgArrayPtr, IntPtr.Size * 3, usrContentPtr)
+
+            let needed = llama_chat_apply_template(tmplPtr, msgArrayPtr, nuint(2), true, IntPtr.Zero, 0)
+            if needed <= 0 || needed > 1048576 {
+                return nil
+            }
+            let bufSize = needed + 1
+            let buf = Marshal.AllocHGlobal(bufSize)
+            try {
+                let written = llama_chat_apply_template(tmplPtr, msgArrayPtr, nuint(2), true, buf, bufSize)
+                if written <= 0 {
+                    return nil
+                }
+                return Marshal.PtrToStringUTF8(buf, Math.Min(written, needed))
+            } finally {
+                Marshal.FreeHGlobal(buf)
+            }
+        } catch (EntryPointNotFoundException) {
+            return nil
+        } finally {
+            Marshal.FreeHGlobal(msgArrayPtr)
+            Marshal.FreeCoTaskMem(usrContentPtr)
+            Marshal.FreeCoTaskMem(usrRolePtr)
+            Marshal.FreeCoTaskMem(sysContentPtr)
+            Marshal.FreeCoTaskMem(sysRolePtr)
+            Marshal.FreeCoTaskMem(tmplPtr)
+        }
+    }
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_token_to_piece(

@@ -171,7 +171,8 @@ func Main(args[]string) {
     }
 
     if let llama = llamaCpp {
-        Console.WriteLine("llama.cpp placement: ${llama.DescribeDiagnostics()}")
+        let effectiveLayout = client.DefaultOptions.Layout?.Name ?? llama.DetectedPromptLayout?.Name ?? "chatml"
+        Console.WriteLine("llama.cpp placement: ${llama.DescribeDiagnostics()} (layout: $effectiveLayout)")
     }
 
     try {

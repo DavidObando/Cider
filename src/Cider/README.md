@@ -47,7 +47,8 @@ Console.WriteLine("Refund P(yes): ${resp.GetAnswer("refund")?.NoulValue}")
 ## Features
 
 - **Three Decision Primitives**: `Choice` (up to 255 options), `Score` (up to 50 ordered rubric levels), and `Noul` (calibrated binary probability in `[0, 1]`).
-- **Pluggable Prompt Policies**: `PromptStructureV1` (Simple-Jev v1), `StateFirstV1` (state-first V1 layout for cross-request KV/prefix reuse across different questions), `Tev1` (Together AI Tev1), and `Decider` (`Mapika/decider`).
+- **Pluggable Prompt Policies & Model-Family Layouts**: `PromptStructureV1` (Simple-Jev v1), `StateFirstV1` (state-first V1 layout for cross-request KV/prefix reuse across different questions), `Tev1` (Together AI Tev1), and `Decider` (`Mapika/decider`), paired with `PromptLayout` / `PromptLayoutRegistry` supporting `chatml` (Qwen, default), `llama3` (Llama 3 / 3.1 / 3.2), `gemma` (Gemma 2 / 3), `phi3` (Phi-3 / 3.5), `mistral` (Mistral Instruct), custom layouts, GGUF metadata auto-detection (`DetectFromGgufMetadata`), and per-layout control-token sanitization.
+- **Strict Readout-Boundary Label Validation**: Validates via `LabelTokenValidator` and `DecisionClient.ValidateLabels(request)` that every candidate label encodes to a single, pairwise-distinct vocabulary token at the active assistant prefill boundary without splitting or merging, throwing typed `InvalidLabelTokenException` (HTTP `422`) on mismatch.
 - **Position-Bias Cancellation**: `Permutations = 2` evaluates forward and reversed option orders and averages probabilities.
 - **Anti-Injection State Fencing & Label-Mass Guard**: Random 64-bit hex `<state-{nonce}>` boundary tags and `MinLabelMass` enforcement.
 - **Calibration Math**: Jev 1.13 `ChoiceConfidence` & `ScoreConfidence`, `EntropyConfidence`, `ExpectedCalibrationError` (ECE), `BrierScore`, `NegativeLogLikelihood`, and `FitTemperature`.

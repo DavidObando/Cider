@@ -14,7 +14,11 @@ import System.Threading.Tasks
 // maintains a configurable pool of independent single-sequence llama_context slots (n_seq_max=1),
 // evaluates the shared state prefix once per slot on seq_id=0, reuses/branches prefix KV or
 // recurrent state across question branches, and reads exact vocabulary logits via float*.
-public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable {
+public class LlamaCppBackend : ILogitBackend,
+ITokenCountingBackend,
+IPromptLayoutProvider,
+ILabelTokenValidatingBackend,
+IDisposable {
     private let contextPool ContextSlotPool[LlamaContextSlot]
     private let vocabLock ReaderWriterLockSlim = ReaderWriterLockSlim()
     private let prefixStateCacheLock object = Object()
@@ -31,7 +35,14 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
     private var vocabPtr nint = IntPtr.Zero
     private var nVocab int32 = 0
     private var isHybridOrRecurrent bool = false
+    private var architecture string = ""
+    private var chatTemplate string? = nil
+    private var detectedPromptLayout PromptLayout? = nil
+    private var bosTokenId int32 = -1
+    private var vocabAddsBos bool = false
+    private var bosTokenText string = ""
     private let labelTokenCache ConcurrentDictionary[string, int32] = ConcurrentDictionary[string, int32]()
+    private let boundaryLabelTokenCache ConcurrentDictionary[string, int32] = ConcurrentDictionary[string, int32]()
     private let prefixStateCache PrefixStateCache = PrefixStateCache(8, 256L * 1024L * 1024L)
     private var enableCrossRequestPrefixCache int32 = 1
     private var lastPrefixTokensEvaluated int32 = 0
@@ -254,6 +265,24 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             nVocab = LlamaCppInterop.llama_vocab_n_tokens(vocabPtr)
             isHybridOrRecurrent = LlamaCppInterop.llama_model_is_hybrid(loadedModel) != uint8(0) ||
                 LlamaCppInterop.llama_model_is_recurrent(loadedModel) != uint8(0)
+
+            architecture = LlamaCppInterop.ReadModelMetaString(loadedModel, "general.architecture") ?? ""
+            chatTemplate = LlamaCppInterop.ReadModelChatTemplate(loadedModel)
+            bosTokenId = LlamaCppInterop.llama_vocab_bos(vocabPtr)
+            try {
+                vocabAddsBos = LlamaCppInterop.llama_vocab_get_add_bos(vocabPtr) != uint8(0)
+            } catch (EntryPointNotFoundException) {
+                vocabAddsBos = bosTokenId >= 0
+            }
+            if bosTokenId >= 0 {
+                try {
+                    let bosBytes = LlamaVocabulary(vocabPtr).TokenToPiece(bosTokenId, true)
+                    if bosBytes.Length > 0 {
+                        bosTokenText = Encoding.UTF8.GetString(bosBytes)
+                    }
+                } catch (Exception) { }
+            }
+            detectedPromptLayout = DetectPromptLayoutFromLoadedModel(chatTemplate, architecture)
 
             var minResolvedCtx uint32 = 0U
             let slots = [maxConcurrency]LlamaContextSlot
@@ -508,6 +537,11 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
     public prop VocabSize int32 -> nVocab
     public prop ContextWindowTokens int32 -> actualContextSize
     public prop IsHybridOrRecurrent bool -> isHybridOrRecurrent
+    public prop Architecture string -> architecture
+    public prop ChatTemplate string? -> chatTemplate
+    public prop DetectedPromptLayout PromptLayout? -> detectedPromptLayout
+    public prop VocabAddsBos bool -> vocabAddsBos
+    public prop BosTokenText string -> bosTokenText
     // GPU layers in effect: the requested count when the model was offloaded, 0 on the CPU.
     public prop NGpuLayers int32 -> gpuLayers
     // Number of independent llama_context slots sharing the single loaded llama_model.
@@ -650,12 +684,62 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
 
     public func (ILogitBackend) Name() string -> Name()
 
+    private func DetectPromptLayoutFromLoadedModel(tmpl string?, arch string) PromptLayout? {
+        if let matched = PromptLayoutRegistry.DetectFromGgufMetadata(tmpl, arch) {
+            return matched
+        }
+        if let rawTmpl = tmpl && !string.IsNullOrWhiteSpace(rawTmpl) {
+            let sysSentinel = "__CIDER_LAYOUT_SYS_PROBE__"
+            let usrSentinel = "__CIDER_LAYOUT_USR_PROBE__"
+            if let rendered = LlamaCppInterop.TryApplyChatTemplate(rawTmpl, sysSentinel, usrSentinel) {
+                let layoutName = if arch.Length > 0 {
+                    "gguf-$arch"
+                } else {
+                    "gguf-template"
+                }
+                return PromptLayout.FromTemplateSample(layoutName, rendered, sysSentinel, usrSentinel)
+            }
+        }
+        return nil
+    }
+
+    // Prevents duplicate BOS emission when llama_tokenize is asked to add special tokens on a prompt
+    // that already starts with this vocabulary's explicit BOS token text (e.g. <|begin_of_text|> or <bos>).
+    private func ResolveAddSpecial(text string, requestedAddSpecial bool, parseSpecial bool) bool {
+        if !requestedAddSpecial {
+            return false
+        }
+        if parseSpecial && vocabAddsBos && bosTokenText.Length > 0 && text.StartsWith(
+            bosTokenText,
+            StringComparison.Ordinal
+        ) {
+            return false
+        }
+        return true
+    }
+
+    private func DecodePieceForDiagnostics(tokenId int32) string {
+        vocabLock.EnterReadLock()
+        try {
+            if disposed || vocabPtr == IntPtr.Zero {
+                return "#$tokenId"
+            }
+            let bytes = LlamaVocabulary(vocabPtr).TokenToPiece(tokenId, true)
+            return Encoding.UTF8.GetString(bytes)
+        } catch (Exception) {
+            return "#$tokenId"
+        } finally {
+            vocabLock.ExitReadLock()
+        }
+    }
+
     // Tokenizes UTF-8 text into model vocabulary token IDs using llama_tokenize.
     public func Tokenize(text string, addSpecial bool = false, parseSpecial bool = true)[]int32 {
         vocabLock.EnterReadLock()
         try {
             EnsureNotDisposed()
-            return LlamaVocabulary(vocabPtr).Tokenize(text, addSpecial, parseSpecial)
+            let effectiveAddSpecial = ResolveAddSpecial(text, addSpecial, parseSpecial)
+            return LlamaVocabulary(vocabPtr).Tokenize(text, effectiveAddSpecial, parseSpecial)
         } finally {
             vocabLock.ExitReadLock()
         }
@@ -666,7 +750,8 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
         vocabLock.EnterReadLock()
         try {
             EnsureNotDisposed()
-            return LlamaVocabulary(vocabPtr).CountTokens(text, addSpecial, parseSpecial)
+            let effectiveAddSpecial = ResolveAddSpecial(text, addSpecial, parseSpecial)
+            return LlamaVocabulary(vocabPtr).CountTokens(text, effectiveAddSpecial, parseSpecial)
         } finally {
             vocabLock.ExitReadLock()
         }
@@ -675,7 +760,17 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
     // Resolves a single-token option label (e.g. "A", "B", "0", "1") to its vocabulary token ID.
     public func ResolveLabelTokenId(labelToken string) int32 {
         if string.IsNullOrEmpty(labelToken) || labelToken.Length == 0 {
-            throw DecisionValidationException(422, "labels", "Label token must not be empty")
+            throw InvalidLabelTokenException(
+                "",
+                LabelTokenValidationFailure.EmptyLabel,
+                0,
+                []int32{},
+                []string{},
+                "",
+                detectedPromptLayout?.Name ?? "",
+                modelName,
+                "Label token must not be empty"
+            )
         }
 
         if labelTokenCache.TryGetValue(labelToken, out let cachedId) {
@@ -685,9 +780,19 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
         let directTokens = Tokenize(labelToken, false, false)
         let n = directTokens.Length
         if n != 1 {
-            throw DecisionValidationException(
-                422,
-                "labels",
+            let pieces = [n]string
+            for i in 0 ... n {
+                pieces[i] = DecodePieceForDiagnostics(directTokens[i])
+            }
+            throw InvalidLabelTokenException(
+                labelToken,
+                LabelTokenValidationFailure.NotSingleToken,
+                n,
+                directTokens,
+                pieces,
+                "",
+                detectedPromptLayout?.Name ?? "",
+                modelName,
                 "Label token '$labelToken' tokenized into $n tokens; expected exactly 1 token"
             )
         }
@@ -695,6 +800,138 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
         let resolvedId = directTokens[0]
         labelTokenCache[labelToken] = resolvedId
         return resolvedId
+    }
+
+    // Resolves and validates a single candidate label at the exact readout boundaryPrefix (no splitting or prefill merging).
+    public func ResolveLabelTokenIdAtBoundary(
+        boundaryPrefix string,
+        labelToken string,
+        layoutName string = "",
+        prefillDisplay string = ""
+    ) int32 {
+        if string.IsNullOrEmpty(labelToken) {
+            throw InvalidLabelTokenException(
+                "",
+                LabelTokenValidationFailure.EmptyLabel,
+                0,
+                []int32{},
+                []string{},
+                prefillDisplay,
+                layoutName,
+                modelName,
+                "Label token must not be empty"
+            )
+        }
+
+        let cacheKey = boundaryPrefix + "\u0000" + labelToken
+        if boundaryLabelTokenCache.TryGetValue(cacheKey, out let cachedId) {
+            return cachedId
+        }
+
+        let baseTokens = if boundaryPrefix.Length > 0 {
+            Tokenize(boundaryPrefix, false, true)
+        } else {
+            []int32{}
+        }
+        let resolvedId = LabelTokenValidator.ValidateSingleLabelAtBoundary(
+            boundaryPrefix,
+            labelToken,
+            baseTokens,
+            text -> Tokenize(text, false, true),
+            id -> DecodePieceForDiagnostics(id),
+            nVocab,
+            layoutName,
+            modelName,
+            prefillDisplay
+        )
+        boundaryLabelTokenCache[cacheKey] = resolvedId
+        return resolvedId
+    }
+
+    // Validates that every candidate label on branch encodes to a single pairwise-distinct vocabulary token
+    // at the branch's readout boundary, returning the exact readout token IDs.
+    public func ValidateBranchLabels(branch PlannedQuestionBranch, layoutName string = "")[]int32 {
+        EnsureNotDisposed()
+        let boundaryPrefix = if branch.BoundaryPrefix.Length > 0 {
+            branch.BoundaryPrefix
+        } else {
+            branch.AssistantPrefill
+        }
+        let prefillDisplay = if branch.AssistantPrefill.Length > 0 {
+            branch.AssistantPrefill
+        } else {
+            boundaryPrefix
+        }
+        let effectiveLayout = if layoutName.Length > 0 {
+            layoutName
+        } else {
+            detectedPromptLayout?.Name ?? ""
+        }
+
+        let labelCount = branch.Labels.Length
+        let resolvedIds = [labelCount]int32
+        let seenTokenToLabel = map[int32, string]{}
+        var cachedBaseTokens[]?int32 = nil
+
+        for i in 0 ... labelCount {
+            let labelStr = branch.Labels[i].LabelToken
+            let cacheKey = boundaryPrefix + "\u0000" + labelStr
+            var tokenId = -1
+            if boundaryLabelTokenCache.TryGetValue(cacheKey, out let cachedId) {
+                tokenId = cachedId
+            } else {
+                let baseTokens = if let existingBase = cachedBaseTokens {
+                    existingBase
+                } else {
+                    let computed = if boundaryPrefix.Length > 0 {
+                        Tokenize(boundaryPrefix, false, true)
+                    } else {
+                        []int32{}
+                    }
+                    cachedBaseTokens = computed
+                    computed
+                }
+                tokenId = LabelTokenValidator.ValidateSingleLabelAtBoundary(
+                    boundaryPrefix,
+                    labelStr,
+                    baseTokens,
+                    text -> Tokenize(text, false, true),
+                    id -> DecodePieceForDiagnostics(id),
+                    nVocab,
+                    effectiveLayout,
+                    modelName,
+                    prefillDisplay
+                )
+                boundaryLabelTokenCache[cacheKey] = tokenId
+            }
+
+            if seenTokenToLabel.TryGetValue(tokenId, out let existingLabel) {
+                let piece = DecodePieceForDiagnostics(tokenId)
+                throw InvalidLabelTokenException(
+                    labelStr,
+                    LabelTokenValidationFailure.DuplicateTokenId,
+                    1,
+                    []int32{tokenId},
+                    []string{piece},
+                    prefillDisplay,
+                    effectiveLayout,
+                    modelName,
+                    "Invalid label token '$labelStr': collided with candidate label '$existingLabel' on token ID $tokenId (layout: '$effectiveLayout', model: '$modelName')"
+                )
+            }
+            seenTokenToLabel[tokenId] = labelStr
+            resolvedIds[i] = tokenId
+        }
+
+        return resolvedIds
+    }
+
+    // Pre-validates all branch labels in a PlannedPromptBatch against the readout boundary.
+    public func ValidateLabelTokens(batch PlannedPromptBatch) {
+        EnsureNotDisposed()
+        for b in 0 ... batch.Branches.Length {
+            let _ = ValidateBranchLabels(batch.Branches[b], batch.LayoutName)
+        }
     }
 
     public func ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
@@ -714,11 +951,22 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             return BuildEmptyBatchResult(versionName)
         }
 
-        let (prefixTokens, branchSuffixTokens) = TokenizeAndValidateBudget(batch, cancellationToken)
+        let (prefixTokens, branchSuffixTokens, branchLabelTokenIds) = TokenizeAndValidateBudget(
+            batch,
+            cancellationToken
+        )
         let preferPrefixAffinity = !isHybridOrRecurrent && Volatile.Read(in enableCrossRequestPrefixCache) != 0
         let slot = contextPool.Checkout(prefixTokens, preferPrefixAffinity, cancellationToken)
         try {
-            return ScoreBatchOnSlot(slot, batch, versionName, prefixTokens, branchSuffixTokens, cancellationToken)
+            return ScoreBatchOnSlot(
+                slot,
+                batch,
+                versionName,
+                prefixTokens,
+                branchSuffixTokens,
+                branchLabelTokenIds,
+                cancellationToken
+            )
         } finally {
             contextPool.Release(slot)
         }
@@ -737,7 +985,10 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             return BuildEmptyBatchResult(versionName)
         }
 
-        let (prefixTokens, branchSuffixTokens) = TokenizeAndValidateBudget(batch, cancellationToken)
+        let (prefixTokens, branchSuffixTokens, branchLabelTokenIds) = TokenizeAndValidateBudget(
+            batch,
+            cancellationToken
+        )
         let preferPrefixAffinity = !isHybridOrRecurrent && Volatile.Read(in enableCrossRequestPrefixCache) != 0
         let slot = await contextPool.CheckoutAsync(prefixTokens, preferPrefixAffinity, cancellationToken)
             .ConfigureAwait(false)
@@ -745,7 +996,15 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             cancellationToken.ThrowIfCancellationRequested()
             EnsureNotDisposed()
             return await Task.Run(
-                () -> ScoreBatchOnSlot(slot, batch, versionName, prefixTokens, branchSuffixTokens, cancellationToken)
+                () -> ScoreBatchOnSlot(
+                    slot,
+                    batch,
+                    versionName,
+                    prefixTokens,
+                    branchSuffixTokens,
+                    branchLabelTokenIds,
+                    cancellationToken
+                )
             )
                 .ConfigureAwait(false)
         } finally {
@@ -768,19 +1027,23 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
 
     private func TokenizeAndValidateBudget(batch PlannedPromptBatch, cancellationToken CancellationToken)(
         prefixTokens[]int32,
-        branchSuffixTokens[][]int32
+        branchSuffixTokens[][]int32,
+        branchLabelTokenIds[][]int32
     ) {
         cancellationToken.ThrowIfCancellationRequested()
-        let prefixTokens = Tokenize(batch.SharedPrefix, true, true)
+        let prefixTokens = Tokenize(batch.SharedPrefix, batch.AddSpecialPrefixTokens, true)
         let prefixLen = prefixTokens.Length
         cancellationToken.ThrowIfCancellationRequested()
 
         let branchCount = batch.Branches.Length
         let branchSuffixTokens = [branchCount][]int32
+        let branchLabelTokenIds = [branchCount][]int32
         var maxTotalTokens = prefixLen
         for b in 0 ... branchCount {
             cancellationToken.ThrowIfCancellationRequested()
-            let sTok = Tokenize(batch.Branches[b].QuestionSuffix, false, true)
+            let branch = batch.Branches[b]
+            branchLabelTokenIds[b] = ValidateBranchLabels(branch, batch.LayoutName)
+            let sTok = Tokenize(branch.QuestionSuffix, false, true)
             branchSuffixTokens[b] = sTok
             let total = prefixLen + sTok.Length
             if total > maxTotalTokens {
@@ -792,7 +1055,7 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
             throw StateTooLargeException(actualContextSize, maxTotalTokens)
         }
 
-        return prefixTokens, branchSuffixTokens
+        return prefixTokens, branchSuffixTokens, branchLabelTokenIds
     }
 
     private func ScoreBatchOnSlot(
@@ -801,6 +1064,7 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
         versionName string,
         prefixTokens[]int32,
         branchSuffixTokens[][]int32,
+        branchLabelTokenIds[][]int32,
         cancellationToken CancellationToken
     ) BatchScoreResult {
         EnsureNotDisposed()
@@ -1103,18 +1367,11 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
 
                 Marshal.Copy(logitsPtr, vocabLogits, 0, nVocab)
 
-                let labelCount = branch.Labels.Length
+                let labelIds = branchLabelTokenIds[b]
+                let labelCount = labelIds.Length
                 let labelLogits = [labelCount]float64
-                let seenTokenIds = HashSet[int32]()
                 for i in 0 ... labelCount {
-                    let tokenId = ResolveLabelTokenId(branch.Labels[i].LabelToken)
-                    if !seenTokenIds.Add(tokenId) {
-                        throw DecisionValidationException(
-                            422,
-                            "labels",
-                            "Duplicate token ID resolved for branch labels"
-                        )
-                    }
+                    let tokenId = labelIds[i]
                     if tokenId >= 0 && tokenId < nVocab {
                         labelLogits[i] = float64(vocabLogits[tokenId])
                     } else {

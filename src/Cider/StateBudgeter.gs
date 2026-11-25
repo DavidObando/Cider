@@ -48,19 +48,21 @@ internal shared class StateBudgeter {
     public func CountPromptTokens(request DecisionRequest, tokenizer ITokenCountingBackend) PromptTokenCount {
         PromptPlanner.ValidateRequest(request)
         let contextWindow = ResolveEffectiveContextWindow(request.Options, tokenizer.ContextWindowTokens)
+        let layout = PromptPlanner.ResolveLayout(request.Options)
+        let addSpecialPrefix = PromptPlanner.ShouldAddSpecialPrefixTokens(request.Options.Policy, layout)
         let nonce = PromptPlanner.ResolveFenceNonce(request.Options)
-        let (isRawText, payload) = ExtractStatePayload(request.State)
+        let (isRawText, payload) = ExtractStatePayload(request.State, layout.ControlTokens)
 
-        let initialFenced = FormatFencedState(payload, isRawText, nonce)
-        let sharedPrefix = PromptPlanner.BuildSharedPrefix(request, initialFenced, request.Options.Policy)
+        let initialFenced = FormatFencedState(payload, isRawText, nonce, layout.ControlTokens)
+        let sharedPrefix = PromptPlanner.BuildSharedPrefix(request, initialFenced, request.Options.Policy, layout)
         let branches = PromptPlanner.PlanQuestionBranches(request, CancellationToken.None)
-        let sharedPrefixTokens = tokenizer.CountTokens(sharedPrefix, true, true)
+        let sharedPrefixTokens = tokenizer.CountTokens(sharedPrefix, addSpecialPrefix, true)
         let maxBranchSuffixTokens = ComputeMaxBranchSuffixTokens(branches, tokenizer, CancellationToken.None)
         let maxTotalTokens = sharedPrefixTokens + maxBranchSuffixTokens
 
-        let emptyFenced = FormatFencedState("", isRawText, nonce)
-        let emptyPrefix = PromptPlanner.BuildSharedPrefix(request, emptyFenced, request.Options.Policy)
-        let emptyPrefixTokens = tokenizer.CountTokens(emptyPrefix, true, true)
+        let emptyFenced = FormatFencedState("", isRawText, nonce, layout.ControlTokens)
+        let emptyPrefix = PromptPlanner.BuildSharedPrefix(request, emptyFenced, request.Options.Policy, layout)
+        let emptyPrefixTokens = tokenizer.CountTokens(emptyPrefix, addSpecialPrefix, true)
 
         let fixedOverheadTokens = emptyPrefixTokens + maxBranchSuffixTokens
         let stateTokens = Math.Max(0, sharedPrefixTokens - emptyPrefixTokens)
@@ -95,25 +97,27 @@ internal shared class StateBudgeter {
         cancellationToken.ThrowIfCancellationRequested()
         PromptPlanner.ValidateRequest(request)
         let contextWindow = ResolveEffectiveContextWindow(request.Options, tokenizer.ContextWindowTokens)
+        let layout = PromptPlanner.ResolveLayout(request.Options)
+        let addSpecialPrefix = PromptPlanner.ShouldAddSpecialPrefixTokens(request.Options.Policy, layout)
         let nonce = PromptPlanner.ResolveFenceNonce(request.Options)
-        let (isRawText, payload) = ExtractStatePayload(request.State)
+        let (isRawText, payload) = ExtractStatePayload(request.State, layout.ControlTokens)
 
         let branches = PromptPlanner.PlanQuestionBranches(request, cancellationToken)
         cancellationToken.ThrowIfCancellationRequested()
 
-        let initialFenced = FormatFencedState(payload, isRawText, nonce)
-        let initialPrefix = PromptPlanner.BuildSharedPrefix(request, initialFenced, request.Options.Policy)
+        let initialFenced = FormatFencedState(payload, isRawText, nonce, layout.ControlTokens)
+        let initialPrefix = PromptPlanner.BuildSharedPrefix(request, initialFenced, request.Options.Policy, layout)
         cancellationToken.ThrowIfCancellationRequested()
 
-        let initialPrefixTokens = tokenizer.CountTokens(initialPrefix, true, true)
+        let initialPrefixTokens = tokenizer.CountTokens(initialPrefix, addSpecialPrefix, true)
         cancellationToken.ThrowIfCancellationRequested()
         let maxBranchSuffixTokens = ComputeMaxBranchSuffixTokens(branches, tokenizer, cancellationToken)
         cancellationToken.ThrowIfCancellationRequested()
         let initialMaxTotal = initialPrefixTokens + maxBranchSuffixTokens
 
-        let emptyFenced = FormatFencedState("", isRawText, nonce)
-        let emptyPrefix = PromptPlanner.BuildSharedPrefix(request, emptyFenced, request.Options.Policy)
-        let emptyPrefixTokens = tokenizer.CountTokens(emptyPrefix, true, true)
+        let emptyFenced = FormatFencedState("", isRawText, nonce, layout.ControlTokens)
+        let emptyPrefix = PromptPlanner.BuildSharedPrefix(request, emptyFenced, request.Options.Policy, layout)
+        let emptyPrefixTokens = tokenizer.CountTokens(emptyPrefix, addSpecialPrefix, true)
         cancellationToken.ThrowIfCancellationRequested()
         let fixedOverheadTokens = emptyPrefixTokens + maxBranchSuffixTokens
         let originalStateTokens = Math.Max(0, initialPrefixTokens - emptyPrefixTokens)
@@ -159,9 +163,9 @@ internal shared class StateBudgeter {
         var effectiveMarker = ""
         var markerOnlyTokens = emptyPrefixTokens
         if marker.Length > 0 {
-            let markerFenced = FormatFencedState(marker, isRawText, nonce)
-            let markerPrefix = PromptPlanner.BuildSharedPrefix(request, markerFenced, request.Options.Policy)
-            let mTok = tokenizer.CountTokens(markerPrefix, true, true)
+            let markerFenced = FormatFencedState(marker, isRawText, nonce, layout.ControlTokens)
+            let markerPrefix = PromptPlanner.BuildSharedPrefix(request, markerFenced, request.Options.Policy, layout)
+            let mTok = tokenizer.CountTokens(markerPrefix, addSpecialPrefix, true)
             if mTok <= maxPrefixTokens {
                 effectiveMarker = marker
                 markerOnlyTokens = mTok
@@ -183,10 +187,10 @@ internal shared class StateBudgeter {
         )
 
         var finalPayload = truncatedPayload
-        var finalFenced = FormatFencedState(finalPayload, isRawText, nonce)
-        var finalPrefix = PromptPlanner.BuildSharedPrefix(request, finalFenced, request.Options.Policy)
+        var finalFenced = FormatFencedState(finalPayload, isRawText, nonce, layout.ControlTokens)
+        var finalPrefix = PromptPlanner.BuildSharedPrefix(request, finalFenced, request.Options.Policy, layout)
         // Re-verify the exact full SharedPrefix token count to guard against any boundary BPE merges.
-        var finalPrefixTokens = tokenizer.CountTokens(finalPrefix, true, true)
+        var finalPrefixTokens = tokenizer.CountTokens(finalPrefix, addSpecialPrefix, true)
         cancellationToken.ThrowIfCancellationRequested()
 
         if finalPrefixTokens > maxPrefixTokens {
@@ -218,30 +222,30 @@ internal shared class StateBudgeter {
         return finalBatch, budgetInfo
     }
 
-    private func ExtractStatePayload(state StateValue)(isRawText bool, payload string) {
+    private func ExtractStatePayload(state StateValue, controlTokens[]?string)(isRawText bool, payload string) {
         if state.Kind == StateKind.JsonText {
-            return false, CanonicalJson.CanonicalizeJsonText(state.TextValue)
+            return false, CanonicalJson.CanonicalizeJsonText(state.TextValue, controlTokens)
         }
         if state.Kind == StateKind.Messages {
-            return false, PromptPlanner.RenderMessagesJson(state.Messages)
+            return false, PromptPlanner.RenderMessagesJson(state.Messages, controlTokens)
         }
         return true, state.TextValue
     }
 
-    private func FormatFencedState(payload string, isRawText bool, nonce string) string {
+    private func FormatFencedState(payload string, isRawText bool, nonce string, controlTokens[]?string) string {
         let rendered = if isRawText {
-            SanitizeFenceTags(CanonicalJson.EscapeString(payload), nonce)
+            SanitizeFenceTags(CanonicalJson.EscapeString(payload, controlTokens), nonce)
         } else {
-            SanitizePayloadForFencing(payload, nonce)
+            SanitizePayloadForFencing(payload, nonce, controlTokens)
         }
         return CanonicalJson.FenceState(rendered, nonce)
     }
 
     // Sanitizes the complete joined non-raw state payload (head + marker + tail) before fencing and
     // token counting so fragments joined across truncation boundaries can never reconstruct control
-    // tokens (<|...|>, <think>, </think>) or cryptographic state fence tags.
-    private func SanitizePayloadForFencing(payload string, nonce string) string {
-        let safe = CanonicalJson.SanitizeControlTokens(payload)
+    // tokens (<|...|>, <think>, </think>, layout-specific markers) or cryptographic state fence tags.
+    private func SanitizePayloadForFencing(payload string, nonce string, controlTokens[]?string) string {
+        let safe = CanonicalJson.SanitizeControlTokens(payload, controlTokens)
         return SanitizeFenceTags(safe, nonce)
     }
 
@@ -284,9 +288,11 @@ internal shared class StateBudgeter {
         isRawText bool,
         nonce string
     ) int32 {
-        let fenced = FormatFencedState(candidatePayload, isRawText, nonce)
-        let prefix = PromptPlanner.BuildSharedPrefix(request, fenced, request.Options.Policy)
-        return tokenizer.CountTokens(prefix, true, true)
+        let layout = PromptPlanner.ResolveLayout(request.Options)
+        let addSpecialPrefix = PromptPlanner.ShouldAddSpecialPrefixTokens(request.Options.Policy, layout)
+        let fenced = FormatFencedState(candidatePayload, isRawText, nonce, layout.ControlTokens)
+        let prefix = PromptPlanner.BuildSharedPrefix(request, fenced, request.Options.Policy, layout)
+        return tokenizer.CountTokens(prefix, addSpecialPrefix, true)
     }
 
     private func TruncatePayloadToFit(

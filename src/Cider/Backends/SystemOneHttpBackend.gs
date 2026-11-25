@@ -1184,6 +1184,10 @@ public class SystemOneHttpBackend : ILogitBackend {
                 sb.Append(",\"policy\":")
                 sb.Append(CanonicalJson.EscapeString(policyWire))
             }
+            if let layout = opts.Layout && !layout.Name.Equals("chatml", StringComparison.OrdinalIgnoreCase) {
+                sb.Append(",\"layout\":")
+                sb.Append(CanonicalJson.EscapeString(layout.Name))
+            }
             if let fn = opts.FenceNonce {
                 let wireNonce = if fn.Length == 0 {
                     "none"

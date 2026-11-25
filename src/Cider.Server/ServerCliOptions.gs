@@ -38,6 +38,7 @@ public class ServerCliOptions {
     public var RequireGpu bool = false
     public var ListDevices bool = false
     public var Policy PromptPolicy = PromptPolicy.PromptStructureV1
+    public var PromptLayoutName string? = nil
     public var EnablePrefixCache bool = true
     public var PrefixCacheEntries int32 = -1
     public var PrefixCacheMaxMb int32 = -1
@@ -153,6 +154,9 @@ public class ServerCliOptions {
 
     public func ApplyToDecisionOptions(options DecisionOptions) {
         options.Policy = Policy
+        if let layoutName = PromptLayoutName && !string.IsNullOrWhiteSpace(layoutName) {
+            options.Layout = PromptLayoutRegistry.Get(layoutName)
+        }
         if let fn = FenceNonce {
             options.FenceNonce = fn
         } else if options.FenceNonce == nil {
@@ -379,6 +383,23 @@ public class ServerCliOptions {
                         opts.Policy = PromptPolicy.PromptStructureV1
                     }
                     i = i + 2
+                } else if arg == "--layout" || arg == "--prompt-layout" {
+                    if i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]) {
+                        throw ArgumentException("Missing or empty value for $arg", "promptLayout")
+                    }
+                    let rawLayout = args[i + 1].Trim()
+                    if rawLayout.Equals("auto", StringComparison.OrdinalIgnoreCase) {
+                        opts.PromptLayoutName = nil
+                    } else if let matched = PromptLayoutRegistry.TryGet(rawLayout) {
+                        opts.PromptLayoutName = matched.Name
+                    } else {
+                        let supported = String.Join(", ", PromptLayoutRegistry.BuiltInNames)
+                        throw ArgumentException(
+                            "Unknown $arg '$rawLayout'; expected auto or one of: $supported",
+                            "promptLayout"
+                        )
+                    }
+                    i = i + 2
                 } else if arg == "--no-prefix-cache" {
                     opts.EnablePrefixCache = false
                     i = i + 1
@@ -578,6 +599,8 @@ llama.cpp backend options:
 
 Prompt, cache, and budgeting options:
   --policy NAME                    v1 | state-first-v1 | tev1 | decider (default: v1)
+  --layout NAME                    Prompt layout (alias: --prompt-layout): auto | chatml | llama3 |
+                                   gemma | phi3 | mistral (default: auto — detected from GGUF metadata)
   --fence-nonce VALUE              process | auto | none | <token> (default: per-process random 64-bit hex)
   --no-prefix-cache                Disable cross-request prefix state reuse
   --prefix-cache-entries N         Max hybrid/recurrent prefix snapshots (0 disables)

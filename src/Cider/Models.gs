@@ -138,6 +138,9 @@ public class DecisionOptions {
     public var MinLabelMass float64 = 0.10
     public var Permutations int32 = 1
     public var Policy PromptPolicy = PromptPolicy.PromptStructureV1
+    // Optional model-family prompt layout (e.g. PromptLayout.Llama3, PromptLayout.Gemma, or custom).
+    // When nil, backends implementing IPromptLayoutProvider use their detected layout, else PromptLayout.ChatML.
+    public var Layout PromptLayout? = nil
     public var NoulMode NoulScoringMode = NoulScoringMode.BinaryLabels
     public var IncludeRawLogits bool = false
     public var FenceNonce string? = nil
@@ -153,6 +156,23 @@ public class DecisionOptions {
     public var StateTruncationMarker string = "\n...[truncated]...\n"
     // Optional caller-specified context window ceiling in tokens (takes the smaller of this and the backend's window).
     public var MaxContextTokens int32? = nil
+
+    // Convenience accessor to get or set Layout by registered name (setting nil/empty or "auto" clears Layout).
+    public prop LayoutName string? {
+        get -> Layout?.Name
+        set {
+            if let raw = value && !string.IsNullOrWhiteSpace(raw) {
+                let trimmed = raw.Trim()
+                if trimmed.Equals("auto", StringComparison.OrdinalIgnoreCase) {
+                    Layout = nil
+                } else {
+                    Layout = PromptLayoutRegistry.Get(trimmed)
+                }
+            } else {
+                Layout = nil
+            }
+        }
+    }
 }
 
 // A complete System One decision request.
@@ -267,7 +287,7 @@ public class DecisionResponse {
 public data class ValidationErrorDetail(Path string, Message string)
 
 // Thrown when a DecisionRequest violates System One schema or semantic constraints (HTTP 400 / 422).
-public class DecisionValidationException : Exception {
+public open class DecisionValidationException : Exception {
     public var StatusCode int32 = 422
     public var Details[]ValidationErrorDetail = []ValidationErrorDetail{}
 
@@ -279,6 +299,59 @@ public class DecisionValidationException : Exception {
     public init(statusCode int32, details[]ValidationErrorDetail, message string) : base(message) {
         StatusCode = statusCode
         Details = details
+    }
+}
+
+// Specific reason a candidate answer label failed single-token readout-boundary validation.
+public enum LabelTokenValidationFailure {
+    EmptyLabel,
+    NotSingleToken,
+    BoundaryMerge,
+    DuplicateTokenId,
+    OutOfVocabRange
+}
+
+// Thrown when a candidate answer label does not map to a single distinct vocabulary token at the
+// assistant prefill readout boundary (e.g., splits into 2+ tokens, produces 0 tokens, merges with
+// the preceding prefill token, or collides with another candidate's token ID).
+public class InvalidLabelTokenException : DecisionValidationException {
+    public let LabelToken string
+    public let FailureKind LabelTokenValidationFailure
+    public let ActualTokenCount int32
+    public let ActualTokenIds[]int32
+    public let ActualTokenPieces[]string
+    public let Prefill string
+    public let LayoutName string
+    public let ModelName string
+
+    public init(
+        labelToken string,
+        failureKind LabelTokenValidationFailure,
+        actualTokenCount int32,
+        actualTokenIds[]?int32 = nil,
+        actualTokenPieces[]?string = nil,
+        prefill string = "",
+        layoutName string = "",
+        modelName string = "",
+        message string? = nil
+    )
+    : base(
+        422,
+        if labelToken.Length > 0 {
+            "labels.$labelToken"
+        } else {
+            "labels"
+        },
+        message ?? "Invalid label token '$labelToken': $failureKind (actual tokens: $actualTokenCount)"
+    ) {
+        LabelToken = labelToken
+        FailureKind = failureKind
+        ActualTokenCount = actualTokenCount
+        ActualTokenIds = actualTokenIds ?? []int32{}
+        ActualTokenPieces = actualTokenPieces ?? []string{}
+        Prefill = prefill
+        LayoutName = layoutName
+        ModelName = modelName
     }
 }
 

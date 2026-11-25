@@ -1583,6 +1583,28 @@ public class SystemOneServer : IDisposable {
                 }
             }
 
+            if root.TryGetProperty("layout", out let layoutElem) {
+                if layoutElem.ValueKind != JsonValueKind.String {
+                    return 422, FormatDetailErrorJson([]string{"body", "layout"}, "layout must be a string")
+                }
+                let rawLayout = (layoutElem.GetString() ?? "").Trim()
+                if rawLayout.Length == 0 {
+                    return 422, FormatDetailErrorJson([]string{"body", "layout"}, "layout must not be empty")
+                }
+                if rawLayout.Equals("auto", StringComparison.OrdinalIgnoreCase) {
+                    opts.Layout = nil
+                } else if let foundLayout = PromptLayoutRegistry.TryGet(rawLayout) {
+                    opts.Layout = foundLayout
+                } else {
+                    let supported = String.Join(", ", PromptLayoutRegistry.BuiltInNames)
+                    return 422,
+                    FormatDetailErrorJson(
+                        []string{"body", "layout"},
+                        "Unknown layout '$rawLayout'; expected auto or one of: $supported"
+                    )
+                }
+            }
+
             if root.TryGetProperty("fence_nonce", out let fenceElem) {
                 if fenceElem.ValueKind != JsonValueKind.String {
                     return 422, FormatDetailErrorJson([]string{"body", "fence_nonce"}, "fence_nonce must be a string")
@@ -2025,6 +2047,7 @@ public class SystemOneServer : IDisposable {
                 dst.MinLabelMass = s.MinLabelMass
                 dst.Permutations = s.Permutations
                 dst.Policy = s.Policy
+                dst.Layout = s.Layout
                 dst.NoulMode = s.NoulMode
                 dst.IncludeRawLogits = s.IncludeRawLogits
                 dst.FenceNonce = s.FenceNonce

@@ -44,7 +44,7 @@ public class DecisionClient {
     // Throws NotSupportedException if the configured backend does not implement ITokenCountingBackend.
     public func CountPromptTokens(request DecisionRequest) PromptTokenCount {
         if backend is ITokenCountingBackend tokenizer {
-            return StateBudgeter.CountPromptTokens(request, tokenizer)
+            return StateBudgeter.CountPromptTokens(ResolveEffectiveRequest(request), tokenizer)
         }
         throw NotSupportedException("Backend '${backend.Name()}' does not support prompt token counting")
     }
@@ -53,9 +53,22 @@ public class DecisionClient {
     // does not implement ITokenCountingBackend.
     public func TryCountPromptTokens(request DecisionRequest) PromptTokenCount? {
         if backend is ITokenCountingBackend tokenizer {
-            return StateBudgeter.CountPromptTokens(request, tokenizer)
+            return StateBudgeter.CountPromptTokens(ResolveEffectiveRequest(request), tokenizer)
         }
         return nil
+    }
+
+    // Pre-validates that all candidate answer labels encode to single distinct tokens at the active
+    // readout boundary without running model inference. Throws InvalidLabelTokenException on mismatch,
+    // or NotSupportedException when the backend does not implement ILabelTokenValidatingBackend.
+    public func ValidateLabels(request DecisionRequest) {
+        if backend is ILabelTokenValidatingBackend validator {
+            let effective = ResolveEffectiveRequest(request)
+            let batch = PromptPlanner.Plan(effective)
+            validator.ValidateLabelTokens(batch)
+            return
+        }
+        throw NotSupportedException("Backend '${backend.Name()}' does not support single-token label validation")
     }
 
     // Evaluates a DecisionRequest and returns calibrated probabilities and confidences.
@@ -416,16 +429,60 @@ public class DecisionClient {
         }
     }
 
+    private func ResolveEffectiveRequest(request DecisionRequest) DecisionRequest {
+        if request.Options.Layout != nil {
+            return request
+        }
+        let policy = request.Options.Policy
+        if policy != PromptPolicy.PromptStructureV1 && policy != PromptPolicy.StateFirstV1 {
+            return request
+        }
+        if backend is IPromptLayoutProvider provider {
+            if let detected = provider.DetectedPromptLayout {
+                let clonedOpts = DecisionOptions()
+                clonedOpts.ChoiceTemperature = request.Options.ChoiceTemperature
+                clonedOpts.ScoreTemperature = request.Options.ScoreTemperature
+                clonedOpts.NoulTemperature = request.Options.NoulTemperature
+                clonedOpts.ChoiceLabelBiases = request.Options.ChoiceLabelBiases
+                clonedOpts.ScoreLabelBiases = request.Options.ScoreLabelBiases
+                clonedOpts.NoulLogitBias = request.Options.NoulLogitBias
+                clonedOpts.MinLabelMass = request.Options.MinLabelMass
+                clonedOpts.Permutations = request.Options.Permutations
+                clonedOpts.Policy = request.Options.Policy
+                clonedOpts.Layout = detected
+                clonedOpts.NoulMode = request.Options.NoulMode
+                clonedOpts.IncludeRawLogits = request.Options.IncludeRawLogits
+                clonedOpts.FenceNonce = request.Options.FenceNonce
+                clonedOpts.Timeout = request.Options.Timeout
+                clonedOpts.Deadline = request.Options.Deadline
+                clonedOpts.StateTruncation = request.Options.StateTruncation
+                clonedOpts.StateTruncationHeadRatio = request.Options.StateTruncationHeadRatio
+                clonedOpts.StateTruncationMarker = request.Options.StateTruncationMarker
+                clonedOpts.MaxContextTokens = request.Options.MaxContextTokens
+
+                let copy = DecisionRequest()
+                copy.Model = request.Model
+                copy.HasExplicitModel = request.HasExplicitModel
+                copy.State = request.State
+                copy.Questions = request.Questions
+                copy.Options = clonedOpts
+                return copy
+            }
+        }
+        return request
+    }
+
     private func PlanForExecution(request DecisionRequest, cancellationToken CancellationToken)(
         batch PlannedPromptBatch,
         budget StateBudgetInfo?
     ) {
+        let effectiveRequest = ResolveEffectiveRequest(request)
         if backend is ITokenCountingBackend tokenizer {
-            let (planned, info) = StateBudgeter.PlanWithBudget(request, tokenizer, cancellationToken)
+            let (planned, info) = StateBudgeter.PlanWithBudget(effectiveRequest, tokenizer, cancellationToken)
             return planned, info
         }
-        StateBudgeter.ValidateForNonTokenCountingBackend(request.Options, backend.Name())
-        return PromptPlanner.Plan(request), nil
+        StateBudgeter.ValidateForNonTokenCountingBackend(effectiveRequest.Options, backend.Name())
+        return PromptPlanner.Plan(effectiveRequest), nil
     }
 
     private func ResolveDeadlineBudget(options DecisionOptions, explicitTimeout TimeSpan?)(

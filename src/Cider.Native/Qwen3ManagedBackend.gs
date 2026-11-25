@@ -29,7 +29,11 @@ public class ManagedTransformerLayer {
 
 // Pure managed G# ILogitBackend that loads GGUF v3 weights directly and scores PlannedPromptBatch
 // branches via GgufTokenizer, transformer/embedding projection, and SelectiveLmHead K-row dot products.
-public class Qwen3ManagedBackend : ILogitBackend, ITokenCountingBackend, IDisposable {
+public class Qwen3ManagedBackend : ILogitBackend,
+ITokenCountingBackend,
+IPromptLayoutProvider,
+ILabelTokenValidatingBackend,
+IDisposable {
     private var ggufFile GgufFile
     private var ownsGgufFile bool = false
     private var tokenizer GgufTokenizer
@@ -257,6 +261,13 @@ public class Qwen3ManagedBackend : ILogitBackend, ITokenCountingBackend, IDispos
     }
     public prop OutputWeightType GgmlType -> outputWeightType
     public prop LayerCount int32 -> layers.Length
+    public prop DetectedPromptLayout PromptLayout? -> ggufFile.DetectPromptLayout()
+
+    public func ValidateLabelTokens(batch PlannedPromptBatch) {
+        for bIdx in 0 ... batch.Branches.Length {
+            let _ = tokenizer.ValidateBranchLabels(batch.Branches[bIdx], batch.LayoutName, ModelVersion)
+        }
+    }
 
     public func Name() string -> "qwen3-managed"
 
@@ -355,16 +366,7 @@ public class Qwen3ManagedBackend : ILogitBackend, ITokenCountingBackend, IDispos
 
             cancellationToken.ThrowIfCancellationRequested()
 
-            let labelCount = branch.Labels.Length
-            let candidateIds = [labelCount]int32
-            let seenTokenIds = HashSet[int32]()
-            for i in 0 ... labelCount {
-                let resolvedId = tokenizer.ResolveSingleTokenLabel(branch.Labels[i].LabelToken)
-                if !seenTokenIds.Add(resolvedId) {
-                    throw DecisionValidationException(422, "labels", "Duplicate token ID resolved for branch labels")
-                }
-                candidateIds[i] = resolvedId
-            }
+            let candidateIds = tokenizer.ValidateBranchLabels(branch, batch.LayoutName, ModelVersion)
 
             let labelLogits = SelectiveLmHead.ComputeCandidateLogits(
                 outputWeightBytes,
