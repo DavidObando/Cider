@@ -270,6 +270,104 @@ public class LinuxMuslAndCudaOptionsTests {
     }
 
     @Fact
+    public func ExplicitDirectoryDiscovery_PreservesMultiCandidateFailures_AndSkipsUnsupportedIsaVariantsWhenCompatibleExists() {
+        if !TestModel.NativeAvailable() {
+            return
+        }
+
+        let cudaNames = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) {
+            []string{"ggml-cuda.dll", "ggml-cuda-12.dll"}
+        } else if RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
+            []string{"libggml-cuda.dylib", "libggml-cuda.0.dylib"}
+        } else {
+            []string{"libggml-cuda.so", "libggml-cuda.so.0"}
+        }
+
+        let unsupportedCpuName = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) {
+            "ggml-cpu-zzunsupported.dll"
+        } else if RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
+            "libggml-cpu-zzunsupported.dylib"
+        } else {
+            "libggml-cpu-zzunsupported.so"
+        }
+
+        let scratchRoot = Path.Combine(AppContext.BaseDirectory, "cuda-dir-discovery-" + Guid.NewGuid().ToString("N"))
+        let cudaOnlyDir = Path.Combine(scratchRoot, "cuda-only")
+        let mixedDir = Path.Combine(scratchRoot, "mixed-families")
+        let isaVariantsDir = Path.Combine(scratchRoot, "isa-variants")
+        Directory.CreateDirectory(cudaOnlyDir)
+        Directory.CreateDirectory(mixedDir)
+        Directory.CreateDirectory(isaVariantsDir)
+
+        try {
+            // 1. Directory with multiple failing CUDA candidates must throw InvalidOperationException
+            //    preserving both candidate paths and loader diagnostics (NOT "No ggml backend module found").
+            let cudaA = Path.Combine(cudaOnlyDir, cudaNames[0])
+            let cudaB = Path.Combine(cudaOnlyDir, cudaNames[1])
+            File.WriteAllText(cudaA, "corrupt cuda primary")
+            File.WriteAllText(cudaB, "corrupt cuda soname")
+
+            let cudaOnlyEx = Assert.Throws[InvalidOperationException](
+                () -> LlamaRuntime.LoadBackendModule(cudaOnlyDir, explicitConfiguration: true)
+            )
+            Assert.Contains("cuda", cudaOnlyEx.Message)
+            Assert.Contains(cudaA, cudaOnlyEx.Message)
+            Assert.Contains(cudaB, cudaOnlyEx.Message)
+            Assert.Contains("b12110", cudaOnlyEx.Message)
+
+            // Locate a real working CPU plugin from the bundled native runtime directory.
+            let nativeDir = LlamaRuntime.NativeDirectory()
+            var realCpuPath string? = nil
+            if nativeDir.Length > 0 && Directory.Exists(nativeDir) {
+                for p in LlamaCppInterop.DiscoverBestBackendPaths(nativeDir) {
+                    if LlamaCppInterop.IsBackendModuleForFamily(Path.GetFileName(p), "cpu") {
+                        realCpuPath = p
+                        break
+                    }
+                }
+            }
+
+            if let validCpu = realCpuPath {
+                // 2. Mixed directory: a valid CPU backend exists alongside failing multi-candidate CUDA.
+                //    Discovery must NOT silently omit CUDA; LoadBackendModule must fail with CUDA diagnostics.
+                let mixedCpu = Path.Combine(mixedDir, Path.GetFileName(validCpu))
+                let mixedCudaA = Path.Combine(mixedDir, cudaNames[0])
+                let mixedCudaB = Path.Combine(mixedDir, cudaNames[1])
+                File.Copy(validCpu, mixedCpu)
+                File.WriteAllText(mixedCudaA, "corrupt cuda primary")
+                File.WriteAllText(mixedCudaB, "corrupt cuda soname")
+
+                let mixedEx = Assert.Throws[InvalidOperationException](
+                    () -> LlamaRuntime.LoadBackendModule(mixedDir, explicitConfiguration: true)
+                )
+                Assert.Contains("cuda", mixedEx.Message)
+                Assert.Contains(mixedCudaA, mixedEx.Message)
+                Assert.Contains(mixedCudaB, mixedEx.Message)
+                Assert.Contains("b12110", mixedEx.Message)
+
+                // 3. Single family with one compatible ISA variant and one failing/unsupported ISA variant:
+                //    discovery selects the compatible variant, skips the unsupported one, and reports no failure.
+                let goodVariant = Path.Combine(isaVariantsDir, Path.GetFileName(validCpu))
+                let badVariant = Path.Combine(isaVariantsDir, unsupportedCpuName)
+                File.Copy(validCpu, goodVariant)
+                File.WriteAllText(badVariant, "unsupported cpu variant")
+
+                let (selected, failures, matchedCount) = LlamaCppInterop.DiscoverBackendPathsWithDiagnostics(
+                    isaVariantsDir
+                )
+                Assert.Equal(2, matchedCount)
+                Assert.Empty(failures)
+                Assert.Equal(1, selected.Length)
+                Assert.Equal(goodVariant, selected[0])
+            }
+        } finally {
+            if Directory.Exists(scratchRoot) {
+                Directory.Delete(scratchRoot, true)
+            }
+        }
+    }
+
+    @Fact
     public func ServerCliOptions_LlamaBackendPath_ParsesValidatesAndPropagates() {
         // Missing or empty value rejected
         Assert.Throws[ArgumentException](() -> ServerCliOptions.Parse([]string{"--llama-backend-path"}))

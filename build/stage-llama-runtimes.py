@@ -32,6 +32,7 @@ Cider.Native.Runtime.<rid> NuGet packages:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import os
 import platform
@@ -42,6 +43,7 @@ import sys
 import tarfile
 import time
 import urllib.request
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -115,35 +117,73 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
+@contextlib.contextmanager
+def cache_lock(cache_dir: Path):
+    """Serialize cache downloads and Docker musl builds across concurrent MSBuild/pack processes."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_dir / ".build-cache.lock"
+    with lock_path.open("a+b") as lock_file:
+        if os.name == "nt":
+            import msvcrt
+
+            if lock_path.stat().st_size == 0:
+                lock_file.write(b"\0")
+                lock_file.flush()
+            lock_file.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.2)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def download_verified_file(url: str, cached_path: Path, expected_sha256: str) -> Path:
     cached_path.parent.mkdir(parents=True, exist_ok=True)
-    if cached_path.is_file():
-        if sha256_of(cached_path) == expected_sha256:
-            return cached_path
-        print(f"warning: cached {cached_path} does not match its pinned SHA-256; downloading it again", file=sys.stderr)
-        cached_path.unlink()
+    if cached_path.is_file() and sha256_of(cached_path) == expected_sha256:
+        return cached_path
 
-    tmp_path = cached_path.parent / f"{cached_path.name}.tmp.{os.getpid()}"
-    for attempt in range(1, 4):
-        try:
-            with urllib.request.urlopen(url, timeout=120) as resp, tmp_path.open("wb") as out:
-                shutil.copyfileobj(resp, out, 1 << 20)
-            actual = sha256_of(tmp_path)
-            if actual != expected_sha256:
-                tmp_path.unlink(missing_ok=True)
-                # A mismatch is not a transient failure: never retry or stage an unverified archive.
-                raise ValueError(f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}")
-            os.replace(tmp_path, cached_path)
-            return cached_path
-        except ValueError:
-            raise
-        except Exception as exc:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            if attempt == 3:
-                raise RuntimeError(f"Failed to download {url}: {exc}") from exc
-            time.sleep(3 * attempt)
-    return cached_path
+    with cache_lock(cached_path.parent):
+        if cached_path.is_file():
+            if sha256_of(cached_path) == expected_sha256:
+                return cached_path
+            print(f"warning: cached {cached_path} does not match its pinned SHA-256; downloading it again", file=sys.stderr)
+            cached_path.unlink()
+
+        tmp_path = cached_path.parent / f"{cached_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+        for attempt in range(1, 4):
+            try:
+                with urllib.request.urlopen(url, timeout=120) as resp, tmp_path.open("wb") as out:
+                    shutil.copyfileobj(resp, out, 1 << 20)
+                actual = sha256_of(tmp_path)
+                if actual != expected_sha256:
+                    tmp_path.unlink(missing_ok=True)
+                    # A mismatch is not a transient failure: never retry or stage an unverified archive.
+                    raise ValueError(f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}")
+                os.replace(tmp_path, cached_path)
+                return cached_path
+            except ValueError:
+                raise
+            except Exception as exc:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                if attempt == 3:
+                    raise RuntimeError(f"Failed to download {url}: {exc}") from exc
+                time.sleep(3 * attempt)
+        return cached_path
 
 
 def download_source_archive(cache_dir: Path) -> Path:
@@ -152,23 +192,52 @@ def download_source_archive(cache_dir: Path) -> Path:
 
 def build_musl_archives_in_docker(rids: tuple[str, ...], cache_dir: Path) -> None:
     """Build one or both linux-musl-* archives from the pinned b12110 source tarball in alpine:3.21."""
-    missing = [rid for rid in rids if not (cache_dir / RID_ARCHIVES[rid]).is_file()]
-    if not missing:
+    if all((cache_dir / RID_ARCHIVES[rid]).is_file() for rid in rids):
         return
 
-    docker = shutil.which("docker")
-    if not docker:
-        raise RuntimeError(
-            f"Cannot build {', '.join(missing)} because 'docker' is not on PATH and no cached musl archive "
-            f"was found in {cache_dir}. Install Docker or pre-populate CIDER_LLAMA_CACHE_DIR."
-        )
+    with cache_lock(cache_dir):
+        missing = [rid for rid in rids if not (cache_dir / RID_ARCHIVES[rid]).is_file()]
+        if not missing:
+            return
 
-    source_archive = download_source_archive(cache_dir)
-    rids_arg = " ".join(missing)
-    uid = os.getuid() if hasattr(os, "getuid") else 0
-    gid = os.getgid() if hasattr(os, "getgid") else 0
+        docker = shutil.which("docker")
+        if not docker:
+            raise RuntimeError(
+                f"Cannot build {', '.join(missing)} because 'docker' is not on PATH and no cached musl archive "
+                f"was found in {cache_dir}. Install Docker or pre-populate CIDER_LLAMA_CACHE_DIR."
+            )
 
-    script = f"""set -eu
+        # Acquire source archive while holding cache_lock (fast path if already cached; avoids recursive lock).
+        source_path = cache_dir / SOURCE_ARCHIVE_NAME
+        if not (source_path.is_file() and sha256_of(source_path) == SOURCE_ARCHIVE_SHA256):
+            tmp_src = cache_dir / f"{SOURCE_ARCHIVE_NAME}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+            for attempt in range(1, 4):
+                try:
+                    with urllib.request.urlopen(SOURCE_ARCHIVE_URL, timeout=120) as resp, tmp_src.open("wb") as out:
+                        shutil.copyfileobj(resp, out, 1 << 20)
+                    actual = sha256_of(tmp_src)
+                    if actual != SOURCE_ARCHIVE_SHA256:
+                        tmp_src.unlink(missing_ok=True)
+                        raise ValueError(
+                            f"SHA-256 mismatch for {SOURCE_ARCHIVE_URL}: expected {SOURCE_ARCHIVE_SHA256}, got {actual}"
+                        )
+                    os.replace(tmp_src, source_path)
+                    break
+                except ValueError:
+                    raise
+                except Exception as exc:
+                    if tmp_src.exists():
+                        tmp_src.unlink(missing_ok=True)
+                    if attempt == 3:
+                        raise RuntimeError(f"Failed to download {SOURCE_ARCHIVE_URL}: {exc}") from exc
+                    time.sleep(3 * attempt)
+
+        rids_arg = " ".join(missing)
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        gid = os.getgid() if hasattr(os, "getgid") else 0
+        run_token = uuid.uuid4().hex
+
+        script = f"""set -eu
 apk add --no-cache clang lld llvm cmake ninja tar gzip musl-dev libstdc++-dev libgcc linux-headers alpine-keys
 mkdir -p /work/src
 tar -xzf /cache/{SOURCE_ARCHIVE_NAME} -C /work/src --strip-components=1
@@ -197,7 +266,7 @@ build_one() {{
 
     cmake_extra=""
     if [ "$target_arch" = "$host_arch" ]; then
-        cmake_extra="-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_EXE_LINKER_FLAGS_INIT=-fuse-ld=lld -DCMAKE_SHARED_LINKER_FLAGS_INIT=-fuse-ld=lld"
+        cmake_extra="-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_EXE_LINKER_FLAGS_INIT=-fuse-ld=lld -DCMAKE_SHARED_LINKER_FLAGS_INIT=-fuse-ld=lld -DCMAKE_MODULE_LINKER_FLAGS_INIT=-fuse-ld=lld"
     else
         sysroot="/work/sysroot-$target_arch"
         if [ ! -d "$sysroot/usr/include" ]; then
@@ -216,10 +285,11 @@ set(CMAKE_C_COMPILER clang)
 set(CMAKE_CXX_COMPILER clang++)
 set(CMAKE_C_COMPILER_TARGET $target_arch-alpine-linux-musl)
 set(CMAKE_CXX_COMPILER_TARGET $target_arch-alpine-linux-musl)
-set(CMAKE_C_FLAGS_INIT "--gcc-toolchain=$sysroot/usr -fuse-ld=lld")
-set(CMAKE_CXX_FLAGS_INIT "--gcc-toolchain=$sysroot/usr -fuse-ld=lld")
+set(CMAKE_C_FLAGS_INIT "--gcc-toolchain=$sysroot/usr")
+set(CMAKE_CXX_FLAGS_INIT "--gcc-toolchain=$sysroot/usr")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld --gcc-toolchain=$sysroot/usr")
 set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld --gcc-toolchain=$sysroot/usr")
+set(CMAKE_MODULE_LINKER_FLAGS_INIT "-fuse-ld=lld --gcc-toolchain=$sysroot/usr")
 set(CMAKE_FIND_ROOT_PATH $sysroot)
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
@@ -278,7 +348,7 @@ EOF
         fi
     done
 
-    tmp_archive="/cache/$archive_name.tmp.$$"
+    tmp_archive="/cache/$archive_name.tmp.{run_token}"
     tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
         -czf "$tmp_archive" -C "/work/stage-$rid" "llama-{LLAMA_RELEASE_TAG}"
     if [ "{uid}" != "0" ]; then
@@ -295,19 +365,19 @@ for rid in {rids_arg}; do
 done
 """
 
-    cmd = [
-        docker,
-        "run",
-        "--rm",
-        "-v",
-        f"{cache_dir.resolve()}:/cache",
-        ALPINE_BUILDER_IMAGE,
-        "sh",
-        "-c",
-        script,
-    ]
-    print(f"Building {', '.join(missing)} from pinned {source_archive.name} in {ALPINE_BUILDER_IMAGE}...")
-    subprocess.run(cmd, check=True)
+        cmd = [
+            docker,
+            "run",
+            "--rm",
+            "-v",
+            f"{cache_dir.resolve()}:/cache",
+            ALPINE_BUILDER_IMAGE,
+            "sh",
+            "-c",
+            script,
+        ]
+        print(f"Building {', '.join(missing)} from pinned {source_path.name} in {ALPINE_BUILDER_IMAGE}...")
+        subprocess.run(cmd, check=True)
 
 
 def download_archive(rid: str, cache_dir: Path) -> Path:

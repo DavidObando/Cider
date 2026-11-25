@@ -501,37 +501,53 @@ public shared class LlamaCppInterop {
         }
     }
 
+    private func BackendFamilies()[]string -> []string{
+        "blas",
+        "zendnn",
+        "cann",
+        "cuda",
+        "hip",
+        "metal",
+        "rpc",
+        "sycl",
+        "vulkan",
+        "virtgpu",
+        "opencl",
+        "hexagon",
+        "musa",
+        "openvino",
+        "cpu"
+    }
+
     // Discovers the best compatible ggml backend shared library per backend family in dir, using
     // ggml_backend_score() when multiple ISA variants exist (e.g. libggml-cpu-*.so). Never reads
-    // GGML_BACKEND_PATH.
+    // GGML_BACKEND_PATH. Used for bundled runtime directories where unavailable optional backends
+    // (such as Vulkan on a headless host) should be skipped cleanly.
     internal func DiscoverBestBackendPaths(dir string)[]string {
-        let selected = System.Collections.Generic.List[string]()
-        if dir.Length == 0 || !Directory.Exists(dir) {
-            return selected.ToArray()
-        }
+        let (selected, _, _) = DiscoverBackendPathsWithDiagnostics(dir)
+        return selected
+    }
 
-        let families = []string{
-            "blas",
-            "zendnn",
-            "cann",
-            "cuda",
-            "hip",
-            "metal",
-            "rpc",
-            "sycl",
-            "vulkan",
-            "virtgpu",
-            "opencl",
-            "hexagon",
-            "musa",
-            "openvino",
-            "cpu"
+    // Discovers ggml backend modules in dir while preserving candidate paths and loader/score
+    // diagnostics for any backend family where all candidates failed (so explicit directory loads
+    // never silently drop a failing backend family or misreport it as "not found", while still
+    // skipping unsupported ISA variants when another candidate in the same family succeeds).
+    internal func DiscoverBackendPathsWithDiagnostics(dir string)(
+        selectedPaths[]string,
+        familyFailures[]string,
+        matchedCandidateCount int32
+    ) {
+        let selected = System.Collections.Generic.List[string]()
+        let failures = System.Collections.Generic.List[string]()
+        var totalMatched int32 = 0
+        if dir.Length == 0 || !Directory.Exists(dir) {
+            return (selected.ToArray(), failures.ToArray(), 0)
         }
 
         let files = Directory.GetFiles(dir)
         Array.Sort(files, StringComparer.OrdinalIgnoreCase)
 
-        for family in families {
+        for family in BackendFamilies() {
             let candidates = System.Collections.Generic.List[string]()
             for fullPath in files {
                 let fileName = Path.GetFileName(fullPath)
@@ -542,6 +558,7 @@ public shared class LlamaCppInterop {
             if candidates.Count == 0 {
                 continue
             }
+            totalMatched = totalMatched + candidates.Count
             if candidates.Count == 1 {
                 selected.Add(candidates[0])
                 continue
@@ -549,18 +566,29 @@ public shared class LlamaCppInterop {
 
             var bestPath string? = nil
             var bestScore int32 = 0
+            let candidateDiags = System.Collections.Generic.List[string]()
             for candidate in candidates {
-                let score = ProbeBackendScore(candidate)
+                let (score, diag) = ProbeBackendCandidate(candidate)
                 if score > bestScore {
                     bestScore = score
                     bestPath = candidate
                 }
+                if score <= 0 && diag.Length > 0 {
+                    candidateDiags.Add("'$candidate': $diag")
+                }
             }
             if let winner = bestPath {
                 selected.Add(winner)
+            } else {
+                let detail = if candidateDiags.Count > 0 {
+                    String.Join("; ", candidateDiags)
+                } else {
+                    String.Join(", ", candidates)
+                }
+                failures.Add("backend family '$family' had ${candidates.Count} candidate(s) and none loaded ($detail)")
             }
         }
-        return selected.ToArray()
+        return (selected.ToArray(), failures.ToArray(), totalMatched)
     }
 
     internal func IsBackendModuleForFamily(fileName string, family string) bool {
@@ -578,18 +606,28 @@ public shared class LlamaCppInterop {
             (lower.StartsWith("libggml-$family-") && lower.EndsWith(".so"))
     }
 
-    private func ProbeBackendScore(modulePath string) int32 {
-        if !NativeLibrary.TryLoad(modulePath, out let handle) || handle == IntPtr.Zero {
-            return 0
+    private func ProbeBackendCandidate(modulePath string)(score int32, diagnostic string) {
+        var handle nint = IntPtr.Zero
+        try {
+            handle = NativeLibrary.Load(modulePath)
+        } catch (ex Exception) {
+            return (0, ex.Message)
         }
         try {
+            if !NativeLibrary.TryGetExport(handle, "ggml_backend_init", out let initPtr) || initPtr == IntPtr.Zero {
+                return (0, "missing required export 'ggml_backend_init'")
+            }
             if NativeLibrary.TryGetExport(handle, "ggml_backend_score", out let scorePtr) && scorePtr != IntPtr.Zero {
                 let scoreFn = Marshal.GetDelegateForFunctionPointer[GgmlBackendScoreCallback](scorePtr)
-                return scoreFn()
+                let score = scoreFn()
+                if score <= 0 {
+                    return (0, "ggml_backend_score() returned $score (unsupported or no compatible device/driver)")
+                }
+                return (score, "")
             }
-            return 1
-        } catch (Exception) {
-            return 0
+            return (1, "")
+        } catch (ex Exception) {
+            return (0, ex.Message)
         } finally {
             NativeLibrary.Free(handle)
         }
@@ -630,11 +668,16 @@ public shared class LlamaCppInterop {
         let fullPath = Path.GetFullPath(trimmed)
 
         if Directory.Exists(fullPath) {
-            let discovered = DiscoverBestBackendPaths(fullPath)
-            if discovered.Length == 0 {
+            let (discovered, familyFailures, matchedCount) = DiscoverBackendPathsWithDiagnostics(fullPath)
+            if matchedCount == 0 {
                 throw FileNotFoundException(
                     "No ggml backend module (for example libggml-cuda.so or ggml-cuda.dll from ggml-org/llama.cpp $EXPECTED_LLAMA_RELEASE) was found in directory '$fullPath'.",
                     fullPath
+                )
+            }
+            if familyFailures.Length > 0 {
+                throw InvalidOperationException(
+                    "Failed to load explicit ggml backend module(s) from directory '$fullPath': ${String.Join(" | ", familyFailures)}. Ensure the modules and their runtime dependencies (for CUDA: libcudart/libcublas on LD_LIBRARY_PATH or cudart64/cublas64 on PATH) come from the matching ggml-org/llama.cpp $EXPECTED_LLAMA_RELEASE release."
                 )
             }
             let names = System.Collections.Generic.List[string]()
