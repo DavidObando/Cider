@@ -147,7 +147,9 @@ func Main(args[]string) {
     var dedicatedEmbedder LlamaEmbedder? = nil
     if !opts.SelfTest {
         if let embGguf = opts.EmbeddingGguf {
-            let embNCtx = if opts.ContextSize > 0 {
+            let embNCtx = if opts.EmbeddingContextSize > 0 {
+                uint32(opts.EmbeddingContextSize)
+            } else if opts.ContextSize > 0 {
                 uint32(opts.ContextSize)
             } else {
                 2048U

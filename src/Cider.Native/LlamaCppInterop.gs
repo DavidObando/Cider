@@ -1208,6 +1208,9 @@ public shared class LlamaCppInterop {
     public func llama_set_causal_attn(ctx nint, @MarshalAs(UnmanagedType.U1) causalAttn bool);
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_get_causal_attn(ctx nint) uint8;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_encode(ctx nint, batch LlamaBatch) int32;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)

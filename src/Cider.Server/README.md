@@ -74,10 +74,11 @@ Explicit-configuration mode: `--explicit-config` disables all ambient environmen
 absolute `--gguf` path (for `llamacpp`/`managed`, plus absolute `--embedding-gguf` when supplied) or `--ollama-url` / `--upstream-url` (for `ollama`/`systemone`),
 disables silent GPU-to-CPU fallback, and forwards explicit mode to the backend.
 
-Dedicated embeddings model: pass `--embedding-gguf PATH_OR_TAG` to serve `POST /v1/embeddings` from a dedicated
-`LlamaEmbedder` GGUF (respecting `--explicit-config`, GPU/device, and thread options); when omitted, `POST /v1/embeddings`
-delegates to the active backend if it implements `IEmbeddingBackend` (e.g. `llamacpp` or `deterministic`) and returns
-`501` otherwise.
+Dedicated embeddings model: pass `--embedding-gguf PATH_OR_TAG` (and optional `--embedding-context-size N`) to serve
+`POST /v1/embeddings` from a dedicated `LlamaEmbedder` GGUF (respecting `--explicit-config`, GPU/device, and thread
+options, while keeping `--context-size` / `--state-truncation` validated against the decision backend); when omitted,
+`POST /v1/embeddings` delegates to the active backend if it implements `IEmbeddingBackend` (e.g. `llamacpp` or
+`deterministic`) and returns `501` otherwise.
 
 ## Endpoints & Wire Contract
 

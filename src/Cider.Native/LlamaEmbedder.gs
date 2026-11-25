@@ -8,14 +8,231 @@ import System.Security.Cryptography
 import System.Threading
 import System.Threading.Tasks
 
+// Cancellation-aware SHA-256 hasher bound to the exact GGUF file handle opened at model-load time.
+// Holding the read-only FileStream (with FileShare.Read | FileShare.Delete) until hashing completes
+// ensures replacing or unlinking the pathname after model load never alters or empties the provenance
+// digest, and streaming through IncrementalHash lets request timeouts, caller cancellation, and
+// Dispose() interrupt multi-GB hashing immediately without blocking the embedding context semaphore.
+internal class BoundFileHasher : IDisposable {
+    private let hashSemaphore SemaphoreSlim = SemaphoreSlim(1, 1)
+    private let disposeCts CancellationTokenSource = CancellationTokenSource()
+    private let ownerTypeName string
+    private var boundStream Stream?
+    private var cachedHash string? = nil
+    private var disposed int32 = 0
+    internal var OnChunkRead(() -> void)? = nil
+
+    public init(stream Stream?, ownerTypeName string) {
+        boundStream = stream
+        this.ownerTypeName = ownerTypeName
+    }
+
+    private init(precomputedHash string, ownerTypeName string) {
+        boundStream = nil
+        cachedHash = precomputedHash
+        this.ownerTypeName = ownerTypeName
+    }
+
+    public prop IsCached bool -> Volatile.Read(in cachedHash) != nil
+    public prop HasOpenStream bool -> Volatile.Read(in boundStream) != nil
+
+    public func GetOrComputeHash(cancellationToken CancellationToken = default(CancellationToken)) string {
+        if let existing = Volatile.Read(in cachedHash) {
+            return existing
+        }
+        cancellationToken.ThrowIfCancellationRequested()
+        EnsureNotDisposed()
+
+        using let linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, disposeCts.Token)
+        try {
+            hashSemaphore.Wait(linkedCts.Token)
+        } catch (OperationCanceledException) {
+            if !cancellationToken.IsCancellationRequested && Volatile.Read(in disposed) != 0 {
+                throw ObjectDisposedException(ownerTypeName)
+            }
+            rethrow
+        }
+
+        try {
+            if let existing = Volatile.Read(in cachedHash) {
+                return existing
+            }
+            EnsureNotDisposed()
+            guard let stream = boundStream else {
+                throw InvalidOperationException("Bound GGUF file stream is unavailable for provenance hashing.")
+            }
+            let digest = BoundFileHasher.ComputeSha256HexFromStream(stream, linkedCts.Token, OnChunkRead)
+            Volatile.Write(ref cachedHash, digest)
+            CloseBoundStreamLocked()
+            return digest
+        } catch (OperationCanceledException) {
+            if !cancellationToken.IsCancellationRequested && Volatile.Read(in disposed) != 0 {
+                throw ObjectDisposedException(ownerTypeName)
+            }
+            rethrow
+        } finally {
+            hashSemaphore.Release()
+        }
+    }
+
+    public async func GetOrComputeHashAsync(cancellationToken CancellationToken = default(CancellationToken)) string {
+        if let existing = Volatile.Read(in cachedHash) {
+            return existing
+        }
+        cancellationToken.ThrowIfCancellationRequested()
+        EnsureNotDisposed()
+
+        using let linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, disposeCts.Token)
+        try {
+            await hashSemaphore.WaitAsync(linkedCts.Token).ConfigureAwait(false)
+        } catch (OperationCanceledException) {
+            if !cancellationToken.IsCancellationRequested && Volatile.Read(in disposed) != 0 {
+                throw ObjectDisposedException(ownerTypeName)
+            }
+            rethrow
+        }
+
+        try {
+            try {
+                if let existing = Volatile.Read(in cachedHash) {
+                    return existing
+                }
+                EnsureNotDisposed()
+                guard let stream = boundStream else {
+                    throw InvalidOperationException("Bound GGUF file stream is unavailable for provenance hashing.")
+                }
+                let digest = await BoundFileHasher.ComputeSha256HexFromStreamAsync(stream, linkedCts.Token, OnChunkRead)
+                    .ConfigureAwait(false)
+                Volatile.Write(ref cachedHash, digest)
+                CloseBoundStreamLocked()
+                return digest
+            } catch (OperationCanceledException) {
+                if !cancellationToken.IsCancellationRequested && Volatile.Read(in disposed) != 0 {
+                    throw ObjectDisposedException(ownerTypeName)
+                }
+                rethrow
+            }
+        } finally {
+            hashSemaphore.Release()
+        }
+    }
+
+    // Signals any active or queued hash computation to abort immediately.
+    public func Cancel() {
+        Volatile.Write(ref disposed, 1)
+        try {
+            disposeCts.Cancel()
+        } catch (ObjectDisposedException) { }
+    }
+
+    public func (IDisposable) Dispose() {
+        Dispose()
+    }
+
+    public func Dispose() {
+        Cancel()
+        hashSemaphore.Wait()
+        try {
+            CloseBoundStreamLocked()
+        } finally {
+            hashSemaphore.Release()
+        }
+        try {
+            disposeCts.Dispose()
+        } catch (ObjectDisposedException) { }
+    }
+
+    private func EnsureNotDisposed() {
+        if Volatile.Read(in disposed) != 0 {
+            throw ObjectDisposedException(ownerTypeName)
+        }
+    }
+
+    private func CloseBoundStreamLocked() {
+        if let s = boundStream {
+            boundStream = nil
+            try {
+                s.Dispose()
+            } catch (Exception) { }
+        }
+    }
+
+    shared {
+        private const HashChunkBytes int32 = 262144
+
+        public func FromPrecomputed(hash string, ownerTypeName string) BoundFileHasher ->
+        BoundFileHasher(hash, ownerTypeName)
+
+        public func OpenForModelLoad(filePath string) FileStream {
+            return FileStream(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read | FileShare.Delete,
+                65536,
+                FileOptions.SequentialScan
+            )
+        }
+
+        public func ComputeSha256HexFromStream(
+            stream Stream,
+            cancellationToken CancellationToken = default(CancellationToken),
+            onChunkRead(() -> void)? = nil
+        ) string {
+            if stream.CanSeek {
+                stream.Seek(0L, SeekOrigin.Begin)
+            }
+            using let hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
+            let buffer = [HashChunkBytes]uint8
+            while true {
+                cancellationToken.ThrowIfCancellationRequested()
+                let read = stream.Read(buffer, 0, buffer.Length)
+                if read <= 0 {
+                    break
+                }
+                hasher.AppendData(buffer, 0, read)
+                if let hook = onChunkRead {
+                    hook()
+                }
+            }
+            cancellationToken.ThrowIfCancellationRequested()
+            return EmbeddingMath.ToLowerHex(hasher.GetHashAndReset())
+        }
+
+        public async func ComputeSha256HexFromStreamAsync(
+            stream Stream,
+            cancellationToken CancellationToken = default(CancellationToken),
+            onChunkRead(() -> void)? = nil
+        ) string {
+            if stream.CanSeek {
+                stream.Seek(0L, SeekOrigin.Begin)
+            }
+            using let hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
+            let buffer = [HashChunkBytes]uint8
+            while true {
+                cancellationToken.ThrowIfCancellationRequested()
+                let read = await stream.ReadAsync(buffer, 0, buffer.Length, cancellationToken).ConfigureAwait(false)
+                if read <= 0 {
+                    break
+                }
+                hasher.AppendData(buffer, 0, read)
+                if let hook = onChunkRead {
+                    hook()
+                }
+            }
+            cancellationToken.ThrowIfCancellationRequested()
+            return EmbeddingMath.ToLowerHex(hasher.GetHashAndReset())
+        }
+    }
+}
+
 // Dedicated, isolated llama.cpp embedding context runner sharing an already-loaded llama_model.
 // Used both lazily by LlamaCppBackend (keeping decision KV/SSM prefix caches completely untouched,
 // per ADR-0007) and directly by standalone LlamaEmbedder.
 internal class LlamaEmbeddingRunner {
     private let embedSemaphore SemaphoreSlim = SemaphoreSlim(1, 1)
-    private let hashLock object = Object()
+    private let fileHasher BoundFileHasher
     private let abortControl SlotAbortControl
-    private let modelPath string
     private let modelId string
     private let placement LlamaPlacement
     private let requestedContextSize uint32
@@ -39,13 +256,13 @@ internal class LlamaEmbeddingRunner {
     private let hasEncoder bool
     private let hasDecoder bool
     private let isEncoderOnly bool
-    private var cachedModelHash string? = nil
+    private var isNonCausalAttention bool = false
     private var runnerDisposed int32 = 0
     private var nativeAbortCount int32 = 0
 
     public init(
         modelPtr nint,
-        modelPath string,
+        fileHasher BoundFileHasher,
         modelId string,
         placement LlamaPlacement,
         contextSize uint32,
@@ -60,7 +277,7 @@ internal class LlamaEmbeddingRunner {
         initialCtxPtr nint = default(nint)
     ) {
         this.modelPtr = modelPtr
-        this.modelPath = modelPath
+        this.fileHasher = fileHasher
         this.modelId = modelId
         this.placement = placement
         requestedContextSize = if contextSize > 0U {
@@ -90,6 +307,7 @@ internal class LlamaEmbeddingRunner {
         hasEncoder = LlamaCppInterop.llama_model_has_encoder(modelPtr) != uint8(0)
         hasDecoder = LlamaCppInterop.llama_model_has_decoder(modelPtr) != uint8(0)
         isEncoderOnly = hasEncoder && !hasDecoder
+        isNonCausalAttention = isEncoderOnly
         actualCtx = int32(Math.Min(requestedContextSize, uint32(Int32.MaxValue)))
         actualBatch = int32(Math.Min(requestedBatchSize, uint32(Int32.MaxValue)))
         actualUbatch = actualBatch
@@ -101,29 +319,22 @@ internal class LlamaEmbeddingRunner {
 
     public prop Dimensions int32 -> dimensions
     public prop IsEncoderOnly bool -> isEncoderOnly
+    public prop IsNonCausalAttention bool -> isNonCausalAttention
     public prop HasContextAllocated bool -> embedCtxPtr != IntPtr.Zero
     public prop ContextWindowTokens int32 -> actualCtx
     public prop AbortFlagPtr nint -> abortControl.AbortFlagPtr
     public prop NativeAbortCount int32 -> Volatile.Read(in nativeAbortCount)
 
     public prop ModelHash string {
-        get -> GetOrComputeModelHash()
+        get -> fileHasher.GetOrComputeHash(CancellationToken.None)
     }
 
-    // Lazily computes and caches the lowercase SHA-256 hex digest of the GGUF file on disk.
-    public func GetOrComputeModelHash() string {
-        if let existing = cachedModelHash {
-            return existing
-        }
-        lock hashLock {
-            if let existing = cachedModelHash {
-                return existing
-            }
-            let hash = LlamaEmbeddingRunner.ComputeFileSha256Hex(modelPath)
-            cachedModelHash = hash
-            return hash
-        }
-    }
+    public func GetOrComputeModelHash(cancellationToken CancellationToken = default(CancellationToken)) string ->
+    fileHasher.GetOrComputeHash(cancellationToken)
+
+    public func GetOrComputeModelHashAsync(cancellationToken CancellationToken = default(CancellationToken)) Task[
+        string
+    ] -> fileHasher.GetOrComputeHashAsync(cancellationToken)
 
     public func Embed(
         texts[]string,
@@ -140,19 +351,16 @@ internal class LlamaEmbeddingRunner {
         }
 
         let opts = options ?? EmbeddingOptions()
+        // Resolve the bound GGUF SHA-256 digest BEFORE acquiring embedSemaphore so multi-GB
+        // hashing honors cancellationToken/timeouts and never blocks disposal or sibling calls.
+        let modelHash = fileHasher.GetOrComputeHash(cancellationToken)
         if texts.Length == 0 {
             let resolved = ResolvePoolingWithoutContext(opts.Pooling)
             let emptyRes = EmbeddingBatchResult()
             emptyRes.Embeddings = [][]float32{}
             emptyRes.Dimensions = dimensions
             emptyRes.PromptTokens = 0
-            emptyRes.Provenance = EmbeddingProvenance(
-                modelId,
-                GetOrComputeModelHash(),
-                resolved,
-                opts.Normalize,
-                dimensions
-            )
+            emptyRes.Provenance = EmbeddingProvenance(modelId, modelHash, resolved, opts.Normalize, dimensions)
             return emptyRes
         }
 
@@ -160,7 +368,7 @@ internal class LlamaEmbeddingRunner {
 
         embedSemaphore.Wait(cancellationToken)
         try {
-            return ExecuteUnderLock(tokenized, opts, cancellationToken)
+            return ExecuteUnderLock(tokenized, opts, modelHash, cancellationToken)
         } finally {
             embedSemaphore.Release()
         }
@@ -181,19 +389,14 @@ internal class LlamaEmbeddingRunner {
         }
 
         let opts = options ?? EmbeddingOptions()
+        let modelHash = await fileHasher.GetOrComputeHashAsync(cancellationToken).ConfigureAwait(false)
         if texts.Length == 0 {
             let resolved = ResolvePoolingWithoutContext(opts.Pooling)
             let emptyRes = EmbeddingBatchResult()
             emptyRes.Embeddings = [][]float32{}
             emptyRes.Dimensions = dimensions
             emptyRes.PromptTokens = 0
-            emptyRes.Provenance = EmbeddingProvenance(
-                modelId,
-                GetOrComputeModelHash(),
-                resolved,
-                opts.Normalize,
-                dimensions
-            )
+            emptyRes.Provenance = EmbeddingProvenance(modelId, modelHash, resolved, opts.Normalize, dimensions)
             return emptyRes
         }
 
@@ -201,7 +404,10 @@ internal class LlamaEmbeddingRunner {
 
         await embedSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false)
         try {
-            return await Task.Run(() -> ExecuteUnderLock(tokenized, opts, cancellationToken), cancellationToken)
+            return await Task.Run(
+                () -> ExecuteUnderLock(tokenized, opts, modelHash, cancellationToken),
+                cancellationToken
+            )
                 .ConfigureAwait(false)
         } finally {
             embedSemaphore.Release()
@@ -212,6 +418,16 @@ internal class LlamaEmbeddingRunner {
     public func SignalAbort() {
         Volatile.Write(ref runnerDisposed, 1)
         abortControl.SignalAbort()
+    }
+
+    // Signals any active or queued GGUF provenance hashing to abort immediately.
+    public func CancelHasher() {
+        fileHasher.Cancel()
+    }
+
+    // Closes and disposes the bound GGUF file handle used for provenance hashing.
+    public func DisposeHasher() {
+        fileHasher.Dispose()
     }
 
     // Drains any in-flight embedding call and frees the dedicated embedding llama_context
@@ -254,29 +470,65 @@ internal class LlamaEmbeddingRunner {
         if let resolved = mapped {
             detectedAutoPooling = resolved
             activePooling = resolved
-            SetActiveContext(ctx)
+            AttachOrUpgradeNonCausalContext(ctx, resolved)
         } else {
             // Model declared LLAMA_POOLING_TYPE_NONE / UNSPECIFIED (e.g. a standard causal LLM).
             // Default Auto -> Mean and replace the probe context with a Mean-pooled context.
+            if !QueryContextCausalAttention(ctx, !isEncoderOnly) {
+                isNonCausalAttention = true
+            }
             detectedAutoPooling = EmbeddingPooling.Mean
             FreeContextHandle(ctx)
             let meanCtx = CreateEmbeddingContext(EmbeddingPooling.Mean)
             activePooling = EmbeddingPooling.Mean
-            SetActiveContext(meanCtx)
+            AttachOrUpgradeNonCausalContext(meanCtx, EmbeddingPooling.Mean)
+        }
+    }
+
+    private func QueryContextCausalAttention(ctx nint, fallbackCausal bool) bool {
+        if ctx == IntPtr.Zero {
+            return fallbackCausal
+        }
+        try {
+            return LlamaCppInterop.llama_get_causal_attn(ctx) != uint8(0)
+        } catch (EntryPointNotFoundException) {
+            return fallbackCausal
+        }
+    }
+
+    private func AttachOrUpgradeNonCausalContext(ctx nint, pooling EmbeddingPooling) {
+        SetActiveContext(ctx)
+        // Bidirectional decoder-based embedding GGUFs (e.g. EmbeddingGemma, Nomic) report
+        // llama_get_causal_attn == false. Ensure their ubatch covers the full context window so
+        // inputs are never split across chunks that break bidirectional attention.
+        if isNonCausalAttention &&
+            (actualBatch < actualCtx || actualUbatch < actualCtx) &&
+            requestedBatchSize < requestedContextSize {
+            FreeCurrentContext()
+            let fullCtx = CreateEmbeddingContext(pooling)
+            activePooling = pooling
+            SetActiveContext(fullCtx)
         }
     }
 
     private func SetActiveContext(ctx nint) {
         embedCtxPtr = ctx
         embedMemPtr = LlamaCppInterop.llama_get_memory(ctx)
+        if !QueryContextCausalAttention(ctx, !isEncoderOnly) {
+            isNonCausalAttention = true
+        }
         let nCtx = LlamaCppInterop.llama_n_ctx(ctx)
         actualCtx = if nCtx > 0U {
             int32(Math.Min(nCtx, uint32(Int32.MaxValue)))
         } else {
             int32(Math.Min(requestedContextSize, uint32(Int32.MaxValue)))
         }
-        var nBatch = requestedBatchSize
-        var nUbatch = requestedBatchSize
+        var nBatch = if isNonCausalAttention {
+            requestedContextSize
+        } else {
+            requestedBatchSize
+        }
+        var nUbatch = nBatch
         try {
             let nb = LlamaCppInterop.llama_n_batch(ctx)
             if nb > 0U {
@@ -302,10 +554,13 @@ internal class LlamaEmbeddingRunner {
                 FreeCurrentContext()
                 let probeCtx = CreateEmbeddingContextNative(LlamaCppInterop.LLAMA_POOLING_TYPE_UNSPECIFIED)
                 let nativePool = LlamaCppInterop.llama_pooling_type(probeCtx)
+                if !QueryContextCausalAttention(probeCtx, !isEncoderOnly) {
+                    isNonCausalAttention = true
+                }
                 if let mapped = TryMapNativePooling(nativePool) {
                     detectedAutoPooling = mapped
                     activePooling = mapped
-                    SetActiveContext(probeCtx)
+                    AttachOrUpgradeNonCausalContext(probeCtx, mapped)
                     return mapped
                 }
                 FreeContextHandle(probeCtx)
@@ -325,7 +580,7 @@ internal class LlamaEmbeddingRunner {
         FreeCurrentContext()
         let newCtx = CreateEmbeddingContext(target)
         activePooling = target
-        SetActiveContext(newCtx)
+        AttachOrUpgradeNonCausalContext(newCtx, target)
         return target
     }
 
@@ -346,7 +601,8 @@ internal class LlamaEmbeddingRunner {
             abortCallbackPtr,
             abortControl.AbortFlagPtr,
             threads,
-            threadsBatch
+            threadsBatch,
+            isNonCausalAttention
         )
         let ctx = LlamaCppInterop.llama_init_from_model(modelPtr, cParams)
         if ctx == IntPtr.Zero {
@@ -392,6 +648,7 @@ internal class LlamaEmbeddingRunner {
     private func ExecuteUnderLock(
         tokenized[][]int32,
         opts EmbeddingOptions,
+        modelHash string,
         cancellationToken CancellationToken
     ) EmbeddingBatchResult {
         EnsureNotDisposed()
@@ -400,12 +657,13 @@ internal class LlamaEmbeddingRunner {
         let resolvedPooling = EnsureContextForPooling(opts.Pooling)
         let ctxPtr = embedCtxPtr
         let memPtr = embedMemPtr
-        let maxSeqTokens = if isEncoderOnly {
-            Math.Min(actualCtx, Math.Min(actualBatch, actualUbatch))
-        } else {
-            actualCtx
-        }
-        let maxChunk = Math.Max(1, Math.Min(actualBatch, actualUbatch))
+        let (maxSeqTokens, allowChunking, maxChunk) = LlamaEmbeddingRunner.ResolveSequenceEvaluationPlan(
+            isEncoderOnly,
+            !isNonCausalAttention,
+            actualCtx,
+            actualBatch,
+            actualUbatch
+        )
 
         let count = tokenized.Length
         let effectiveTokens = [count][]int32
@@ -454,7 +712,7 @@ internal class LlamaEmbeddingRunner {
                     LlamaCppInterop.llama_memory_clear(memPtr, true)
                 }
 
-                let vec = if isEncoderOnly || toks.Length <= maxChunk {
+                let vec = if !allowChunking || toks.Length <= maxChunk {
                     EvaluateSingleBatch(ctxPtr, toks, cancellationToken)
                 } else {
                     EvaluateChunkedDecoder(ctxPtr, toks, maxChunk, resolvedPooling, chunkScratch, cancellationToken)
@@ -475,13 +733,7 @@ internal class LlamaEmbeddingRunner {
             res.Embeddings = embeddings
             res.Dimensions = dimensions
             res.PromptTokens = totalPromptTokens
-            res.Provenance = EmbeddingProvenance(
-                modelId,
-                GetOrComputeModelHash(),
-                resolvedPooling,
-                opts.Normalize,
-                dimensions
-            )
+            res.Provenance = EmbeddingProvenance(modelId, modelHash, resolvedPooling, opts.Normalize, dimensions)
             return res
         } finally {
             abortControl.EndRequest(reg)
@@ -656,6 +908,25 @@ internal class LlamaEmbeddingRunner {
             return nil
         }
 
+        // Resolves effective sequence token ceiling and chunking policy independently of encoder/decoder type:
+        // non-causal (bidirectional) models MUST be evaluated as a single whole-sequence batch bounded by
+        // min(n_ctx, n_batch, n_ubatch), whereas causal decoder models may chunk safely across n_batch.
+        internal func ResolveSequenceEvaluationPlan(
+            isEncoderOnly bool,
+            isCausalAttention bool,
+            actualCtx int32,
+            actualBatch int32,
+            actualUbatch int32
+        )(maxSeqTokens int32, allowChunking bool, maxChunk int32) {
+            let effectiveBatch = Math.Max(1, Math.Min(actualBatch, actualUbatch))
+            let requiresWholeSequence = isEncoderOnly || !isCausalAttention
+            if requiresWholeSequence {
+                let ceiling = Math.Max(1, Math.Min(actualCtx, effectiveBatch))
+                return ceiling, false, ceiling
+            }
+            return Math.Max(1, actualCtx), true, effectiveBatch
+        }
+
         internal func BuildEmbeddingContextParams(
             baseParams LlamaContextParams,
             contextSize uint32,
@@ -666,11 +937,12 @@ internal class LlamaEmbeddingRunner {
             abortCallback nint,
             abortFlagPtr nint,
             threads int32,
-            threadsBatch int32
+            threadsBatch int32,
+            forceFullContextBatch bool = false
         ) LlamaContextParams {
             var cParams = baseParams
             cParams.n_ctx = contextSize
-            let effectiveBatch = if isEncoderOnly {
+            let effectiveBatch = if isEncoderOnly || forceFullContextBatch {
                 contextSize
             } else if batchSize > 0U && batchSize <= contextSize {
                 batchSize
@@ -710,16 +982,6 @@ internal class LlamaEmbeddingRunner {
                 }
             }
             return cParams
-        }
-
-        internal func ComputeFileSha256Hex(filePath string) string {
-            if string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath) {
-                return ""
-            }
-            using let stream = File.OpenRead(filePath)
-            using let sha = SHA256.Create()
-            let digest = sha.ComputeHash(stream)
-            return EmbeddingMath.ToLowerHex(digest)
         }
     }
 }
@@ -837,6 +1099,17 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
             rethrow
         }
 
+        // Open the exact GGUF file before model load and precompute its SHA-256 digest during
+        // initialization so provenance always matches the loaded weights and never blocks a request.
+        var precomputedHash = ""
+        var boundStream FileStream? = nil
+        try {
+            boundStream = BoundFileHasher.OpenForModelLoad(validPath)
+        } catch (Exception) {
+            scopeReg?.Dispose()
+            rethrow
+        }
+
         let abortControl = SlotAbortControl()
         var loaded LlamaLoadedModel
         try {
@@ -854,6 +1127,7 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
             )
             loaded = LlamaLoadedModel.Load(validPath, options, initialParams)
         } catch (Exception) {
+            boundStream?.Dispose()
             abortControl.FreeNative()
             scopeReg?.Dispose()
             rethrow
@@ -871,6 +1145,9 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
 
         var initialCtx = loaded.Context
         try {
+            precomputedHash = BoundFileHasher.ComputeSha256HexFromStream(boundStream, CancellationToken.None)
+            boundStream.Dispose()
+            boundStream = nil
             vocabPtr = LlamaCppInterop.llama_model_get_vocab(loaded.Model)
             let isEncOnly = LlamaCppInterop.llama_model_has_encoder(loaded.Model) != uint8(0) &&
                 LlamaCppInterop.llama_model_has_decoder(loaded.Model) == uint8(0)
@@ -887,7 +1164,7 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
             initialCtx = IntPtr.Zero
             runner = LlamaEmbeddingRunner(
                 loaded.Model,
-                validPath,
+                BoundFileHasher.FromPrecomputed(precomputedHash, "LlamaEmbedder"),
                 modelOrPath,
                 placement,
                 contextSize,
@@ -903,6 +1180,7 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
             )
             logRegistration = scopeReg
         } catch (Exception) {
+            boundStream?.Dispose()
             if initialCtx != IntPtr.Zero {
                 try {
                     LlamaCppInterop.llama_set_abort_callback(initialCtx, IntPtr.Zero, IntPtr.Zero)
@@ -1043,7 +1321,9 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
             return
         }
         runner.SignalAbort()
+        runner.CancelHasher()
         runner.DrainAndFreeContext()
+        runner.DisposeHasher()
         var regToDispose LlamaLogRegistration? = nil
         vocabLock.EnterWriteLock()
         try {

@@ -574,33 +574,15 @@ public class SystemOneServer : IDisposable {
         }
 
         try {
-            let result = await embBackend.EmbedAsync(inputs, embOptions, execToken).ConfigureAwait(false)
-            if cancellationToken.IsCancellationRequested {
-                return RawHttpResponse(
-                    499,
-                    headers,
-                    "{\"error\":\"Embedding request cancelled\",\"code\":\"cancelled\"}"
-                )
-            }
-            if let tCts = timeoutCts && tCts.IsCancellationRequested {
-                return RawHttpResponse(
-                    504,
-                    headers,
-                    "{\"error\":\"Embedding request deadline exceeded\",\"code\":\"deadline_exceeded\"}"
-                )
-            }
-            let json = SystemOneServer.FormatEmbeddingResponseJson(result, effectiveModel)
-            return RawHttpResponse(200, headers, json)
-        } catch (ex StateTooLargeException) {
-            return RawHttpResponse(413, headers, SystemOneServer.FormatStateTooLargeJson(ex))
-        } catch (ex DecisionDeadlineExceededException) {
-            return RawHttpResponse(
-                504,
-                headers,
-                "{\"error\":" + CanonicalJson.EscapeString(ex.Message) + ",\"code\":\"deadline_exceeded\"}"
-            )
-        } catch (OperationCanceledException) {
-            if !cancellationToken.IsCancellationRequested {
+            try {
+                let result = await embBackend.EmbedAsync(inputs, embOptions, execToken).ConfigureAwait(false)
+                if cancellationToken.IsCancellationRequested {
+                    return RawHttpResponse(
+                        499,
+                        headers,
+                        "{\"error\":\"Embedding request cancelled\",\"code\":\"cancelled\"}"
+                    )
+                }
                 if let tCts = timeoutCts && tCts.IsCancellationRequested {
                     return RawHttpResponse(
                         504,
@@ -608,23 +590,47 @@ public class SystemOneServer : IDisposable {
                         "{\"error\":\"Embedding request deadline exceeded\",\"code\":\"deadline_exceeded\"}"
                     )
                 }
+                let json = SystemOneServer.FormatEmbeddingResponseJson(result, effectiveModel)
+                return RawHttpResponse(200, headers, json)
+            } catch (ex StateTooLargeException) {
+                return RawHttpResponse(413, headers, SystemOneServer.FormatStateTooLargeJson(ex))
+            } catch (ex DecisionDeadlineExceededException) {
+                return RawHttpResponse(
+                    504,
+                    headers,
+                    "{\"error\":" + CanonicalJson.EscapeString(ex.Message) + ",\"code\":\"deadline_exceeded\"}"
+                )
+            } catch (OperationCanceledException) {
+                if !cancellationToken.IsCancellationRequested {
+                    if let tCts = timeoutCts && tCts.IsCancellationRequested {
+                        return RawHttpResponse(
+                            504,
+                            headers,
+                            "{\"error\":\"Embedding request deadline exceeded\",\"code\":\"deadline_exceeded\"}"
+                        )
+                    }
+                }
+                return RawHttpResponse(
+                    499,
+                    headers,
+                    "{\"error\":\"Embedding request cancelled\",\"code\":\"cancelled\"}"
+                )
+            } catch (ex DecisionValidationException) {
+                let status = if ex.StatusCode >= 400 && ex.StatusCode < 600 {
+                    ex.StatusCode
+                } else {
+                    422
+                }
+                return RawHttpResponse(status, headers, SystemOneServer.FormatValidationExceptionJson(ex))
+            } catch (ex NotSupportedException) {
+                return RawHttpResponse(
+                    501,
+                    headers,
+                    "{\"error\":" + CanonicalJson.EscapeString(ex.Message) + ",\"code\":\"not_implemented\"}"
+                )
+            } catch (ex Exception) {
+                return RawHttpResponse(500, headers, "{\"error\":" + CanonicalJson.EscapeString(ex.Message) + "}")
             }
-            return RawHttpResponse(499, headers, "{\"error\":\"Embedding request cancelled\",\"code\":\"cancelled\"}")
-        } catch (ex DecisionValidationException) {
-            let status = if ex.StatusCode >= 400 && ex.StatusCode < 600 {
-                ex.StatusCode
-            } else {
-                422
-            }
-            return RawHttpResponse(status, headers, SystemOneServer.FormatValidationExceptionJson(ex))
-        } catch (ex NotSupportedException) {
-            return RawHttpResponse(
-                501,
-                headers,
-                "{\"error\":" + CanonicalJson.EscapeString(ex.Message) + ",\"code\":\"not_implemented\"}"
-            )
-        } catch (ex Exception) {
-            return RawHttpResponse(500, headers, "{\"error\":" + CanonicalJson.EscapeString(ex.Message) + "}")
         } finally {
             linkedCts?.Dispose()
             timeoutCts?.Dispose()
@@ -2324,8 +2330,10 @@ public class SystemOneServer : IDisposable {
                     }
                     let reqModel = modelElem.GetString() ?? ""
                     if enforceModelId && servedModelId.Length > 0 && reqModel != servedModelId {
-                        return 400,
-                        "{\"error\":\"Requested model '$reqModel' does not match served model '$servedModelId'\"}",
+                        return 400, "{\"error\":" + CanonicalJson.EscapeString(
+                            "Requested model '$reqModel' does not match served model '$servedModelId'"
+                        ) +
+                            "}",
                         nil,
                         nil,
                         nil

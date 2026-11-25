@@ -328,15 +328,19 @@ public class EmbeddingsTests {
         let (getMethodStatus, _, _) = server.HandleRawRequest("GET", "/v1/embeddings", auth, "")
         Assert.Equal(405, getMethodStatus)
 
-        // 5. EnforceModelId rejects mismatch with 400
+        // 5. EnforceModelId rejects mismatch with 400 and properly escapes special characters in error JSON
         server.EnforceModelId = true
-        let (wrongModelStatus, _, _) = server.HandleRawRequest(
+        let (wrongModelStatus, _, wrongModelBody) = server.HandleRawRequest(
             "POST",
             "/v1/embeddings",
             auth,
-            `{"model":"other-model","input":"hello"}`
+            `{"model":"bad\"model\\name\n","input":"hello"}`
         )
         Assert.Equal(400, wrongModelStatus)
+        using let wrongModelDoc = JsonDocument.Parse(wrongModelBody)
+        let wrongModelErr = wrongModelDoc.RootElement.GetProperty("error").GetString() ?? ""
+        Assert.Contains("bad\"model\\name\n", wrongModelErr)
+        Assert.Contains("cider-embed-test", wrongModelErr)
         server.EnforceModelId = false
 
         // 6. Oversized text returns 413 state_too_large (and truncate_to_context succeeds)
@@ -549,8 +553,36 @@ public class EmbeddingsTests {
         explicitGpu.Threads = 2
         explicitGpu.ValidateForBackend(DeterministicLogitBackend())
 
-        // Help text documents --embedding-gguf
+        // --context-size and --state-truncation remain validated strictly against the decision backend
+        // even when --embedding-gguf is configured; --embedding-context-size configures the embedder independently.
+        let nonTokenCounting = NonEmbeddingStubBackend()
+        let ollamaWithCtx = ServerCliOptions.Parse(
+            []string{"--backend", "ollama", "--embedding-gguf", absEmbed, "--context-size", "512"}
+        )
+        Assert.Throws[NotSupportedException](() -> ollamaWithCtx.ValidateForBackend(nonTokenCounting))
+
+        let ollamaWithTrunc = ServerCliOptions.Parse(
+            []string{"--backend", "ollama", "--embedding-gguf", absEmbed, "--state-truncation", "middle"}
+        )
+        Assert.Throws[NotSupportedException](() -> ollamaWithTrunc.ValidateForBackend(nonTokenCounting))
+
+        let ollamaWithEmbCtx = ServerCliOptions.Parse(
+            []string{"--backend", "ollama", "--embedding-gguf", absEmbed, "--embedding-context-size", "512"}
+        )
+        Assert.Equal(512, ollamaWithEmbCtx.EmbeddingContextSize)
+        ollamaWithEmbCtx.ValidateForBackend(nonTokenCounting)
+
+        // --embedding-context-size requires --embedding-gguf and a positive integer value
+        let embCtxWithoutGguf = ServerCliOptions.Parse([]string{"--embedding-context-size", "512"})
+        Assert.Throws[NotSupportedException](() -> embCtxWithoutGguf.ValidateForBackend(DeterministicLogitBackend()))
+        Assert.Throws[ArgumentOutOfRangeException](() -> ServerCliOptions.Parse([]string{"--embedding-context-size"}))
+        Assert.Throws[ArgumentOutOfRangeException](
+            () -> ServerCliOptions.Parse([]string{"--embedding-context-size", "0"})
+        )
+
+        // Help text documents --embedding-gguf and --embedding-context-size
         Assert.Contains("--embedding-gguf", ServerCliOptions.HelpText())
+        Assert.Contains("--embedding-context-size", ServerCliOptions.HelpText())
     }
 
     @Fact
@@ -584,6 +616,23 @@ public class EmbeddingsTests {
         Assert.Equal(2, decoderParams.n_threads)
         Assert.Equal(4, decoderParams.n_threads_batch)
 
+        // Non-causal decoder upgrade forces full-context batch/ubatch without changing attention override
+        let nonCausalDecoderParams = LlamaEmbeddingRunner.BuildEmbeddingContextParams(
+            baseParams,
+            4096U,
+            512U,
+            LlamaCppInterop.LLAMA_POOLING_TYPE_MEAN,
+            false,
+            nil,
+            nint(0x1234),
+            nint(0x5678),
+            0,
+            0,
+            true
+        )
+        Assert.Equal(4096U, nonCausalDecoderParams.n_batch)
+        Assert.Equal(4096U, nonCausalDecoderParams.n_ubatch)
+
         let encoderParams = LlamaEmbeddingRunner.BuildEmbeddingContextParams(
             baseParams,
             512U,
@@ -602,8 +651,124 @@ public class EmbeddingsTests {
         Assert.Equal(LlamaCppInterop.LLAMA_ATTENTION_TYPE_NON_CAUSAL, encoderParams.attention_type)
         Assert.Equal(LlamaCppInterop.LLAMA_POOLING_TYPE_CLS, encoderParams.pooling_type)
 
+        // Non-causal models (both encoder-only and bidirectional decoder embedders) never chunk;
+        // chunking is reserved strictly for causal decoder models.
+        let (causalMax, causalChunk, causalChunkSize) = LlamaEmbeddingRunner.ResolveSequenceEvaluationPlan(
+            false,
+            true,
+            4096,
+            512,
+            512
+        )
+        Assert.Equal(4096, causalMax)
+        Assert.True(causalChunk)
+        Assert.Equal(512, causalChunkSize)
+
+        let (bidirDecMax, bidirDecChunk, bidirDecChunkSize) = LlamaEmbeddingRunner.ResolveSequenceEvaluationPlan(
+            false,
+            false,
+            4096,
+            512,
+            512
+        )
+        Assert.Equal(512, bidirDecMax)
+        Assert.False(bidirDecChunk)
+        Assert.Equal(512, bidirDecChunkSize)
+
+        let (bidirUpgradedMax, bidirUpgradedChunk, bidirUpgradedChunkSize) =
+        LlamaEmbeddingRunner.ResolveSequenceEvaluationPlan(false, false, 4096, 4096, 4096)
+        Assert.Equal(4096, bidirUpgradedMax)
+        Assert.False(bidirUpgradedChunk)
+        Assert.Equal(4096, bidirUpgradedChunkSize)
+
+        let (encMax, encChunk, encChunkSize) = LlamaEmbeddingRunner.ResolveSequenceEvaluationPlan(
+            true,
+            false,
+            512,
+            512,
+            512
+        )
+        Assert.Equal(512, encMax)
+        Assert.False(encChunk)
+        Assert.Equal(512, encChunkSize)
+
         // LlamaEmbedder.TryCreate rejects invalid arguments and non-absolute paths in explicit mode
         Assert.Null(LlamaEmbedder.TryCreate("qwen3:0.6b", threads: -1))
         Assert.Null(LlamaEmbedder.TryCreate("qwen3:0.6b", explicitConfiguration: true))
+    }
+
+    @Fact
+    public async func BoundFileHasher_StaysBoundAfterPathReplaceOrDelete_AndHonorsCancellation() {
+        let scratchDir = MakeShortScratchDir("hsh")
+        try {
+            // 1. Replacing or deleting the pathname after opening never changes or empties the digest
+            let originalPath = Path.Combine(scratchDir, "model.gguf")
+            let originalBytes = [600000]uint8
+            for i in 0 ... originalBytes.Length {
+                originalBytes[i] = uint8((i * 31 + 7) & 0xFF)
+            }
+            File.WriteAllBytes(originalPath, originalBytes)
+            let expectedHash = EmbeddingMath.ToLowerHex(System.Security.Cryptography.SHA256.HashData(originalBytes))
+
+            using let hasher = BoundFileHasher(BoundFileHasher.OpenForModelLoad(originalPath), "TestModel")
+            Assert.False(hasher.IsCached)
+            Assert.True(hasher.HasOpenStream)
+
+            // Replace the file via unlink + new file at the same pathname (Unix) or delete
+            let replacementPath = Path.Combine(scratchDir, "replacement.gguf")
+            File.WriteAllBytes(replacementPath, Encoding.UTF8.GetBytes("completely different replacement GGUF bytes"))
+            if !OperatingSystem.IsWindows() {
+                File.Move(replacementPath, originalPath, true)
+            } else {
+                File.Delete(originalPath)
+            }
+
+            // 2. Cancellation during chunked hashing aborts cleanly without caching a partial digest
+            using let cancelCts = CancellationTokenSource()
+            var chunksSeen = 0
+            hasher.OnChunkRead = () -> {
+                chunksSeen = chunksSeen + 1
+                if chunksSeen == 1 {
+                    cancelCts.Cancel()
+                }
+            }
+            await Assert.ThrowsAnyAsync[OperationCanceledException](() -> hasher.GetOrComputeHashAsync(cancelCts.Token))
+            Assert.False(hasher.IsCached)
+            Assert.True(hasher.HasOpenStream)
+
+            // 3. Subsequent uncancelled hash rewinds the bound handle, matches original bytes, and closes the stream
+            hasher.OnChunkRead = nil
+            let computed = await hasher.GetOrComputeHashAsync(CancellationToken.None)
+            Assert.Equal(expectedHash, computed)
+            Assert.True(hasher.IsCached)
+            Assert.False(hasher.HasOpenStream)
+            Assert.Equal(expectedHash, hasher.GetOrComputeHash(CancellationToken.None))
+
+            // 4. Queued caller waiting while another thread hashes cancels promptly
+            let ms = MemoryStream(originalBytes)
+            using let contended = BoundFileHasher(ms, "TestModel")
+            using let enteredHash = ManualResetEventSlim(false)
+            using let releaseHash = ManualResetEventSlim(false)
+            contended.OnChunkRead = () -> {
+                enteredHash.Set()
+                releaseHash.Wait(5000)
+            }
+            let firstTask = Task.Run[string](() -> contended.GetOrComputeHash(CancellationToken.None))
+            Assert.True(enteredHash.Wait(5000))
+
+            using let waiterCts = CancellationTokenSource(50)
+            await Assert.ThrowsAnyAsync[OperationCanceledException](
+                () -> contended.GetOrComputeHashAsync(waiterCts.Token)
+            )
+            releaseHash.Set()
+            let firstDigest = await firstTask
+            Assert.Equal(expectedHash, firstDigest)
+        } finally {
+            try {
+                if Directory.Exists(scratchDir) {
+                    Directory.Delete(scratchDir, true)
+                }
+            } catch (Exception) { }
+        }
     }
 }

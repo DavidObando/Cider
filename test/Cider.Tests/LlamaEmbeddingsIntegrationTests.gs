@@ -397,4 +397,39 @@ public class LlamaEmbeddingsIntegrationTests {
         Assert.Equal(backend.ModelHash, root.GetProperty("provenance").GetProperty("model_hash").GetString())
         Assert.Equal("mean", root.GetProperty("provenance").GetProperty("pooling").GetString())
     }
+
+    @Fact
+    public async func LlamaCppBackend_ConcurrentDispose_AfterEmbeddingIsSafeAndIdempotent() {
+        guard let modelPath = ResolveModelPath() else {
+            return
+        }
+
+        let backend = LlamaCppBackend(
+            modelPath,
+            nGpuLayers: 0,
+            nCtx: 512U,
+            nBatch: 256U,
+            device: LlamaDeviceOptions.ExplicitCpu(),
+            explicitConfiguration: true
+        )
+        let warmed = backend.Embed([]string{"warmup embedding before concurrent dispose"})
+        Assert.True(backend.HasEmbeddingContextAllocated)
+        Assert.Equal(backend.EmbeddingDimensions, warmed.Dimensions)
+
+        let workerCount = 8
+        using let barrier = Barrier(workerCount)
+        let tasks = [workerCount]Task
+        for i in 0 ... workerCount {
+            tasks[i] = Task.Run(
+                () -> {
+                    barrier.SignalAndWait()
+                    backend.Dispose()
+                }
+            )
+        }
+        await Task.WhenAll(tasks)
+        backend.Dispose()
+
+        Assert.Throws[ObjectDisposedException](() -> backend.Embed([]string{"after dispose"}))
+    }
 }

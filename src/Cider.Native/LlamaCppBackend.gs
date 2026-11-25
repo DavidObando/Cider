@@ -49,6 +49,7 @@ IDisposable {
     private var enableCrossRequestPrefixCache int32 = 1
     private var lastPrefixTokensEvaluated int32 = 0
     private var lastPrefixTokensReused int32 = 0
+    private var disposeEntered int32 = 0
     private var disposed bool = false
     private var logRegistration LlamaLogRegistration? = nil
     private var nativeDecodeAbortCount int32 = 0
@@ -235,10 +236,25 @@ IDisposable {
             rethrow
         }
 
+        // Retain a read-only handle to the exact GGUF file opened for model loading so lazy
+        // SHA-256 provenance hashing always reflects the loaded weights even if the path is
+        // later replaced or unlinked (FileShare.Read | FileShare.Delete allows llama.cpp mmap).
+        var boundModelStream FileStream? = nil
+        try {
+            boundModelStream = BoundFileHasher.OpenForModelLoad(validPath)
+        } catch (Exception) {
+            for s in 0 ... maxConcurrency {
+                abortControls[s].FreeNative()
+            }
+            scopeReg?.Dispose()
+            rethrow
+        }
+
         var loaded LlamaLoadedModel
         try {
             loaded = LlamaLoadedModel.LoadPool(validPath, options, contextParamsPerSlot)
         } catch (Exception) {
+            boundModelStream?.Dispose()
             for s in 0 ... maxConcurrency {
                 abortControls[s].FreeNative()
             }
@@ -301,10 +317,13 @@ IDisposable {
             actualContextSize = int32(Math.Min(minResolvedCtx, uint32(Int32.MaxValue)))
             contextPool = ContextSlotPool[LlamaContextSlot](slots)
             let embedAbortControl = SlotAbortControl()
+            let streamForHasher = boundModelStream
+            boundModelStream = nil
+            let modelFileHasher = BoundFileHasher(streamForHasher, "LlamaCppBackend")
             try {
                 embeddingRunner = LlamaEmbeddingRunner(
                     loadedModel,
-                    validPath,
+                    modelFileHasher,
                     modelOrPath,
                     placement,
                     contextSize,
@@ -314,15 +333,17 @@ IDisposable {
                     LlamaCppBackend.abortCallbackPtr,
                     embedAbortControl,
                     "LlamaCppBackend",
-                    () -> disposed || contextPool.IsDisposing,
+                    () -> Volatile.Read(in disposeEntered) != 0 || disposed || contextPool.IsDisposing,
                     (text, addSpecial, parseSpecial) -> Tokenize(text, addSpecial, parseSpecial)
                 )
             } catch (Exception) {
+                modelFileHasher.Dispose()
                 embedAbortControl.FreeNative()
                 rethrow
             }
             logRegistration = scopeReg
         } catch (Exception) {
+            boundModelStream?.Dispose()
             for s in 0 ... createdContexts.Length {
                 let ctx = createdContexts[s]
                 if ctx != IntPtr.Zero {
@@ -1817,7 +1838,7 @@ IDisposable {
     }
 
     private func EnsureNotDisposed() {
-        if disposed || contextPool.IsDisposing {
+        if Volatile.Read(in disposeEntered) != 0 || disposed || contextPool.IsDisposing {
             throw ObjectDisposedException("LlamaCppBackend")
         }
     }
@@ -1848,11 +1869,16 @@ IDisposable {
     }
 
     public func Dispose() {
+        if Interlocked.Exchange(ref disposeEntered, 1) != 0 {
+            return
+        }
         var regToDispose LlamaLogRegistration? = nil
         embeddingRunner.SignalAbort()
+        embeddingRunner.CancelHasher()
         contextPool.BeginDisposeAndDrain(
             () -> {
                 embeddingRunner.DrainAndFreeContext()
+                embeddingRunner.DisposeHasher()
                 vocabLock.EnterWriteLock()
                 try {
                     if disposed {
