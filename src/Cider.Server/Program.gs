@@ -171,7 +171,9 @@ func Main(args[]string) {
     using let server = SystemOneServer(client, opts.ServedModel)
     if let embedder = dedicatedEmbedder {
         server.EmbeddingBackend = embedder
-        server.EmbeddingModelId = opts.EmbeddingGguf
+        if let embModel = opts.EmbeddingModel && embModel.Length > 0 {
+            server.EmbeddingModelId = embModel
+        }
     }
     server.EnforceModelId = opts.EnforceModelId
     server.ApiKey = opts.ApiKey

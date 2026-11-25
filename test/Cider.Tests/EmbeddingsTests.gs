@@ -121,6 +121,22 @@ public class EmbeddingsTests {
             Assert.Equal(0.0F, v)
         }
 
+        // Mixed finite / non-finite input: both L2Normalize and L2NormalizeInPlace clear every component to 0
+        let mixedCopy = EmbeddingMath.L2Normalize([]float32{3.0F, Single.NaN})
+        Assert.Equal(0.0F, mixedCopy[0])
+        Assert.Equal(0.0F, mixedCopy[1])
+
+        let mixedInPlace = []float32{3.0F, Single.NaN}
+        let mixedNorm = EmbeddingMath.L2NormalizeInPlace(mixedInPlace)
+        Assert.Equal(0.0, mixedNorm)
+        Assert.Equal(0.0F, mixedInPlace[0])
+        Assert.Equal(0.0F, mixedInPlace[1])
+
+        let infInPlace = []float32{2.0F, Single.PositiveInfinity}
+        Assert.Equal(0.0, EmbeddingMath.L2NormalizeInPlace(infInPlace))
+        Assert.Equal(0.0F, infInPlace[0])
+        Assert.Equal(0.0F, infInPlace[1])
+
         let empty = EmbeddingMath.L2Normalize([]float32{})
         Assert.Empty(empty)
         Assert.Equal(0.0, EmbeddingMath.L2Norm(empty))
@@ -222,10 +238,29 @@ public class EmbeddingsTests {
         // Context overflow throws StateTooLargeException unless TruncateToContext = true
         backend.ContextWindowTokens = 4
         Assert.Throws[StateTooLargeException](() -> backend.Embed([]string{"one two three four five six seven eight"}))
-        let truncOpts = EmbeddingOptions()
-        truncOpts.TruncateToContext = true
-        let truncRes = backend.Embed([]string{"one two three four five six seven eight"}, truncOpts)
-        Assert.Equal(4, truncRes.PromptTokens)
+        let truncMeanOpts = EmbeddingOptions()
+        truncMeanOpts.Pooling = EmbeddingPooling.Mean
+        truncMeanOpts.TruncateToContext = true
+        let truncMeanA = backend.Embed([]string{"alpha beta gamma delta epsilon zeta"}, truncMeanOpts)
+        let truncMeanB = backend.Embed([]string{"alpha beta gamma delta COMPLETELY_DIFFERENT_SUFFIX"}, truncMeanOpts)
+        Assert.Equal(4, truncMeanA.PromptTokens)
+        Assert.Equal(4, truncMeanB.PromptTokens)
+        Assert.InRange(
+            Math.Abs(EmbeddingMath.CosineSimilarity(truncMeanA.Embeddings[0], truncMeanB.Embeddings[0]) - 1.0),
+            0.0,
+            1e-6
+        )
+
+        let truncLastOpts = EmbeddingOptions()
+        truncLastOpts.Pooling = EmbeddingPooling.Last
+        truncLastOpts.TruncateToContext = true
+        let truncLastA = backend.Embed([]string{"alpha beta gamma delta suffix_one"}, truncLastOpts)
+        let truncLastB = backend.Embed([]string{"alpha beta gamma delta suffix_two_different"}, truncLastOpts)
+        Assert.InRange(
+            Math.Abs(EmbeddingMath.CosineSimilarity(truncLastA.Embeddings[0], truncLastB.Embeddings[0]) - 1.0),
+            0.0,
+            1e-6
+        )
 
         // Cancellation honored synchronously and asynchronously
         using let cts = CancellationTokenSource()
@@ -374,16 +409,60 @@ public class EmbeddingsTests {
         Assert.Equal(501, status501)
         Assert.Contains("not_implemented", body501)
 
-        // Attaching a dedicated EmbeddingBackend enables /v1/embeddings even when decision backend lacks it
+        // Attaching a dedicated EmbeddingBackend without overriding EmbeddingModelId shares ServedModelId
+        // (including under EnforceModelId = true and GET /v1/models discovery).
         let dedicated = DeterministicLogitBackend()
         dedicated.EmbeddingDimensions = 16
         server.EmbeddingBackend = dedicated
+        server.EnforceModelId = true
+
+        let (sharedIdStatus, _, sharedIdBody) = server.HandleRawRequest(
+            "POST",
+            "/v1/embeddings",
+            nil,
+            `{"model":"stub-model","input":"hello"}`
+        )
+        Assert.Equal(200, sharedIdStatus)
+        using let sharedDoc = JsonDocument.Parse(sharedIdBody)
+        Assert.Equal("stub-model", sharedDoc.RootElement.GetProperty("model").GetString())
+
+        let (modelsSingleStatus, _, modelsSingleBody) = server.HandleRawRequest("GET", "/v1/models", nil, "")
+        Assert.Equal(200, modelsSingleStatus)
+        using let modelsSingleDoc = JsonDocument.Parse(modelsSingleBody)
+        Assert.Equal(1, modelsSingleDoc.RootElement.GetProperty("data").GetArrayLength())
+        Assert.Equal("stub-model", modelsSingleDoc.RootElement.GetProperty("data")[0].GetProperty("id").GetString())
+
+        // Setting a distinct EmbeddingModelId advertises both models in GET /v1/models and enforces it on /v1/embeddings
         server.EmbeddingModelId = "dedicated-embedder"
-        let (status200, _, body200) = server.HandleRawRequest("POST", "/v1/embeddings", nil, `{"input":"hello"}`)
+        let (modelsDualStatus, _, modelsDualBody) = server.HandleRawRequest("GET", "/v1/models", nil, "")
+        Assert.Equal(200, modelsDualStatus)
+        using let modelsDualDoc = JsonDocument.Parse(modelsDualBody)
+        Assert.Equal(2, modelsDualDoc.RootElement.GetProperty("data").GetArrayLength())
+        Assert.Equal("stub-model", modelsDualDoc.RootElement.GetProperty("data")[0].GetProperty("id").GetString())
+        Assert.Equal(
+            "dedicated-embedder",
+            modelsDualDoc.RootElement.GetProperty("data")[1].GetProperty("id").GetString()
+        )
+
+        let (wrongEmbIdStatus, _, _) = server.HandleRawRequest(
+            "POST",
+            "/v1/embeddings",
+            nil,
+            `{"model":"stub-model","input":"hello"}`
+        )
+        Assert.Equal(400, wrongEmbIdStatus)
+
+        let (status200, _, body200) = server.HandleRawRequest(
+            "POST",
+            "/v1/embeddings",
+            nil,
+            `{"model":"dedicated-embedder","input":"hello"}`
+        )
         Assert.Equal(200, status200)
         using let doc = JsonDocument.Parse(body200)
         Assert.Equal("dedicated-embedder", doc.RootElement.GetProperty("model").GetString())
         Assert.Equal(16, doc.RootElement.GetProperty("provenance").GetProperty("dimensions").GetInt32())
+        server.EnforceModelId = false
 
         // Timeout -> 504 deadline_exceeded; caller cancellation -> 499 cancelled
         let slow = CancellableSlowEmbeddingBackend()
@@ -580,8 +659,21 @@ public class EmbeddingsTests {
             () -> ServerCliOptions.Parse([]string{"--embedding-context-size", "0"})
         )
 
-        // Help text documents --embedding-gguf and --embedding-context-size
+        // --embedding-model parses cleanly, requires --embedding-gguf, and defaults to nil (sharing --model)
+        let withEmbModel = ServerCliOptions.Parse(
+            []string{"--embedding-gguf", absEmbed, "--embedding-model", "custom-embed"}
+        )
+        Assert.Equal("custom-embed", withEmbModel.EmbeddingModel)
+        withEmbModel.ValidateForBackend(nonTokenCounting)
+
+        let embModelWithoutGguf = ServerCliOptions.Parse([]string{"--embedding-model", "custom-embed"})
+        Assert.Throws[NotSupportedException](() -> embModelWithoutGguf.ValidateForBackend(DeterministicLogitBackend()))
+        Assert.Throws[ArgumentException](() -> ServerCliOptions.Parse([]string{"--embedding-model"}))
+        Assert.Throws[ArgumentException](() -> ServerCliOptions.Parse([]string{"--embedding-model", "  "}))
+
+        // Help text documents --embedding-gguf, --embedding-model, and --embedding-context-size
         Assert.Contains("--embedding-gguf", ServerCliOptions.HelpText())
+        Assert.Contains("--embedding-model", ServerCliOptions.HelpText())
         Assert.Contains("--embedding-context-size", ServerCliOptions.HelpText())
     }
 
@@ -710,17 +802,28 @@ public class EmbeddingsTests {
             File.WriteAllBytes(originalPath, originalBytes)
             let expectedHash = EmbeddingMath.ToLowerHex(System.Security.Cryptography.SHA256.HashData(originalBytes))
 
-            using let hasher = BoundFileHasher(BoundFileHasher.OpenForModelLoad(originalPath), "TestModel")
+            let openedStream = BoundFileHasher.OpenForModelLoad(originalPath)
+            let preSnapshot = BoundFileHasher.CaptureSnapshot(openedStream, originalPath)
+            // Unchanged file passes post-load identity verification cleanly
+            BoundFileHasher.VerifyPathMatchesBoundStream(openedStream, originalPath, preSnapshot)
+
+            using let hasher = BoundFileHasher(openedStream, "TestModel")
             Assert.False(hasher.IsCached)
             Assert.True(hasher.HasOpenStream)
 
-            // Replace the file via unlink + new file at the same pathname (Unix) or delete
+            // Replace the pathname after opening:
+            // - On Unix, replacing the pathname succeeds, VerifyPathMatchesBoundStream rejects the swap
+            //   with IOException, and BoundFileHasher still hashes the original bound inode.
+            // - On Windows, FileShare.Read blocks deleting or overwriting the pathname at the OS level.
             let replacementPath = Path.Combine(scratchDir, "replacement.gguf")
             File.WriteAllBytes(replacementPath, Encoding.UTF8.GetBytes("completely different replacement GGUF bytes"))
             if !OperatingSystem.IsWindows() {
                 File.Move(replacementPath, originalPath, true)
+                Assert.Throws[IOException](
+                    () -> BoundFileHasher.VerifyPathMatchesBoundStream(openedStream, originalPath, preSnapshot)
+                )
             } else {
-                File.Delete(originalPath)
+                Assert.Throws[IOException](() -> File.Delete(originalPath))
             }
 
             // 2. Cancellation during chunked hashing aborts cleanly without caching a partial digest

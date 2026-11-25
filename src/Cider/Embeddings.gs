@@ -98,7 +98,8 @@ public shared class EmbeddingMath {
         return result
     }
 
-    // L2-normalizes vector in place and returns its original norm. Zero-norm vectors are left as finite zeros.
+    // L2-normalizes vector in place and returns its original norm. Zero-norm or non-finite vectors
+    // are cleared to finite zeros across all components, matching L2Normalize.
     public func L2NormalizeInPlace(vector[]float32) float64 {
         let n = vector.Length
         if n == 0 {
@@ -107,9 +108,7 @@ public shared class EmbeddingMath {
         let norm = L2Norm(vector)
         if norm <= 0.0 || Double.IsNaN(norm) || Double.IsInfinity(norm) {
             for i in 0 ... n {
-                if !Single.IsFinite(vector[i]) {
-                    vector[i] = 0.0F
-                }
+                vector[i] = 0.0F
             }
             return 0.0
         }

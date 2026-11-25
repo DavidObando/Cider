@@ -236,13 +236,22 @@ IDisposable {
             rethrow
         }
 
-        // Retain a read-only handle to the exact GGUF file opened for model loading so lazy
-        // SHA-256 provenance hashing always reflects the loaded weights even if the path is
-        // later replaced or unlinked (FileShare.Read | FileShare.Delete allows llama.cpp mmap).
+        // Retain a read-only handle to the exact GGUF file opened for model loading and bind native
+        // loading to the same inode/identity (/proc/self/fd/<fd> on Linux, FileShare.Read on Windows,
+        // plus post-load identity check) so ModelHash always describes the exact loaded weights.
         var boundModelStream FileStream? = nil
+        var preSnapshot BoundFileSnapshot = BoundFileSnapshot(0L, 0L, "")
+        var nativeLoadPath = validPath
+        var loadedViaFd = false
         try {
-            boundModelStream = BoundFileHasher.OpenForModelLoad(validPath)
+            let opened = BoundFileHasher.OpenForModelLoad(validPath)
+            boundModelStream = opened
+            preSnapshot = BoundFileHasher.CaptureSnapshot(opened, validPath)
+            let (resolvedLoadPath, viaFd) = BoundFileHasher.ResolveNativeLoadPath(opened, validPath)
+            nativeLoadPath = resolvedLoadPath
+            loadedViaFd = viaFd
         } catch (Exception) {
+            boundModelStream?.Dispose()
             for s in 0 ... maxConcurrency {
                 abortControls[s].FreeNative()
             }
@@ -252,7 +261,7 @@ IDisposable {
 
         var loaded LlamaLoadedModel
         try {
-            loaded = LlamaLoadedModel.LoadPool(validPath, options, contextParamsPerSlot)
+            loaded = LlamaLoadedModel.LoadPool(nativeLoadPath, options, contextParamsPerSlot)
         } catch (Exception) {
             boundModelStream?.Dispose()
             for s in 0 ... maxConcurrency {
@@ -275,6 +284,9 @@ IDisposable {
         }
 
         try {
+            if !loadedViaFd {
+                BoundFileHasher.VerifyPathMatchesBoundStream(boundModelStream, validPath, preSnapshot)
+            }
             vocabPtr = LlamaCppInterop.llama_model_get_vocab(loadedModel)
             nVocab = LlamaCppInterop.llama_vocab_n_tokens(vocabPtr)
             isHybridOrRecurrent = LlamaCppInterop.llama_model_is_hybrid(loadedModel) != uint8(0) ||

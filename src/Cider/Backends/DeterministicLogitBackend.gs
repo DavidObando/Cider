@@ -132,6 +132,62 @@ public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend, I
             return tokens
         }
 
+        // Truncates text to the longest prefix containing at most maxTokens tokens under DefaultCountTokens.
+        internal func TruncateToDefaultTokenLimit(text string, maxTokens int32, parseSpecial bool = false) string {
+            if maxTokens <= 0 || text.Length == 0 {
+                return ""
+            }
+            var tokens = 0
+            var i = 0
+            let len = text.Length
+            while i < len && tokens < maxTokens {
+                if parseSpecial && (text[i] == '<' || text[i] == '[') {
+                    var matchedLen = 0
+                    for m in specialTokenMarkers {
+                        if i + m.Length <= len && text.AsSpan(i, m.Length).SequenceEqual(m.AsSpan()) {
+                            matchedLen = m.Length
+                            break
+                        }
+                    }
+                    if matchedLen > 0 {
+                        tokens = tokens + 1
+                        i = i + matchedLen
+                        continue
+                    }
+                }
+
+                let ch = text[i]
+                if char.IsWhiteSpace(ch) {
+                    tokens = tokens + 1
+                    i = i + 1
+                    var wsScalars = 1
+                    while i < len && wsScalars < 4 && char.IsWhiteSpace(text[i]) {
+                        i = i + 1
+                        wsScalars = wsScalars + 1
+                    }
+                } else if char.IsLetterOrDigit(ch) {
+                    tokens = tokens + 1
+                    var scalars = 0
+                    while i < len && scalars < 4 && char.IsLetterOrDigit(text[i]) {
+                        if i + 1 < len && char.IsHighSurrogate(text[i]) && char.IsLowSurrogate(text[i + 1]) {
+                            i = i + 2
+                        } else {
+                            i = i + 1
+                        }
+                        scalars = scalars + 1
+                    }
+                } else {
+                    tokens = tokens + 1
+                    if i + 1 < len && char.IsHighSurrogate(ch) && char.IsLowSurrogate(text[i + 1]) {
+                        i = i + 2
+                    } else {
+                        i = i + 1
+                    }
+                }
+            }
+            return text[.. i]
+        }
+
         // Deterministic lexical feature-hashing embedding used for CI-safe unit and server tests.
         // Produces stable dimensions, responds to token overlap for cosine-similarity sanity checks,
         // and distinguishes Mean / Last / Cls pooling modes deterministically.
@@ -192,10 +248,17 @@ public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend, I
                 // Sparse signed feature hashing (hashing trick): each token projects onto 2 deterministic
                 // coordinates so texts sharing words reliably achieve higher cosine similarity than disjoint texts.
                 let probes = Math.Min(2, dimensions)
+                var firstCoord = -1
                 for p in 0 ... probes {
                     let b0 = int32(hash[(p * 4) % hash.Length])
                     let b1 = int32(hash[(p * 4 + 1) % hash.Length])
-                    let coord = ((b0 << 8) | b1) % dimensions
+                    var coord = ((b0 << 8) | b1) % dimensions
+                    if p > 0 && coord == firstCoord && dimensions > 1 {
+                        coord = (coord + 1) % dimensions
+                    }
+                    if p == 0 {
+                        firstCoord = coord
+                    }
                     let sign = if (hash[(p * 4 + 2) % hash.Length] & uint8(1)) == uint8(0) {
                         1.0
                     } else {
@@ -368,6 +431,7 @@ public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend, I
         for i in 0 ... count {
             cancellationToken.ThrowIfCancellationRequested()
             let text = texts[i] ?? ""
+            var effectiveText = text
             var tokenCount = CountTokens(text, opts.AddSpecialTokens, false)
             if contextWindowTokens > 0 && tokenCount > contextWindowTokens {
                 if !opts.TruncateToContext {
@@ -379,10 +443,14 @@ public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend, I
                         "Embedding input at index $i requires $tokenCount tokens, exceeding context window of $contextWindowTokens tokens"
                     )
                 }
-                tokenCount = contextWindowTokens
+                effectiveText = TruncateTextToTokenLimit(text, contextWindowTokens, opts.AddSpecialTokens, false)
+                tokenCount = CountTokens(effectiveText, opts.AddSpecialTokens, false)
+                if tokenCount > contextWindowTokens {
+                    tokenCount = contextWindowTokens
+                }
             }
             totalPromptTokens = totalPromptTokens + tokenCount
-            let vec = DeterministicLogitBackend.ComputeDeterministicEmbedding(text, dims, resolvedPooling)
+            let vec = DeterministicLogitBackend.ComputeDeterministicEmbedding(effectiveText, dims, resolvedPooling)
             if opts.Normalize {
                 EmbeddingMath.L2NormalizeInPlace(vec)
             }
@@ -395,6 +463,32 @@ public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend, I
         res.PromptTokens = totalPromptTokens
         res.Provenance = EmbeddingProvenance(ModelVersion, modelHash, resolvedPooling, opts.Normalize, dims)
         return res
+    }
+
+    private func TruncateTextToTokenLimit(text string, maxTokens int32, addSpecial bool, parseSpecial bool) string {
+        if maxTokens <= 0 || text.Length == 0 {
+            return ""
+        }
+        if TokenCounter == nil {
+            return DeterministicLogitBackend.TruncateToDefaultTokenLimit(text, maxTokens, parseSpecial)
+        }
+        var lo = 0
+        var hi = text.Length
+        while lo < hi {
+            var mid = lo + ((hi - lo + 1) / 2)
+            if mid > 0 && mid < text.Length && char.IsLowSurrogate(text[mid]) && char.IsHighSurrogate(text[mid - 1]) {
+                mid = mid - 1
+            }
+            if mid <= lo {
+                break
+            }
+            if CountTokens(text[.. mid], addSpecial, parseSpecial) <= maxTokens {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        return text[.. lo]
     }
 
     public func EmbedAsync(

@@ -303,7 +303,7 @@ public class SystemOneServer : IDisposable {
             if normMethod != "GET" {
                 return 405, headers, "{\"error\":\"Method not allowed\"}"
             }
-            return 200, headers, SystemOneServer.FormatModelsJson(ServedModelId)
+            return 200, headers, SystemOneServer.FormatModelsJson(ServedModelId, EmbeddingModelId)
         }
 
         if normPath == "/v1/systemone" || normPath == "/v1/classifier" {
@@ -345,7 +345,7 @@ public class SystemOneServer : IDisposable {
             if normMethod != "GET" {
                 return RawHttpResponse(405, headers, "{\"error\":\"Method not allowed\"}")
             }
-            return RawHttpResponse(200, headers, SystemOneServer.FormatModelsJson(ServedModelId))
+            return RawHttpResponse(200, headers, SystemOneServer.FormatModelsJson(ServedModelId, EmbeddingModelId))
         }
 
         if normPath == "/v1/systemone" || normPath == "/v1/classifier" {
@@ -1305,9 +1305,20 @@ public class SystemOneServer : IDisposable {
             return "{\"status\":\"ok\",\"model\":" + CanonicalJson.EscapeString(servedModelId) + "}"
         }
 
-        public func FormatModelsJson(servedModelId string) string {
-            return "{\"object\":\"list\",\"data\":[{\"id\":" + CanonicalJson.EscapeString(servedModelId) +
-                ",\"object\":\"model\"}]}"
+        public func FormatModelsJson(servedModelId string) string -> FormatModelsJson(servedModelId, nil)
+
+        public func FormatModelsJson(servedModelId string, embeddingModelId string?) string {
+            let sb = StringBuilder()
+            sb.Append("{\"object\":\"list\",\"data\":[{\"id\":")
+            sb.Append(CanonicalJson.EscapeString(servedModelId))
+            sb.Append(",\"object\":\"model\"}")
+            if let embModel = embeddingModelId && embModel.Length > 0 && embModel != servedModelId {
+                sb.Append(",{\"id\":")
+                sb.Append(CanonicalJson.EscapeString(embModel))
+                sb.Append(",\"object\":\"model\"}")
+            }
+            sb.Append("]}")
+            return sb.ToString()
         }
 
         public func FormatDetailErrorJson(loc[]string, message string) string {

@@ -19,6 +19,7 @@ public class ServerCliOptions {
     public var UpstreamUrl string? = nil
     public var GgufOrModel string = ""
     public var EmbeddingGguf string? = nil
+    public var EmbeddingModel string? = nil
     public var EmbeddingContextSize int32 = 0
     public var ExplicitConfig bool = false
     public var ModelExplicitlySet bool = false
@@ -270,6 +271,11 @@ public class ServerCliOptions {
                 "--embedding-context-size requires --embedding-gguf to configure a dedicated embedding model"
             )
         }
+        if EmbeddingModel != nil && EmbeddingGguf == nil {
+            throw NotSupportedException(
+                "--embedding-model requires --embedding-gguf to configure a dedicated embedding model"
+            )
+        }
         let usesNativeLlama = (backend is LlamaCppBackend) ||
             (SelfTest && BackendKind == "llamacpp") ||
             EmbeddingGguf != nil
@@ -339,6 +345,12 @@ public class ServerCliOptions {
                         throw ArgumentException("Missing or empty value for --embedding-gguf", "embeddingGguf")
                     }
                     opts.EmbeddingGguf = args[i + 1].Trim()
+                    i = i + 2
+                } else if arg == "--embedding-model" {
+                    if i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]) {
+                        throw ArgumentException("Missing or empty value for --embedding-model", "embeddingModel")
+                    }
+                    opts.EmbeddingModel = args[i + 1].Trim()
                     i = i + 2
                 } else if arg == "--embedding-context-size" {
                     if i + 1 >= args.Length {
@@ -621,6 +633,8 @@ Server options:
   --gguf PATH_OR_TAG               GGUF file path or Ollama model tag for llamacpp/managed
   --embedding-gguf PATH_OR_TAG     Optional dedicated GGUF path or Ollama tag for POST /v1/embeddings
                                    (when omitted, /v1/embeddings uses the active backend if supported)
+  --embedding-model NAME           Optional served model ID for POST /v1/embeddings when --embedding-gguf is set
+                                   (defaults to --model; advertised in GET /v1/models when distinct)
   --embedding-context-size N       Context window in tokens for --embedding-gguf (default: --context-size or 2048)
   --explicit-config                Disable all ambient env vars (CIDER_API_KEY, CIDER_LLAMA_*, GGML_BACKEND_PATH,
                                    OLLAMA_MODELS), require explicit absolute --gguf or --ollama-url/--upstream-url,

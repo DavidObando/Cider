@@ -8,6 +8,10 @@ import System.Security.Cryptography
 import System.Threading
 import System.Threading.Tasks
 
+// Snapshot of a bound GGUF file handle captured immediately before native model loading so any
+// mid-load replacement or modification of the pathname is detected and rejected cleanly.
+internal data class BoundFileSnapshot(Length int64, LastWriteUtcTicks int64, HeadTailFingerprint string)
+
 // Cancellation-aware SHA-256 hasher bound to the exact GGUF file handle opened at model-load time.
 // Holding the read-only FileStream (with FileShare.Read | FileShare.Delete) until hashing completes
 // ensures replacing or unlinking the pathname after model load never alters or empties the provenance
@@ -159,19 +163,122 @@ internal class BoundFileHasher : IDisposable {
 
     shared {
         private const HashChunkBytes int32 = 262144
+        private const FingerprintWindowBytes int32 = 4096
 
         public func FromPrecomputed(hash string, ownerTypeName string) BoundFileHasher ->
         BoundFileHasher(hash, ownerTypeName)
 
         public func OpenForModelLoad(filePath string) FileStream {
-            return FileStream(
+            // On Windows, FileShare.Read (without FileShare.Delete) prevents renaming, unlinking,
+            // or overwriting the pathname at the OS kernel level while llama.cpp loads it.
+            // On Unix, FileShare.Read | FileShare.Delete preserves the exact inode across unlinks,
+            // paired with /proc/self/fd/<fd> on Linux or post-load identity verification on macOS.
+            let share = if OperatingSystem.IsWindows() {
+                FileShare.Read
+            } else {
+                FileShare.Read | FileShare.Delete
+            }
+            return FileStream(filePath, FileMode.Open, FileAccess.Read, share, 65536, FileOptions.SequentialScan)
+        }
+
+        public func CaptureSnapshot(stream Stream, filePath string) BoundFileSnapshot {
+            let len = stream.Length
+            let mtimeTicks = File.GetLastWriteTimeUtc(filePath).Ticks
+            let fingerprint = ComputeHeadTailFingerprint(stream)
+            return BoundFileSnapshot(len, mtimeTicks, fingerprint)
+        }
+
+        // On Linux, returns /proc/self/fd/<fd> so llama_model_load_from_file opens the exact same
+        // kernel inode as boundStream with zero TOCTOU window. On other platforms, returns filePath
+        // and the caller verifies file identity immediately after load via VerifyPathMatchesBoundStream.
+        public func ResolveNativeLoadPath(stream FileStream, filePath string)(
+            loadPath string,
+            loadedViaFileDescriptor bool
+        ) {
+            if OperatingSystem.IsLinux() {
+                try {
+                    let fd = stream.SafeFileHandle.DangerousGetHandle().ToInt64()
+                    if fd >= 0L {
+                        let procFd = "/proc/self/fd/$fd"
+                        if File.Exists(procFd) {
+                            return procFd, true
+                        }
+                    }
+                } catch (Exception) { }
+            }
+            return filePath, false
+        }
+
+        // Verifies that filePath still refers to the same file content and metadata as boundStream
+        // after native model loading. Throws IOException if the pathname was replaced, deleted, or modified.
+        public func VerifyPathMatchesBoundStream(stream Stream, filePath string, preSnapshot BoundFileSnapshot) {
+            if !File.Exists(filePath) {
+                throw IOException(
+                    "GGUF file '$filePath' was removed while loading; aborting to prevent provenance hash mismatch."
+                )
+            }
+            if stream.Length != preSnapshot.Length {
+                throw IOException(
+                    "GGUF file '$filePath' changed size while loading; aborting to prevent provenance hash mismatch."
+                )
+            }
+            let currentMtimeTicks = File.GetLastWriteTimeUtc(filePath).Ticks
+            if currentMtimeTicks != preSnapshot.LastWriteUtcTicks {
+                throw IOException(
+                    "GGUF file '$filePath' was modified or replaced while loading; aborting to prevent provenance hash mismatch."
+                )
+            }
+            using let probeStream = FileStream(
                 filePath,
                 FileMode.Open,
                 FileAccess.Read,
                 FileShare.Read | FileShare.Delete,
-                65536,
+                4096,
                 FileOptions.SequentialScan
             )
+            if probeStream.Length != preSnapshot.Length {
+                throw IOException(
+                    "GGUF file '$filePath' changed size while loading; aborting to prevent provenance hash mismatch."
+                )
+            }
+            let currentFingerprint = ComputeHeadTailFingerprint(probeStream)
+            if currentFingerprint != preSnapshot.HeadTailFingerprint {
+                throw IOException(
+                    "GGUF file '$filePath' content changed while loading; aborting to prevent provenance hash mismatch."
+                )
+            }
+        }
+
+        internal func ComputeHeadTailFingerprint(stream Stream) string {
+            let len = stream.Length
+            using let hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
+            let buf = [FingerprintWindowBytes]uint8
+            stream.Seek(0L, SeekOrigin.Begin)
+            let headTarget = int32(Math.Min(len, int64(FingerprintWindowBytes)))
+            var remaining = headTarget
+            while remaining > 0 {
+                let n = stream.Read(buf, 0, remaining)
+                if n <= 0 {
+                    break
+                }
+                hasher.AppendData(buf, 0, n)
+                remaining = remaining - n
+            }
+            if len > int64(FingerprintWindowBytes) {
+                let tailOffset = Math.Max(0L, len - int64(FingerprintWindowBytes))
+                stream.Seek(tailOffset, SeekOrigin.Begin)
+                remaining = int32(len - tailOffset)
+                while remaining > 0 {
+                    let n = stream.Read(buf, 0, remaining)
+                    if n <= 0 {
+                        break
+                    }
+                    hasher.AppendData(buf, 0, n)
+                    remaining = remaining - n
+                }
+            }
+            stream.Seek(0L, SeekOrigin.Begin)
+            return EmbeddingMath.ToLowerHex(hasher.GetHashAndReset())
         }
 
         public func ComputeSha256HexFromStream(
@@ -1099,13 +1206,23 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
             rethrow
         }
 
-        // Open the exact GGUF file before model load and precompute its SHA-256 digest during
-        // initialization so provenance always matches the loaded weights and never blocks a request.
+        // Open the exact GGUF file before model load, bind native loading to the same inode/identity
+        // (/proc/self/fd/<fd> on Linux, FileShare.Read on Windows, plus post-load identity check), and
+        // precompute its SHA-256 digest during initialization so provenance always matches loaded weights.
         var precomputedHash = ""
         var boundStream FileStream? = nil
+        var preSnapshot BoundFileSnapshot = BoundFileSnapshot(0L, 0L, "")
+        var nativeLoadPath = validPath
+        var loadedViaFd = false
         try {
-            boundStream = BoundFileHasher.OpenForModelLoad(validPath)
+            let opened = BoundFileHasher.OpenForModelLoad(validPath)
+            boundStream = opened
+            preSnapshot = BoundFileHasher.CaptureSnapshot(opened, validPath)
+            let (resolvedLoadPath, viaFd) = BoundFileHasher.ResolveNativeLoadPath(opened, validPath)
+            nativeLoadPath = resolvedLoadPath
+            loadedViaFd = viaFd
         } catch (Exception) {
+            boundStream?.Dispose()
             scopeReg?.Dispose()
             rethrow
         }
@@ -1125,7 +1242,7 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
                 threads,
                 threadsBatch
             )
-            loaded = LlamaLoadedModel.Load(validPath, options, initialParams)
+            loaded = LlamaLoadedModel.Load(nativeLoadPath, options, initialParams)
         } catch (Exception) {
             boundStream?.Dispose()
             abortControl.FreeNative()
@@ -1145,6 +1262,9 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
 
         var initialCtx = loaded.Context
         try {
+            if !loadedViaFd {
+                BoundFileHasher.VerifyPathMatchesBoundStream(boundStream, validPath, preSnapshot)
+            }
             precomputedHash = BoundFileHasher.ComputeSha256HexFromStream(boundStream, CancellationToken.None)
             boundStream.Dispose()
             boundStream = nil
