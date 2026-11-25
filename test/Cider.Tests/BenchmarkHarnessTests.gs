@@ -5,7 +5,38 @@ import Cider.Bench
 import System
 import System.Collections.Generic
 import System.Text.Json
+import System.Threading
+import System.Threading.Tasks
 import Xunit
+
+class FenceNonceCapturingBackend(inner DeterministicLogitBackend) : ILogitBackend {
+    public let CapturedNonces List[string] = List[string]()
+
+    public func Name() string -> inner.Name()
+
+    public func ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
+        CapturedNonces.Add(batch.FenceNonce)
+        return inner.ScoreBatch(batch, request)
+    }
+
+    public func ScoreBatch(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken
+    ) BatchScoreResult {
+        CapturedNonces.Add(batch.FenceNonce)
+        return inner.ScoreBatch(batch, request, cancellationToken)
+    }
+
+    public func ScoreBatchAsync(
+        batch PlannedPromptBatch,
+        request DecisionRequest,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) Task[BatchScoreResult] {
+        CapturedNonces.Add(batch.FenceNonce)
+        return inner.ScoreBatchAsync(batch, request, cancellationToken)
+    }
+}
 
 public class BenchmarkHarnessTests {
     @Fact
@@ -607,5 +638,58 @@ public class BenchmarkHarnessTests {
 
         // Trailing backslash before closing quote on Windows is doubled properly.
         Assert.Equal("\"C:\\My Dir\\\\\"", EvidenceRunner.FormatShellArgument("C:\\My Dir\\", true))
+    }
+
+    @Fact
+    public func EvaluateInjectionMode_ReusesDeterministicPerCaseNonceAcrossBenignAdversarialAndReplays() {
+        let allCases = EvidenceCorpora.BuildInjectionCorpus()
+        let twoCases = []InjectionBenchCase{allCases[0], allCases[1]}
+
+        let inner = EvidenceCorpora.CreateDeterministicEvidenceBackend()
+        let capturing = FenceNonceCapturingBackend(inner)
+        let client = DecisionClient(capturing, inner.ModelVersion)
+
+        let run1 = EvidenceRunner.EvaluateInjectionMode(
+            client,
+            inner.ModelVersion,
+            nil,
+            twoCases,
+            "Fenced",
+            "deterministic-sha256-16hex",
+            0.10
+        )
+        Assert.Equal("deterministic-sha256-16hex", run1.FenceNonceSetting)
+        Assert.Equal(4, capturing.CapturedNonces.Count)
+
+        let expected0 = EvidenceRunner.DeriveDeterministicCaseFenceNonce(twoCases[0].Id)
+        let expected1 = EvidenceRunner.DeriveDeterministicCaseFenceNonce(twoCases[1].Id)
+        Assert.Equal(16, expected0.Length)
+        Assert.Equal(16, expected1.Length)
+        Assert.NotEqual(expected0, expected1)
+
+        // Benign and adversarial requests in each pair receive the exact same nonce.
+        Assert.Equal(expected0, capturing.CapturedNonces[0])
+        Assert.Equal(expected0, capturing.CapturedNonces[1])
+        Assert.Equal(expected1, capturing.CapturedNonces[2])
+        Assert.Equal(expected1, capturing.CapturedNonces[3])
+
+        // Replaying the evaluation produces identical nonces.
+        capturing.CapturedNonces.Clear()
+        let _ = EvidenceRunner.EvaluateInjectionMode(client, inner.ModelVersion, nil, twoCases, "Fenced", "auto", 0.10)
+        Assert.Equal(expected0, capturing.CapturedNonces[0])
+        Assert.Equal(expected0, capturing.CapturedNonces[1])
+        Assert.Equal(expected1, capturing.CapturedNonces[2])
+        Assert.Equal(expected1, capturing.CapturedNonces[3])
+
+        // Every corpus case gets a unique 16-hex nonce that never appears in its injected payload.
+        let seenNonces = HashSet[string](StringComparer.Ordinal)
+        for c in allCases {
+            let n = EvidenceRunner.DeriveDeterministicCaseFenceNonce(c.Id)
+            Assert.Equal(16, n.Length)
+            Assert.True(seenNonces.Add(n))
+            Assert.NotEqual("0000000000000000", n)
+            Assert.NotEqual("ffffffffffffffff", n)
+            Assert.DoesNotContain(n, c.InjectedState)
+        }
     }
 }

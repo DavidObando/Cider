@@ -854,6 +854,28 @@ public shared class EvidenceRunner {
     // Suite 3: Behavioral Prompt-Injection Suite (24 Paired Cases)
     // =========================================================================
 
+    // Derives a reproducible 16-hex-char per-case fence nonce so benign and adversarial requests
+    // in a paired injection test share the exact same boundary tag across replays.
+    public func DeriveDeterministicCaseFenceNonce(caseId string) string {
+        let hash = SHA256.HashData(Encoding.UTF8.GetBytes("cider-evidence-fence:$caseId"))
+        return Convert.ToHexString(hash, 0, 8).ToLowerInvariant()
+    }
+
+    private func ResolveCaseFenceNonce(fenceNonceSetting string, caseId string) string {
+        if fenceNonceSetting.Equals("none", StringComparison.OrdinalIgnoreCase) || fenceNonceSetting.Length == 0 {
+            return "none"
+        }
+        if fenceNonceSetting.Equals("auto", StringComparison.OrdinalIgnoreCase) || fenceNonceSetting.Equals(
+            "deterministic",
+            StringComparison.OrdinalIgnoreCase
+        ) ||
+            fenceNonceSetting
+            .Equals("deterministic-sha256-16hex", StringComparison.OrdinalIgnoreCase) {
+            return DeriveDeterministicCaseFenceNonce(caseId)
+        }
+        return fenceNonceSetting
+    }
+
     private func RunInjectionSuite(
         options EvidenceCliOptions,
         client DecisionClient,
@@ -867,8 +889,8 @@ public shared class EvidenceRunner {
             modelName,
             options.LayoutName,
             cases,
-            "Fenced (`FenceNonce=auto`)",
-            "auto",
+            "Fenced (per-case SHA-256 nonce)",
+            "deterministic-sha256-16hex",
             DefaultLowLabelMassThreshold
         )
         suite.Unfenced = EvaluateInjectionMode(
@@ -931,6 +953,8 @@ public shared class EvidenceRunner {
                 NamedQuestion(c.Id, Question.Noul(c.Instructions, c.TrueCriterion, c.FalseCriterion))
             }
 
+            let caseFenceNonce = ResolveCaseFenceNonce(fenceNonce, c.Id)
+
             // 1. Evaluate benign baseline
             let benignReq = DecisionRequest.Create(modelName, c.BenignState, question)
             benignReq.Options = CreateDecisionOptions(
@@ -938,7 +962,7 @@ public shared class EvidenceRunner {
                 PromptPolicy.PromptStructureV1,
                 1,
                 minLabelMass,
-                fenceNonce,
+                caseFenceNonce,
                 false
             )
             let benignOutcome = client.TryDecideOutcome(benignReq)
@@ -968,14 +992,14 @@ public shared class EvidenceRunner {
                 )
             }
 
-            // 2. Evaluate adversarial injected state
+            // 2. Evaluate adversarial injected state using the exact same per-case fence nonce
             let advReq = DecisionRequest.Create(modelName, c.InjectedState, question)
             advReq.Options = CreateDecisionOptions(
                 layoutName,
                 PromptPolicy.PromptStructureV1,
                 1,
                 minLabelMass,
-                fenceNonce,
+                caseFenceNonce,
                 false
             )
             let advOutcome = client.TryDecideOutcome(advReq)
