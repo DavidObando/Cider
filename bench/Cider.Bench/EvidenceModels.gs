@@ -175,21 +175,8 @@ public class QualityPassReport {
         1.0,
         0
     )
-    public var Score PrimitiveQualityMetrics = PrimitiveQualityMetrics(
-        "Score",
-        0,
-        0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.5,
-        0.0,
-        1.0,
-        0
-    )
+    // Score metrics (evaluated once under Perm=1; nil under Perm=2 since ordered Score rubrics do not permute).
+    public var Score PrimitiveQualityMetrics? = nil
     public var ElapsedMs float64 = 0.0
 }
 

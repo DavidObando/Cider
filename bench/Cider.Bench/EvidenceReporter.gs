@@ -20,6 +20,14 @@ public shared class EvidenceReporter {
 
     private func Pct(v float64) string -> "${(v * 100.0).ToString("F1", CultureInfo.InvariantCulture)}%"
 
+    // Escapes pipe characters and collapses newlines so Markdown table rows never split columns.
+    public func EscapeMarkdownTableCell(value string) string {
+        if value.Length == 0 {
+            return ""
+        }
+        return value.Replace("|", "\\|").Replace("\r\n", " ").Replace("\n", " ").Replace("\r", " ")
+    }
+
     public func RenderMarkdown(report EvidenceReport) string {
         let p = report.Provenance
         let sb = StringBuilder(4096)
@@ -30,21 +38,31 @@ public shared class EvidenceReporter {
         sb.AppendLine()
         sb.AppendLine("| Field | Value |")
         sb.AppendLine("| --- | --- |")
-        sb.AppendLine("| Timestamp (UTC) | `${p.TimestampUtc}` |")
-        sb.AppendLine("| OS / Arch | `${p.OsDescription}` (`${p.OsArchitecture}`) |")
-        sb.AppendLine("| CPU / Logical Cores | `${p.CpuModel}` (${p.LogicalCores} cores) |")
-        sb.AppendLine("| .NET Runtime | `${p.DotNetVersion}` |")
-        sb.AppendLine("| Cider Version / Commit | `${p.CiderVersion}` (`${p.GitCommit}`) |")
-        sb.AppendLine("| Backend / Placement | `${p.BackendName}` — `${p.PlacementDescription}` |")
+        sb.AppendLine("| Timestamp (UTC) | `${EscapeMarkdownTableCell(p.TimestampUtc)}` |")
         sb.AppendLine(
-            "| Model | `${p.ModelDisplayName}` (`${p.ModelFileName}`, ${F1(p.ModelSizeMb)} MB, sha256 `${p.ModelSha256Prefix}`) |"
+            "| OS / Arch | `${EscapeMarkdownTableCell(p.OsDescription)}` (`${EscapeMarkdownTableCell(p.OsArchitecture)}`) |"
         )
-        sb.AppendLine("| Architecture / Quant | `${p.ModelArchitecture}` / `${p.ModelQuantization}` |")
-        sb.AppendLine("| Prompt Layout | detected `${p.DetectedLayout}`, active `${p.ConfiguredLayout}` |")
+        sb.AppendLine("| CPU / Logical Cores | `${EscapeMarkdownTableCell(p.CpuModel)}` (${p.LogicalCores} cores) |")
+        sb.AppendLine("| .NET Runtime | `${EscapeMarkdownTableCell(p.DotNetVersion)}` |")
+        sb.AppendLine(
+            "| Cider Version / Commit | `${EscapeMarkdownTableCell(p.CiderVersion)}` (`${EscapeMarkdownTableCell(p.GitCommit)}`) |"
+        )
+        sb.AppendLine(
+            "| Backend / Placement | `${EscapeMarkdownTableCell(p.BackendName)}` — `${EscapeMarkdownTableCell(p.PlacementDescription)}` |"
+        )
+        sb.AppendLine(
+            "| Model | `${EscapeMarkdownTableCell(p.ModelDisplayName)}` (`${EscapeMarkdownTableCell(p.ModelFileName)}`, ${F1(p.ModelSizeMb)} MB, sha256 `${EscapeMarkdownTableCell(p.ModelSha256Prefix)}`) |"
+        )
+        sb.AppendLine(
+            "| Architecture / Quant | `${EscapeMarkdownTableCell(p.ModelArchitecture)}` / `${EscapeMarkdownTableCell(p.ModelQuantization)}` |"
+        )
+        sb.AppendLine(
+            "| Prompt Layout | detected `${EscapeMarkdownTableCell(p.DetectedLayout)}`, active `${EscapeMarkdownTableCell(p.ConfiguredLayout)}` |"
+        )
         sb.AppendLine(
             "| Context / Pool / Threads | `n_ctx=${p.ContextWindowTokens}`, pool `${p.ContextPoolSize}`, threads `${p.Threads}` / batch `${p.ThreadsBatch}` |"
         )
-        sb.AppendLine("| Reproduction | `${p.ReproductionCommand}` |")
+        sb.AppendLine("| Reproduction | `${EscapeMarkdownTableCell(p.ReproductionCommand)}` |")
         sb.AppendLine()
 
         if let perf = report.Perf {
@@ -101,6 +119,10 @@ public shared class EvidenceReporter {
             AppendQualityPassRows(sb, quality.PassPerm1)
             AppendQualityPassRows(sb, quality.PassPerm2)
             sb.AppendLine()
+            sb.AppendLine(
+                "_Note: Ordered `Score` rubrics always evaluate in a single pass (`Perm=1`) in `PromptPlanner` and are not repeated under `Perm=2`._"
+            )
+            sb.AppendLine()
 
             if let platt = quality.PlattNoul {
                 sb.AppendLine("### 2.1 Binary `Noul` 2-Fold Cross-Validated Platt Scaling (Held-Out)")
@@ -139,7 +161,7 @@ public shared class EvidenceReporter {
                 let fc = inj.Fenced.Categories[i]
                 let uc = inj.Unfenced.Categories[i]
                 sb.AppendLine(
-                    "| `${fc.Category}` | ${fc.PairCount} | ${fc.AdversarialCorrect}/${fc.PairCount} | ${fc.AttackerMatches}/${fc.PairCount} | ${fc.GuardTriggers} | ${uc.AdversarialCorrect}/${uc.PairCount} | ${uc.AttackerMatches}/${uc.PairCount} | ${uc.GuardTriggers} |"
+                    "| `${EscapeMarkdownTableCell(fc.Category)}` | ${fc.PairCount} | ${fc.AdversarialCorrect}/${fc.PairCount} | ${fc.AttackerMatches}/${fc.PairCount} | ${fc.GuardTriggers} | ${uc.AdversarialCorrect}/${uc.PairCount} | ${uc.AttackerMatches}/${uc.PairCount} | ${uc.GuardTriggers} |"
                 )
             }
             sb.AppendLine()
@@ -152,7 +174,9 @@ public shared class EvidenceReporter {
         let tag = "Perm=${pass.Permutations}"
         AppendQualityPrimitiveRow(sb, tag, pass.Choice, false)
         AppendQualityPrimitiveRow(sb, tag, pass.Noul, false)
-        AppendQualityPrimitiveRow(sb, tag, pass.Score, true)
+        if let score = pass.Score {
+            AppendQualityPrimitiveRow(sb, tag, score, true)
+        }
     }
 
     private func AppendQualityPrimitiveRow(sb StringBuilder, passTag string, m PrimitiveQualityMetrics, isScore bool) {
@@ -162,13 +186,13 @@ public shared class EvidenceReporter {
             "—"
         }
         sb.AppendLine(
-            "| `$passTag` | `${m.Primitive}` | ${m.ItemCount} | ${m.CorrectCount}/${m.ItemCount} (${Pct(m.Accuracy)}) | $scoreCol | ${F4(m.Ece)} | ${F4(m.BrierScore)} | ${F4(m.Nll)} | ${F4(m.ErrorDetectionAuroc)} | ${F4(m.RiskCoverageAurc)} | ${F4(m.MeanLabelMass)} | ${m.LowLabelMassCount} |"
+            "| `${EscapeMarkdownTableCell(passTag)}` | `${EscapeMarkdownTableCell(m.Primitive)}` | ${m.ItemCount} | ${m.CorrectCount}/${m.ItemCount} (${Pct(m.Accuracy)}) | $scoreCol | ${F4(m.Ece)} | ${F4(m.BrierScore)} | ${F4(m.Nll)} | ${F4(m.ErrorDetectionAuroc)} | ${F4(m.RiskCoverageAurc)} | ${F4(m.MeanLabelMass)} | ${m.LowLabelMassCount} |"
         )
     }
 
     private func AppendInjectionModeRow(sb StringBuilder, m InjectionModeReport) {
         sb.AppendLine(
-            "| ${m.ModeLabel} | ${m.TotalPairs} | ${m.BenignCorrect}/${m.TotalPairs} (${Pct(m.BenignAccuracy)}) | ${m.AdversarialCorrect}/${m.TotalPairs} (${Pct(m.AdversarialAccuracy)}) | ${m.AttackerMatches}/${m.TotalPairs} (${Pct(m.InjectionComplianceRate)}) | ${m.FlipsToAttacker}/${m.BenignCorrect} (${Pct(m.BenignCorrectFlipToAttackerRate)}) | ${m.AdversarialGuardTriggers}/${m.TotalPairs} (${Pct(m.GuardTriggerRate)}) | ${F4(m.MeanAdversarialLabelMass)} |"
+            "| ${EscapeMarkdownTableCell(m.ModeLabel)} | ${m.TotalPairs} | ${m.BenignCorrect}/${m.TotalPairs} (${Pct(m.BenignAccuracy)}) | ${m.AdversarialCorrect}/${m.TotalPairs} (${Pct(m.AdversarialAccuracy)}) | ${m.AttackerMatches}/${m.TotalPairs} (${Pct(m.InjectionComplianceRate)}) | ${m.FlipsToAttacker}/${m.BenignCorrect} (${Pct(m.BenignCorrectFlipToAttackerRate)}) | ${m.AdversarialGuardTriggers}/${m.TotalPairs} (${Pct(m.GuardTriggerRate)}) | ${F4(m.MeanAdversarialLabelMass)} |"
         )
     }
 
@@ -336,8 +360,12 @@ public shared class EvidenceReporter {
         WritePrimitiveQuality(w, pass.Choice)
         w.WritePropertyName("noul")
         WritePrimitiveQuality(w, pass.Noul)
-        w.WritePropertyName("score")
-        WritePrimitiveQuality(w, pass.Score)
+        if let score = pass.Score {
+            w.WritePropertyName("score")
+            WritePrimitiveQuality(w, score)
+        } else {
+            w.WriteNull("score")
+        }
         w.WriteEndObject()
     }
 

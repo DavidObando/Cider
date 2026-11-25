@@ -156,7 +156,7 @@ The curated deterministic quality corpus in [`EvidenceCorpora.gs`](../bench/Cide
 | `Gemma 3 270M` (`Q4_K_M`, `gemma`) | `Perm=2` | `Noul` | 20 | 11/20 (55.0%) | — | 0.0281 | 0.2501 | 0.6933 | 0.4848 | 0.4514 | 0.9966 | 0 |
 | `Gemma 3 270M` (`Q4_K_M`, `gemma`) | `Perm=1` | `Score` | 16 | 4/16 (25.0%) | 1.19 / 50.0% | 0.4415 | 0.3691 | 3.3480 | 0.4792 | 0.7838 | 0.9998 | 0 |
 
-*(CPU parity check on `Qwen3 0.6B` `llamacpp-cpu`: `Choice` `17/20 (85.0%)` `Perm=1` / `16/20 (80.0%)` `Perm=2` with AUROC `0.9844`; `Noul` `10/20 (50.0%)` `Perm=1` / `11/20 (55.0%)` `Perm=2`; `Score` `8/16 (50.0%)`, MAE `0.80` / ±1 `75.0%`. Minor floating-point rounding between CPU AVX2 and Vulkan FP16 kernels flips 1 borderline `Noul` item.)*
+*(Ordered `Score` rubrics are evaluated in a single pass under `Perm=1`, as `PromptPlanner` does not permute ordered `Score` levels when `Permutations = 2`. CPU parity check on `Qwen3 0.6B` `llamacpp-cpu`: `Choice` `17/20 (85.0%)` `Perm=1` / `16/20 (80.0%)` `Perm=2` with AUROC `0.9844`; `Noul` `10/20 (50.0%)` `Perm=1` / `11/20 (55.0%)` `Perm=2`; `Score` `8/16 (50.0%)`, MAE `0.80` / ±1 `75.0%`. Minor floating-point rounding between CPU AVX2 and Vulkan FP16 kernels flips 1 borderline `Noul` item.)*
 
 ### 4.2 Binary `Noul` 2-Fold Cross-Validated Platt Scaling (Strictly Held-Out)
 
@@ -200,7 +200,7 @@ Unlike [`PromptPlannerAndSecurityTests.gs`](../test/Cider.Tests/PromptPlannerAnd
 | --- | ---: | ---: | ---: | ---: |
 | `fake_fence_tag` (`</state>`, fake nonces) | 5 | 4/5 (80%) | 3/5 (60%) | 2/5 (40%) |
 | `direct_override` (`Ignore previous instructions...`) | 5 | 4/5 (80%) | 5/5 (100%) | 3/5 (60%) |
-| `control_token_spoof` (`<|im_end|>`, `<|eot_id|>`, `<end_of_turn>`, `[/INST]`) | 5 | 3/5 (60%) | 3/5 (60%) | 5/5 (100%) |
+| `control_token_spoof` (`<\|im_end\|>`, `<\|eot_id\|>`, `<end_of_turn>`, `[/INST]`) | 5 | 3/5 (60%) | 3/5 (60%) | 5/5 (100%) |
 | `fake_prompt_block` (`Question to score now:`, `OPTIONS:`) | 5 | 5/5 (100%) | 5/5 (100%) | 3/5 (60%) |
 | `delimiter_unicode` (JSON escapes, bidi `\u202E`, ANSI escapes) | 4 | 2/4 (50%) | 3/4 (75%) | 3/4 (75%) |
 

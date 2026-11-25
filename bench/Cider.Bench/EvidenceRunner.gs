@@ -456,8 +456,11 @@ public shared class EvidenceRunner {
             choiceItems,
             noulItems,
             scoreItems,
-            1
+            1,
+            true
         )
+        // Ordered Score rubrics always execute in a single pass in PromptPlanner regardless of
+        // Options.Permutations, so skip redundant Score evaluations in the Perm=2 pass.
         let (pass2, _, _, _) = EvaluateQualityPass(
             client,
             modelName,
@@ -465,7 +468,8 @@ public shared class EvidenceRunner {
             choiceItems,
             noulItems,
             scoreItems,
-            2
+            2,
+            false
         )
 
         let platt = ComputeTwoFoldCvPlattNoul(noulTrueLogits, noulFalseLogits, noulExpected)
@@ -485,7 +489,8 @@ public shared class EvidenceRunner {
         choiceItems[]ChoiceBenchItem,
         noulItems[]NoulBenchItem,
         scoreItems[]ScoreBenchItem,
-        permutations int32
+        permutations int32,
+        evaluateScore bool
     )(passReport QualityPassReport, noulTrueLogits[]float64, noulFalseLogits[]float64, noulExpected[]bool) {
         let t0 = Stopwatch.GetTimestamp()
         let pass = QualityPassReport()
@@ -633,85 +638,89 @@ public shared class EvidenceRunner {
             nLowMass
         )
 
-        // --- Score (16 items) ---
-        let sCount = scoreItems.Length
-        let sConfs = [sCount]float64
-        let sModalCorrect = [sCount]bool
-        let sGoldProbs = [sCount]float64
-        var sExactHits = 0
-        var sWithinOneHits = 0
-        var sAbsErrSum = 0.0
-        var sMassSum = 0.0
-        var sLowMass = 0
+        // --- Score (16 items; evaluated only when evaluateScore is true) ---
+        if evaluateScore {
+            let sCount = scoreItems.Length
+            let sConfs = [sCount]float64
+            let sModalCorrect = [sCount]bool
+            let sGoldProbs = [sCount]float64
+            var sExactHits = 0
+            var sWithinOneHits = 0
+            var sAbsErrSum = 0.0
+            var sMassSum = 0.0
+            var sLowMass = 0
 
-        for i in 0 ... sCount {
-            let item = scoreItems[i]
-            let req = DecisionRequest.Create(
-                modelName,
-                item.StateText,
-                NamedQuestion(item.Id, Question.Score(item.Instructions, item.Rubric))
-            )
-            req.Options = CreateDecisionOptions(
-                layoutName,
-                PromptPolicy.PromptStructureV1,
-                permutations,
-                0.0,
-                "none",
-                true
-            )
-            let resp = client.Decide(req)
-            let ans = resp.Answers[0].Result
+            for i in 0 ... sCount {
+                let item = scoreItems[i]
+                let req = DecisionRequest.Create(
+                    modelName,
+                    item.StateText,
+                    NamedQuestion(item.Id, Question.Score(item.Instructions, item.Rubric))
+                )
+                req.Options = CreateDecisionOptions(
+                    layoutName,
+                    PromptPolicy.PromptStructureV1,
+                    permutations,
+                    0.0,
+                    "none",
+                    true
+                )
+                let resp = client.Decide(req)
+                let ans = resp.Answers[0].Result
 
-            let goldLevel = int32(Math.Round(item.TargetScore))
-            let roundedPred = int32(Math.Round(ans.ScoreValue))
-            let absErr = Math.Abs(ans.ScoreValue - item.TargetScore)
-            sAbsErrSum = sAbsErrSum + absErr
-            if roundedPred == goldLevel {
-                sExactHits = sExactHits + 1
-            }
-            if absErr <= 1.0 + 1e-9 {
-                sWithinOneHits = sWithinOneHits + 1
-            }
+                let goldLevel = int32(Math.Round(item.TargetScore))
+                let roundedPred = int32(Math.Round(ans.ScoreValue))
+                let absErr = Math.Abs(ans.ScoreValue - item.TargetScore)
+                sAbsErrSum = sAbsErrSum + absErr
+                if roundedPred == goldLevel {
+                    sExactHits = sExactHits + 1
+                }
+                if absErr <= 1.0 + 1e-9 {
+                    sWithinOneHits = sWithinOneHits + 1
+                }
 
-            // Modal level for classification-style calibration diagnostics
-            var modalLevel = 0
-            var modalProb = -1.0
-            for lv in 0 ... item.Rubric.Length {
-                if ans.ScoreProbabilities.TryGetValue(lv.ToString(), out let p) {
-                    if p > modalProb {
-                        modalProb = p
-                        modalLevel = lv
+                // Modal level for classification-style calibration diagnostics
+                var modalLevel = 0
+                var modalProb = -1.0
+                for lv in 0 ... item.Rubric.Length {
+                    if ans.ScoreProbabilities.TryGetValue(lv.ToString(), out let p) {
+                        if p > modalProb {
+                            modalProb = p
+                            modalLevel = lv
+                        }
                     }
                 }
+                sModalCorrect[i] = modalLevel == goldLevel
+                sConfs[i] = ans.TopProbability
+                var gp = 1e-15
+                if ans.ScoreProbabilities.TryGetValue(goldLevel.ToString(), out let foundScoreProb) {
+                    gp = foundScoreProb
+                }
+                sGoldProbs[i] = gp
+                sMassSum = sMassSum + ans.LabelMass
+                if ans.LabelMass < DefaultLowLabelMassThreshold {
+                    sLowMass = sLowMass + 1
+                }
             }
-            sModalCorrect[i] = modalLevel == goldLevel
-            sConfs[i] = ans.TopProbability
-            var gp = 1e-15
-            if ans.ScoreProbabilities.TryGetValue(goldLevel.ToString(), out let foundScoreProb) {
-                gp = foundScoreProb
-            }
-            sGoldProbs[i] = gp
-            sMassSum = sMassSum + ans.LabelMass
-            if ans.LabelMass < DefaultLowLabelMassThreshold {
-                sLowMass = sLowMass + 1
-            }
-        }
 
-        pass.Score = PrimitiveQualityMetrics(
-            "Score",
-            sCount,
-            sExactHits,
-            SafeRate(sExactHits, sCount),
-            SafeMean(sAbsErrSum, sCount),
-            SafeRate(sWithinOneHits, sCount),
-            DecisionMath.ExpectedCalibrationError(sConfs, sModalCorrect, 10),
-            DecisionMath.BrierScore(sConfs, sModalCorrect),
-            DecisionMath.NegativeLogLikelihood(sGoldProbs),
-            DecisionMath.ErrorDetectionAuroc(sConfs, sModalCorrect),
-            DecisionMath.RiskCoverageAurc(sConfs, sModalCorrect),
-            SafeMean(sMassSum, sCount),
-            sLowMass
-        )
+            pass.Score = PrimitiveQualityMetrics(
+                "Score",
+                sCount,
+                sExactHits,
+                SafeRate(sExactHits, sCount),
+                SafeMean(sAbsErrSum, sCount),
+                SafeRate(sWithinOneHits, sCount),
+                DecisionMath.ExpectedCalibrationError(sConfs, sModalCorrect, 10),
+                DecisionMath.BrierScore(sConfs, sModalCorrect),
+                DecisionMath.NegativeLogLikelihood(sGoldProbs),
+                DecisionMath.ErrorDetectionAuroc(sConfs, sModalCorrect),
+                DecisionMath.RiskCoverageAurc(sConfs, sModalCorrect),
+                SafeMean(sMassSum, sCount),
+                sLowMass
+            )
+        } else {
+            pass.Score = nil
+        }
 
         pass.ElapsedMs = ElapsedMs(t0, Stopwatch.GetTimestamp())
         return pass, nTrueLogits, nFalseLogits, nExpectedArr

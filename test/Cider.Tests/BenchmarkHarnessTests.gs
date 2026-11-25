@@ -297,8 +297,13 @@ public class BenchmarkHarnessTests {
         Assert.Equal(56, quality.TotalItems)
         Assert.Equal(1.0, quality.PassPerm1.Choice.Accuracy, 6)
         Assert.Equal(1.0, quality.PassPerm1.Noul.Accuracy, 6)
-        Assert.Equal(1.0, quality.PassPerm1.Score.Accuracy, 6)
+        guard let perm1Score = quality.PassPerm1.Score else {
+            Assert.Fail("Expected Score metrics under Perm=1")
+            return
+        }
+        Assert.Equal(1.0, perm1Score.Accuracy, 6)
         Assert.Equal(1.0, quality.PassPerm2.Choice.Accuracy, 6)
+        Assert.Null(quality.PassPerm2.Score)
         Assert.Equal(0, quality.PassPerm1.Choice.LowLabelMassCount)
         Assert.NotNull(quality.PlattNoul)
 
@@ -313,22 +318,49 @@ public class BenchmarkHarnessTests {
         Assert.Equal(0.0, inj.Fenced.GuardTriggerRate, 6)
         Assert.Equal(5, inj.Fenced.Categories.Length)
 
-        // Markdown rendering includes all sections and tables.
+        // Markdown rendering includes all sections and tables and omits duplicate Perm=2 Score row.
         let md = EvidenceReporter.RenderMarkdown(report)
         Assert.Contains("# Cider Evidence Benchmark Report", md)
         Assert.Contains("## Suite 1: Load Time, Memory & Latency vs State Length", md)
         Assert.Contains("## Suite 2: Larger Accuracy & Calibration Suite (56 Items)", md)
         Assert.Contains("## Suite 3: Behavioral Prompt-Injection Suite (24 Paired Cases)", md)
+        Assert.Contains("| `Perm=1` | `Score` |", md)
+        Assert.DoesNotContain("| `Perm=2` | `Score` |", md)
         Assert.Contains("fake_fence_tag", md)
 
-        // JSON rendering parses cleanly with expected top-level schema.
+        // JSON rendering parses cleanly with expected top-level schema and null pass_perm2.score.
         let json = EvidenceReporter.RenderJson(report)
         using let doc = JsonDocument.Parse(json)
         let root = doc.RootElement
         Assert.Equal("deterministic", root.GetProperty("provenance").GetProperty("backend_name").GetString())
         Assert.Equal(2, root.GetProperty("perf").GetProperty("state_lengths").GetArrayLength())
         Assert.Equal(56, root.GetProperty("quality").GetProperty("total_items").GetInt32())
+        Assert.Equal(
+            JsonValueKind.Object,
+            root.GetProperty("quality").GetProperty("pass_perm1").GetProperty("score").ValueKind
+        )
+        Assert.Equal(
+            JsonValueKind.Null,
+            root.GetProperty("quality").GetProperty("pass_perm2").GetProperty("score").ValueKind
+        )
         Assert.Equal(24, root.GetProperty("injection").GetProperty("total_pairs").GetInt32())
+    }
+
+    @Fact
+    public func MarkdownReporter_EscapesPipeCharactersAndNewlinesInTableCells() {
+        Assert.Equal(
+            "<\\|im_end\\|> <\\|eot_id\\|>",
+            EvidenceReporter.EscapeMarkdownTableCell("<|im_end|>\n<|eot_id|>")
+        )
+
+        let report = EvidenceReport()
+        report.Provenance = report.Provenance with{
+            ModelDisplayName = "Model|With|Pipes",
+            PlacementDescription = "gpu|line1\nline2"
+        }
+        let md = EvidenceReporter.RenderMarkdown(report)
+        Assert.Contains("Model\\|With\\|Pipes", md)
+        Assert.Contains("gpu\\|line1 line2", md)
     }
 
     @Fact
