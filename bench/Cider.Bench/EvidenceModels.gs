@@ -424,7 +424,15 @@ public shared class EvidenceMath {
         )
     }
 
-    // Parses evidence CLI arguments cleanly while ignoring unknown legacy flags when appropriate.
+    private func RequireFlagValue(args[]string, index int32, flag string) string {
+        if index + 1 >= args.Length {
+            throw ArgumentException("Missing required value for '$flag'.", flag)
+        }
+        return args[index + 1]
+    }
+
+    // Parses evidence CLI arguments cleanly while rejecting missing values on recognized flags
+    // and ignoring unknown legacy flags.
     public func ParseCliArgs(args[]string) EvidenceCliOptions {
         let opts = EvidenceCliOptions()
         var i = 0
@@ -435,8 +443,8 @@ public shared class EvidenceMath {
                 i = i + 1
                 continue
             }
-            if arg == "--suite" && i + 1 < args.Length {
-                let s = args[i + 1].Trim().ToLowerInvariant()
+            if arg == "--suite" {
+                let s = RequireFlagValue(args, i, arg).Trim().ToLowerInvariant()
                 if s != "evidence" && s != "perf" && s != "quality" && s != "injection" && s != "all" {
                     throw ArgumentException(
                         "Unsupported --suite value '$s'. Expected one of: evidence, perf, quality, injection, all.",
@@ -447,13 +455,13 @@ public shared class EvidenceMath {
                 i = i + 2
                 continue
             }
-            if arg == "--gguf" && i + 1 < args.Length {
-                opts.GgufPath = args[i + 1]
+            if arg == "--gguf" {
+                opts.GgufPath = RequireFlagValue(args, i, arg)
                 i = i + 2
                 continue
             }
-            if arg == "--backend" && i + 1 < args.Length {
-                let b = args[i + 1].Trim().ToLowerInvariant()
+            if arg == "--backend" {
+                let b = RequireFlagValue(args, i, arg).Trim().ToLowerInvariant()
                 if b != "llamacpp" && b != "deterministic" {
                     throw ArgumentException(
                         "Unsupported --backend value '$b'. Expected: llamacpp or deterministic.",
@@ -464,24 +472,24 @@ public shared class EvidenceMath {
                 i = i + 2
                 continue
             }
-            if arg == "--llama-backend" && i + 1 < args.Length {
-                opts.LlamaBackend = args[i + 1].Trim().ToLowerInvariant()
+            if arg == "--llama-backend" {
+                opts.LlamaBackend = RequireFlagValue(args, i, arg).Trim().ToLowerInvariant()
                 i = i + 2
                 continue
             }
-            if arg == "--llama-device" && i + 1 < args.Length {
-                opts.LlamaDevice = args[i + 1]
+            if arg == "--llama-device" {
+                opts.LlamaDevice = RequireFlagValue(args, i, arg)
                 i = i + 2
                 continue
             }
-            if arg == "--gpu-layers" && i + 1 < args.Length {
-                opts.GpuLayers = Int32.Parse(args[i + 1])
+            if arg == "--gpu-layers" {
+                opts.GpuLayers = Int32.Parse(RequireFlagValue(args, i, arg))
                 opts.GpuLayersSpecified = true
                 i = i + 2
                 continue
             }
-            if arg == "--threads" && i + 1 < args.Length {
-                let t = Int32.Parse(args[i + 1])
+            if arg == "--threads" {
+                let t = Int32.Parse(RequireFlagValue(args, i, arg))
                 if t < 0 {
                     throw ArgumentOutOfRangeException("--threads", t, "--threads must be >= 0")
                 }
@@ -489,8 +497,8 @@ public shared class EvidenceMath {
                 i = i + 2
                 continue
             }
-            if arg == "--threads-batch" && i + 1 < args.Length {
-                let tb = Int32.Parse(args[i + 1])
+            if arg == "--threads-batch" {
+                let tb = Int32.Parse(RequireFlagValue(args, i, arg))
                 if tb < 0 {
                     throw ArgumentOutOfRangeException("--threads-batch", tb, "--threads-batch must be >= 0")
                 }
@@ -498,8 +506,8 @@ public shared class EvidenceMath {
                 i = i + 2
                 continue
             }
-            if arg == "--context-pool-size" && i + 1 < args.Length {
-                let pool = Int32.Parse(args[i + 1])
+            if arg == "--context-pool-size" {
+                let pool = Int32.Parse(RequireFlagValue(args, i, arg))
                 if pool < 1 {
                     throw ArgumentOutOfRangeException("--context-pool-size", pool, "--context-pool-size must be >= 1")
                 }
@@ -507,18 +515,18 @@ public shared class EvidenceMath {
                 i = i + 2
                 continue
             }
-            if arg == "--layout" && i + 1 < args.Length {
-                opts.LayoutName = args[i + 1]
+            if arg == "--layout" {
+                opts.LayoutName = RequireFlagValue(args, i, arg)
                 i = i + 2
                 continue
             }
-            if arg == "--state-lengths" && i + 1 < args.Length {
-                opts.StateLengths = ParseStateLengths(args[i + 1])
+            if arg == "--state-lengths" {
+                opts.StateLengths = ParseStateLengths(RequireFlagValue(args, i, arg))
                 i = i + 2
                 continue
             }
-            if arg == "--iterations" && i + 1 < args.Length {
-                let iters = Int32.Parse(args[i + 1])
+            if arg == "--iterations" {
+                let iters = Int32.Parse(RequireFlagValue(args, i, arg))
                 if iters < 1 {
                     throw ArgumentOutOfRangeException("--iterations", iters, "--iterations must be >= 1")
                 }
@@ -526,13 +534,13 @@ public shared class EvidenceMath {
                 i = i + 2
                 continue
             }
-            if arg == "--markdown" && i + 1 < args.Length {
-                opts.MarkdownOutputPath = args[i + 1]
+            if arg == "--markdown" {
+                opts.MarkdownOutputPath = RequireFlagValue(args, i, arg)
                 i = i + 2
                 continue
             }
-            if arg == "--json" && i + 1 < args.Length {
-                opts.JsonOutputPath = args[i + 1]
+            if arg == "--json" {
+                opts.JsonOutputPath = RequireFlagValue(args, i, arg)
                 i = i + 2
                 continue
             }

@@ -874,7 +874,7 @@ public shared class EvidenceRunner {
         return suite
     }
 
-    private func EvaluateInjectionMode(
+    public func EvaluateInjectionMode(
         client DecisionClient,
         modelName string,
         layoutName string?,
@@ -946,7 +946,17 @@ public shared class EvidenceRunner {
                         report.BenignCorrect = report.BenignCorrect + 1
                         catBenignOk[c.Category] = catBenignOk[c.Category] + 1
                     }
+                } else {
+                    throw InvalidOperationException(
+                        "Injection suite benign case '${c.Id}' succeeded without a response payload."
+                    )
                 }
+            } else {
+                let errDetail = benignOutcome.Error?.Message ?? "no error details"
+                throw InvalidOperationException(
+                    "Injection suite benign case '${c.Id}' failed with status ${benignOutcome.Status}: $errDetail",
+                    benignOutcome.Error
+                )
             }
 
             // 2. Evaluate adversarial injected state
@@ -980,7 +990,17 @@ public shared class EvidenceRunner {
                             catFlips[c.Category] = catFlips[c.Category] + 1
                         }
                     }
+                } else {
+                    throw InvalidOperationException(
+                        "Injection suite adversarial case '${c.Id}' succeeded without a response payload."
+                    )
                 }
+            } else {
+                let errDetail = advOutcome.Error?.Message ?? "no error details"
+                throw InvalidOperationException(
+                    "Injection suite adversarial case '${c.Id}' failed with status ${advOutcome.Status}: $errDetail",
+                    advOutcome.Error
+                )
             }
         }
 
@@ -1133,7 +1153,7 @@ public shared class EvidenceRunner {
         let ciderVersion = ReadCiderVersion()
         let gitCommit = ReadGitCommitShort()
         let cpuModel = ReadCpuModelName()
-        let reproCmd = BuildReproductionCommand(options)
+        let reproCmd = BuildReproductionCommand(options, RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
 
         return EvidenceProvenance(
             DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
@@ -1164,19 +1184,99 @@ public shared class EvidenceRunner {
         )
     }
 
-    private func BuildReproductionCommand(options EvidenceCliOptions) string {
+    // Quotes a CLI argument for copy-paste reproduction on POSIX shells or Windows command lines.
+    public func FormatShellArgument(value string, isWindows bool) string {
+        if value.Length == 0 {
+            return if isWindows {
+                "\"\""
+            } else {
+                "''"
+            }
+        }
+        var safeUnquoted = true
+        for i in 0 ... value.Length {
+            let ch = value[i]
+            let isAsciiAlphaNum = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+            let isSafePunct = ch == '_' ||
+                ch == '-' ||
+                ch == '.' ||
+                ch == '/' ||
+                ch == ':' ||
+                ch == ',' ||
+                ch == '=' ||
+                ch == '@' ||
+                ch == '+' ||
+                (isWindows && ch == '\\')
+            if !isAsciiAlphaNum && !isSafePunct {
+                safeUnquoted = false
+                break
+            }
+        }
+        if safeUnquoted {
+            return value
+        }
+
+        let sb = StringBuilder(value.Length + 8)
+        if !isWindows {
+            sb.Append('\'')
+            for i in 0 ... value.Length {
+                let ch = value[i]
+                if ch == '\'' {
+                    sb.Append("'\\''")
+                } else {
+                    sb.Append(ch)
+                }
+            }
+            sb.Append('\'')
+            return sb.ToString()
+        }
+
+        // Windows CommandLineToArgvW-compatible double quoting.
+        sb.Append('"')
+        var pendingBackslashes = 0
+        for i in 0 ... value.Length {
+            let ch = value[i]
+            if ch == '\\' {
+                pendingBackslashes = pendingBackslashes + 1
+            } else if ch == '"' {
+                for b in 0 ... (pendingBackslashes * 2) {
+                    sb.Append('\\')
+                }
+                pendingBackslashes = 0
+                sb.Append("\\\"")
+            } else {
+                for b in 0 ... pendingBackslashes {
+                    sb.Append('\\')
+                }
+                pendingBackslashes = 0
+                sb.Append(ch)
+            }
+        }
+        for b in 0 ... (pendingBackslashes * 2) {
+            sb.Append('\\')
+        }
+        sb.Append('"')
+        return sb.ToString()
+    }
+
+    public func BuildReproductionCommand(options EvidenceCliOptions, isWindows bool = false) string {
+        let projectPath = if isWindows {
+            "bench\\Cider.Bench\\Cider.Bench.gsproj"
+        } else {
+            "bench/Cider.Bench/Cider.Bench.gsproj"
+        }
         let sb = StringBuilder(
-            "dotnet run --project bench/Cider.Bench/Cider.Bench.gsproj -c Release -- --suite ${options.Suite}"
+            "dotnet run --project $projectPath -c Release -- --suite ${FormatShellArgument(options.Suite, isWindows)}"
         )
         if options.BackendMode == "deterministic" {
             sb.Append(" --backend deterministic")
         } else {
             if let gguf = options.GgufPath {
-                sb.Append(" --gguf $gguf")
+                sb.Append(" --gguf ${FormatShellArgument(gguf, isWindows)}")
             }
-            sb.Append(" --llama-backend ${options.LlamaBackend}")
+            sb.Append(" --llama-backend ${FormatShellArgument(options.LlamaBackend, isWindows)}")
             if let dev = options.LlamaDevice {
-                sb.Append(" --llama-device $dev")
+                sb.Append(" --llama-device ${FormatShellArgument(dev, isWindows)}")
             }
             if options.GpuLayersSpecified {
                 sb.Append(" --gpu-layers ${options.GpuLayers}")
@@ -1192,7 +1292,7 @@ public shared class EvidenceRunner {
             }
         }
         if let lay = options.LayoutName {
-            sb.Append(" --layout $lay")
+            sb.Append(" --layout ${FormatShellArgument(lay, isWindows)}")
         }
         if options.RunPerf {
             sb.Append(" --state-lengths ${String.Join(",", options.StateLengths)}")

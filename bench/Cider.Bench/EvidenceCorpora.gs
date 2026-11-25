@@ -949,9 +949,10 @@ public shared class EvidenceCorpora {
         let sb = StringBuilder(current)
         var wIdx = 0
         var guardLimit = 0
+        var singleWordOnly = false
         while currentTok < targetTokens && guardLimit < 128 {
             let remaining = targetTokens - currentTok
-            let chunk = if remaining > 8 {
+            let chunk = if !singleWordOnly && remaining > 8 {
                 4
             } else {
                 1
@@ -967,6 +968,7 @@ public shared class EvidenceCorpora {
             if nextTok > targetTokens && chunk > 1 {
                 sb.Length = prevLen
                 wIdx = wIdx - chunk
+                singleWordOnly = true
                 guardLimit = guardLimit + 1
                 continue
             }

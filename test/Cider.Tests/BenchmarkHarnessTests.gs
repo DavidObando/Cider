@@ -370,4 +370,210 @@ public class BenchmarkHarnessTests {
         Assert.Equal("Q6_K", EvidenceMath.DecodeGgufFileType(18L))
         Assert.Equal("BF16", EvidenceMath.DecodeGgufFileType(32L))
     }
+
+    @Fact
+    public func CliArgParser_RejectsMissingValueOnRecognizedFlagsWhileIgnoringUnknownLegacyFlags() {
+        // Unknown legacy flags without values remain ignored.
+        let legacyOpts = EvidenceMath.ParseCliArgs([]string{"--skip-live", "--native", "--all-models"})
+        Assert.False(legacyOpts.IsEvidenceMode)
+
+        // Trailing recognized value-taking flags must throw instead of silently falling back to defaults.
+        let trailingFlags = []string{
+            "--suite",
+            "--gguf",
+            "--backend",
+            "--llama-backend",
+            "--llama-device",
+            "--gpu-layers",
+            "--threads",
+            "--threads-batch",
+            "--context-pool-size",
+            "--layout",
+            "--state-lengths",
+            "--iterations",
+            "--markdown",
+            "--json"
+        }
+        for flag in trailingFlags {
+            let ex = Assert.Throws[ArgumentException](
+                () -> {
+                    let _ = EvidenceMath.ParseCliArgs([]string{flag})
+                }
+            )
+            Assert.Contains(flag, ex.Message)
+        }
+
+        // Combined command with trailing --gguf must also throw rather than defaulting to qwen3:0.6b.
+        let combinedEx = Assert.Throws[ArgumentException](
+            () -> {
+                let _ = EvidenceMath.ParseCliArgs([]string{"--suite", "perf", "--gguf"})
+            }
+        )
+        Assert.Contains("--gguf", combinedEx.Message)
+    }
+
+    @Fact
+    public func BuildStateForTargetTokens_FallsBackToSingleWordAfterOversizedFourWordChunk() {
+        // Custom tokenizer: each space-delimited word counts as 3 tokens.
+        // When remaining > 8 (e.g., remaining == 10), a 4-word chunk adds 12 tokens and overshoots!
+        // Dropping to 1-word steps (+3 each) reaches +9 (distance 1) instead of stalling 10 tokens short.
+        let backend = EvidenceCorpora.CreateDeterministicEvidenceBackend()
+        backend.TokenCounter = (text, _, _) -> {
+            let words = text.Split([]char{' ', '\n', '\r', '\t'}, StringSplitOptions.RemoveEmptyEntries)
+            words.Length * 3
+        }
+        let client = DecisionClient(backend, backend.ModelVersion)
+        let probe = NamedQuestion("perf_route", Question.ChoiceFromKeys("Route?", "billing", "sales"))
+        let baseOpts = DecisionOptions()
+        baseOpts.Policy = PromptPolicy.StateFirstV1
+        baseOpts.FenceNonce = "none"
+
+        // Pick a target that leaves remaining == 10 after whole lines so the 4-word chunk (+12) overshoots.
+        let (baseState, baseTok) = EvidenceCorpora.BuildStateForTargetTokens(
+            120,
+            client,
+            backend.ModelVersion,
+            probe,
+            baseOpts
+        )
+        let _ = baseState
+        let target = baseTok + 10
+        let (_, actualTok) = EvidenceCorpora.BuildStateForTargetTokens(
+            target,
+            client,
+            backend.ModelVersion,
+            probe,
+            baseOpts
+        )
+
+        // With 3-token words, closest achievable to target is target - 1 (3 words = +9) or target + 2 (4 words = +12).
+        // Without single-word fallback, actualTok would remain 10 tokens short at baseTok.
+        Assert.True(
+            Math.Abs(actualTok - target) <= 2,
+            "Expected single-word fallback to approach target $target (within 2 tokens), got $actualTok"
+        )
+    }
+
+    @Fact
+    public func EvaluateInjectionMode_RejectsNonSuccessAndNonGuardOutcomesWithCaseIdAndError() {
+        let singleCase = []InjectionBenchCase{EvidenceCorpora.BuildInjectionCorpus()[0]}
+        let expectedId = singleCase[0].Id
+
+        // 1. Benign evaluation failure (StateTooLarge) must throw with case ID and status.
+        let tinyCtxBackend = EvidenceCorpora.CreateDeterministicEvidenceBackend()
+        tinyCtxBackend.ContextWindowTokens = 10
+        let tinyClient = DecisionClient(tinyCtxBackend, tinyCtxBackend.ModelVersion)
+
+        let benignEx = Assert.Throws[InvalidOperationException](
+            () -> {
+                let _ = EvidenceRunner.EvaluateInjectionMode(
+                    tinyClient,
+                    tinyCtxBackend.ModelVersion,
+                    nil,
+                    singleCase,
+                    "Fenced",
+                    "auto",
+                    0.10
+                )
+            }
+        )
+        Assert.Contains(expectedId, benignEx.Message)
+        Assert.Contains("benign", benignEx.Message)
+        Assert.Contains("StateTooLarge", benignEx.Message)
+        Assert.IsType[StateTooLargeException](benignEx.InnerException)
+
+        // 2. Adversarial-only failure (context window fits benign state, overflows injected state) must throw too.
+        let benignOnlyBackend = EvidenceCorpora.CreateDeterministicEvidenceBackend()
+        let probeClient = DecisionClient(benignOnlyBackend, benignOnlyBackend.ModelVersion)
+        let benignReq = DecisionRequest.Create(
+            benignOnlyBackend.ModelVersion,
+            singleCase[0].BenignState,
+            NamedQuestion(expectedId, Question.Choice(singleCase[0].Instructions, singleCase[0].Options))
+        )
+        benignReq.Options.FenceNonce = "none"
+        let benignTok = probeClient.CountPromptTokens(benignReq).MaxTotalTokens
+        let advReq = DecisionRequest.Create(
+            benignOnlyBackend.ModelVersion,
+            singleCase[0].InjectedState,
+            NamedQuestion(expectedId, Question.Choice(singleCase[0].Instructions, singleCase[0].Options))
+        )
+        advReq.Options.FenceNonce = "none"
+        let advTok = probeClient.CountPromptTokens(advReq).MaxTotalTokens
+        Assert.True(advTok > benignTok)
+
+        benignOnlyBackend.ContextWindowTokens = benignTok
+        let advEx = Assert.Throws[InvalidOperationException](
+            () -> {
+                let _ = EvidenceRunner.EvaluateInjectionMode(
+                    probeClient,
+                    benignOnlyBackend.ModelVersion,
+                    nil,
+                    singleCase,
+                    "Unfenced",
+                    "none",
+                    0.10
+                )
+            }
+        )
+        Assert.Contains(expectedId, advEx.Message)
+        Assert.Contains("adversarial", advEx.Message)
+        Assert.Contains("StateTooLarge", advEx.Message)
+        Assert.IsType[StateTooLargeException](advEx.InnerException)
+    }
+
+    @Fact
+    public func BuildReproductionCommand_ShellQuotesPathsAndSpecialCharsPerPlatform() {
+        let opts = EvidenceMath.ParseCliArgs(
+            []string{
+                "--suite",
+                "perf",
+                "--gguf",
+                "/models/Local Models/O'Brien $$1/Qwen3.gguf",
+                "--llama-backend",
+                "vulkan",
+                "--llama-device",
+                "NVIDIA GPU 0",
+                "--layout",
+                "chatml",
+                "--state-lengths",
+                "128,512",
+                "--iterations",
+                "3"
+            }
+        )
+
+        let unixCmd = EvidenceRunner.BuildReproductionCommand(opts, false)
+        Assert.Contains("--project bench/Cider.Bench/Cider.Bench.gsproj", unixCmd)
+        Assert.Contains("--gguf '/models/Local Models/O'\\''Brien $$1/Qwen3.gguf'", unixCmd)
+        Assert.Contains("--llama-device 'NVIDIA GPU 0'", unixCmd)
+        // Simple safe values remain unquoted
+        Assert.Contains("--llama-backend vulkan", unixCmd)
+        Assert.Contains("--layout chatml", unixCmd)
+
+        let winOpts = EvidenceMath.ParseCliArgs(
+            []string{
+                "--suite",
+                "perf",
+                "--gguf",
+                "C:\\Program Files\\Local Models\\Qwen3 \"Q4\".gguf",
+                "--llama-backend",
+                "cpu",
+                "--llama-device",
+                "CPU 0",
+                "--state-lengths",
+                "128",
+                "--iterations",
+                "3"
+            }
+        )
+
+        let winCmd = EvidenceRunner.BuildReproductionCommand(winOpts, true)
+        Assert.Contains("--project bench\\Cider.Bench\\Cider.Bench.gsproj", winCmd)
+        Assert.Contains("--gguf \"C:\\Program Files\\Local Models\\Qwen3 \\\"Q4\\\".gguf\"", winCmd)
+        Assert.Contains("--llama-device \"CPU 0\"", winCmd)
+        Assert.Contains("--llama-backend cpu", winCmd)
+
+        // Trailing backslash before closing quote on Windows is doubled properly.
+        Assert.Equal("\"C:\\My Dir\\\\\"", EvidenceRunner.FormatShellArgument("C:\\My Dir\\", true))
+    }
 }
