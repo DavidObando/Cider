@@ -562,7 +562,7 @@ public shared class DecisionMath {
             20
         }
 
-        var bestT = 1.0
+        var bestT = Math.Clamp(1.0, loT, hiT)
         var bestB = 0.0
         var bestNll = EvaluatePlattNll(trueLogits, falseLogits, actualOutcomes, n, bestT, bestB)
 

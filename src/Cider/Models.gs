@@ -155,6 +155,13 @@ public class DecisionOptions {
     public var StateTruncationMarker string = "\n...[truncated]...\n"
     // Optional caller-specified context window ceiling in tokens (takes the smaller of this and the backend's window).
     public var MaxContextTokens int32? = nil
+    // Optional versioned calibration profile applied per-question_id by DecisionClient.
+    public var Calibration CalibrationProfile? = nil
+    // When true and Calibration is active, reject any question_id missing from the calibration profile.
+    public var RequireAllQuestionsCalibrated bool = false
+    // Optional explicit 64-char SHA-256 hex model hash asserted by the caller when using a CalibrationProfile
+    // with a backend that does not implement IModelIdentityProvider.
+    public var ExpectedModelHash string? = nil
 
     // Optional model-family prompt layout (e.g. PromptLayout.Llama3, PromptLayout.Gemma, or custom).
     // When nil, backends implementing IPromptLayoutProvider use their detected layout, else PromptLayout.ChatML.
@@ -222,6 +229,9 @@ public class DecisionOptions {
         copy.StateTruncationHeadRatio = StateTruncationHeadRatio
         copy.StateTruncationMarker = StateTruncationMarker
         copy.MaxContextTokens = MaxContextTokens
+        copy.Calibration = Calibration
+        copy.RequireAllQuestionsCalibrated = RequireAllQuestionsCalibrated
+        copy.ExpectedModelHash = ExpectedModelHash
         return copy
     }
 }

@@ -84,6 +84,29 @@ public interface ILabelTokenValidatingBackend {
     func ValidateLabelTokens(batch PlannedPromptBatch);
 }
 
+internal shared class ModelIdentityProviderDefaults {
+    public func GetModelHashAsync(provider IModelIdentityProvider, cancellationToken CancellationToken) Task[string] {
+        if cancellationToken.IsCancellationRequested {
+            return Task.FromCanceled[string](cancellationToken)
+        }
+        return Task.Run(() -> provider.GetModelHash(cancellationToken))
+    }
+}
+
+// Optional capability implemented by backends that can report a stable model identifier and
+// cryptographic 64-character lowercase SHA-256 hex digest of the loaded model weights.
+public interface IModelIdentityProvider {
+    prop ModelIdentifier string {
+        get;
+    }
+
+    func GetModelHash(cancellationToken CancellationToken = default(CancellationToken)) string;
+
+    func GetModelHashAsync(cancellationToken CancellationToken = default(CancellationToken)) Task[string] {
+        return ModelIdentityProviderDefaults.GetModelHashAsync(this, cancellationToken)
+    }
+}
+
 internal shared class LogitBackendDefaults {
     public func ScoreBatchAsync(
         backend ILogitBackend,

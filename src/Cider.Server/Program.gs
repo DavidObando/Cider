@@ -9,6 +9,13 @@ import System.Runtime.InteropServices
 import System.Threading
 
 func Main(args[]string) {
+    if args.Length > 0 && args[0] == "calibrate" {
+        let subArgs = [args.Length - 1]string
+        Array.Copy(args, 1, subArgs, 0, subArgs.Length)
+        Environment.ExitCode = CalibrationCli.Run(subArgs, Console.Out, Console.Error)
+        return
+    }
+
     var opts ServerCliOptions
     try {
         opts = ServerCliOptions.Parse(args)
@@ -113,11 +120,7 @@ func Main(args[]string) {
         llamaCpp = llama
     }
     let backend ILogitBackend = if opts.SelfTest || opts.BackendKind == "deterministic" {
-        let det = DeterministicLogitBackend()
-        det.SetQuestionLogits("dept", map[string, float64]{"billing": 2.75, "tech": 0.0})
-        det.SetQuestionLogits("urg", map[string, float64]{"0": 0.0, "1": 1.1, "2": 2.8})
-        det.SetQuestionLogits("refund", map[string, float64]{"true": 2.95, "false": 0.0})
-        det
+        ServerBackendFactory.CreateDeterministicBackend()
     } else if let llama = llamaCpp {
         llama
     } else if opts.BackendKind == "managed" {
@@ -168,6 +171,18 @@ func Main(args[]string) {
 
     let client = DecisionClient(backend, opts.ServedModel, opts.ExplicitConfig)
     opts.ApplyToDecisionOptions(client.DefaultOptions)
+
+    var loadedCalibration CalibrationProfile? = nil
+    try {
+        loadedCalibration = opts.LoadAndValidateCalibration(client, backend)
+    } catch (ex Exception) {
+        Console.Error.WriteLine("Failed to load calibration profile: ${ex.Message}")
+        dedicatedEmbedder?.Dispose()
+        llamaCpp?.Dispose()
+        Environment.ExitCode = 1
+        return
+    }
+
     using let server = SystemOneServer(client, opts.ServedModel)
     if let embedder = dedicatedEmbedder {
         server.EmbeddingBackend = embedder
@@ -205,6 +220,11 @@ func Main(args[]string) {
         }
         if let embedder = dedicatedEmbedder {
             Console.WriteLine("llama.cpp embedder: ${embedder.DescribeDiagnostics()}")
+        }
+        if let cal = loadedCalibration {
+            Console.WriteLine(
+                "Loaded calibration profile: ${opts.CalibrationFile} (entries: ${cal.Entries.Count}, model_hash: ${cal.ModelHash[.. 12]}...)"
+            )
         }
 
         try {
