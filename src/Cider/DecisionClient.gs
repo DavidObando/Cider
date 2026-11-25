@@ -13,10 +13,29 @@ public class DecisionClient {
     private let backend ILogitBackend
     public var DefaultModel string = "jev-latest"
     public var DefaultOptions DecisionOptions = DecisionOptions()
+    public let ExplicitConfiguration bool
+    public var Logger ICiderLogger? = nil
 
-    public init(logitBackend ILogitBackend, defaultModel string = "jev-latest") {
+    public init(
+        logitBackend ILogitBackend,
+        defaultModel string? = nil,
+        explicitConfiguration bool = false,
+        logger ICiderLogger? = nil
+    ) {
         backend = logitBackend
-        DefaultModel = defaultModel
+        ExplicitConfiguration = explicitConfiguration
+        Logger = logger
+        if explicitConfiguration {
+            guard let model = defaultModel && !string.IsNullOrWhiteSpace(model) else {
+                throw ArgumentException(
+                    "Explicit configuration requires an explicit defaultModel; default 'jev-latest' is disabled.",
+                    "defaultModel"
+                )
+            }
+            DefaultModel = model.Trim()
+        } else {
+            DefaultModel = defaultModel ?? "jev-latest"
+        }
     }
 
     public prop Backend ILogitBackend -> backend
@@ -162,12 +181,32 @@ public class DecisionClient {
         }
     }
 
+    private func ValidateExplicitClientRequest(request DecisionRequest) {
+        if !ExplicitConfiguration {
+            return
+        }
+        if !request.HasExplicitModel || string.IsNullOrWhiteSpace(request.Model) {
+            CiderLogger.SafeLog(
+                Logger,
+                CiderLogLevel.Error,
+                "Cider.DecisionClient",
+                "Rejected decision request: explicit configuration requires an explicit model"
+            )
+            throw DecisionValidationException(
+                400,
+                "model",
+                "Explicit configuration requires an explicit model on DecisionRequest; default 'jev-latest' is disabled."
+            )
+        }
+    }
+
     private func DecideCore(
         request DecisionRequest,
         explicitTimeout TimeSpan?,
         cancellationToken CancellationToken
     ) DecisionResponse {
         cancellationToken.ThrowIfCancellationRequested()
+        ValidateExplicitClientRequest(request)
 
         let (hasDeadline, remaining, budget, deadline) = ResolveDeadlineBudget(request.Options, explicitTimeout)
         if hasDeadline && remaining <= TimeSpan.Zero {
@@ -268,6 +307,7 @@ public class DecisionClient {
         cancellationToken CancellationToken
     ) DecisionResponse {
         cancellationToken.ThrowIfCancellationRequested()
+        ValidateExplicitClientRequest(request)
 
         let (hasDeadline, remaining, budget, deadline) = ResolveDeadlineBudget(request.Options, explicitTimeout)
         if hasDeadline && remaining <= TimeSpan.Zero {

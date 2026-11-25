@@ -53,6 +53,7 @@ Console.WriteLine("Refund P(yes): ${resp.GetAnswer("refund")?.NoulValue}")
 - **Calibration Math**: Jev 1.13 `ChoiceConfidence` & `ScoreConfidence`, `EntropyConfidence`, `ExpectedCalibrationError` (ECE), `BrierScore`, `NegativeLogLikelihood`, and `FitTemperature`.
 - **Cancellation & Deadlines**: `DecideAsync(..., ct)`, per-request `DecisionOptions.Timeout` / `Deadline`, and non-throwing `TryDecideAsync` / `TryDecideOutcome` returning `DecisionOutcome` (`Succeeded`, `Cancelled`, `DeadlineExceeded`, `NoAnswer`, `StateTooLarge`, `Failed`).
 - **State Token Budgeting & Truncation**: `CountPromptTokens(request)` for exact pre-flight token accounting, opt-in `StateTruncationPolicy` (`Reject` [default], `KeepHeadAndTail`, `KeepHead`, `KeepTail`) that truncates only inside the cryptographic state fence, typed `StateTooLargeException`, and `DecisionResponse.StateBudget` reporting `StateTokensUsed` and `StateTokensDropped`.
+- **Explicit-Configuration Mode & Logging Hook**: Set `ExplicitConfiguration = true` on `DecisionClient`, `SystemOneHttpBackend` (`SystemOneHttpBackendOptions`), and `OllamaRawBackend` to disable default remote/local URLs and default model `jev-latest`; attach a zero-dependency `ICiderLogger` (`DelegateCiderLogger`) to capture structured `(CiderLogLevel, category, message)` diagnostics without writing to `stderr`.
 
 ## License
 

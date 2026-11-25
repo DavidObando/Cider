@@ -1,5 +1,6 @@
 package Cider.Native
 
+import Cider
 import System
 import System.Collections.Generic
 import System.IO
@@ -70,13 +71,37 @@ public class LlamaDeviceInfo {
 // GpuLayers: layers to offload (-1 = all, 0 = none, which also forces the CPU).
 // RequireGpu: throw when the requested GPU cannot be used, instead of falling back to the CPU.
 //
-// When Backend is "auto" and Device is nil, the CIDER_LLAMA_BACKEND and CIDER_LLAMA_DEVICE
-// environment variables, if set, take their place.
+// When Backend is "auto" and Device is nil (and ExplicitConfiguration is false), the
+// CIDER_LLAMA_BACKEND and CIDER_LLAMA_DEVICE environment variables, if set, take their place.
+//
+// ExplicitConfiguration: when true, ignores ALL ambient environment variables (CIDER_LLAMA_BACKEND,
+// CIDER_LLAMA_DEVICE, CIDER_LLAMA_QUIET, CIDER_LLAMA_LIB, GGML_BACKEND_PATH, NUGET_PACKAGES,
+// OLLAMA_MODELS), rejects Ollama tags and relative GGUF paths, never falls back silently from GPU
+// to CPU, and never writes diagnostics to Console.Error or native stderr (routing them to Logger).
 public class LlamaDeviceOptions {
     public var Backend string = "auto"
     public var Device string? = nil
     public var GpuLayers int32 = -1
     public var RequireGpu bool = false
+    public var ExplicitConfiguration bool = false
+    public var Logger ICiderLogger? = nil
+    // Optional explicit absolute path to libllama (replaces CIDER_LLAMA_LIB in explicit mode).
+    public var NativeLibraryPath string? = nil
+    // Optional explicit absolute paths to additional ggml backend plugins (replaces GGML_BACKEND_PATH).
+    public var ExtraBackendPaths[]string = []string{}
+
+    internal func CloneWith(explicitConfiguration bool, logger ICiderLogger?) LlamaDeviceOptions {
+        let copy = LlamaDeviceOptions()
+        copy.Backend = Backend
+        copy.Device = Device
+        copy.GpuLayers = GpuLayers
+        copy.RequireGpu = RequireGpu
+        copy.ExplicitConfiguration = ExplicitConfiguration || explicitConfiguration
+        copy.Logger = logger ?? Logger
+        copy.NativeLibraryPath = NativeLibraryPath
+        copy.ExtraBackendPaths = ExtraBackendPaths
+        return copy
+    }
 
     shared {
         public func Auto(gpuLayers int32 = -1) LlamaDeviceOptions {
@@ -92,6 +117,14 @@ public class LlamaDeviceOptions {
             return o
         }
 
+        // Explicit CPU-only options (no env vars, no Ollama resolution, no stderr).
+        public func ExplicitCpu(logger ICiderLogger? = nil) LlamaDeviceOptions {
+            let o = LlamaDeviceOptions.Cpu()
+            o.ExplicitConfiguration = true
+            o.Logger = logger
+            return o
+        }
+
         // A named backend ("vulkan", "cuda", "metal", ...) or device ("Vulkan1", "CUDA0").
         public func Gpu(backendOrDevice string, gpuLayers int32 = -1, requireGpu bool = false) LlamaDeviceOptions {
             let o = LlamaDeviceOptions()
@@ -103,6 +136,47 @@ public class LlamaDeviceOptions {
                 o.Backend = backendOrDevice
             }
             return o
+        }
+
+        // Explicit GPU options (no env vars, no Ollama resolution, no silent CPU fallback, no stderr).
+        // Treats known ggml backend names ("vulkan", "cuda", "metal", "rocm", ...) as Backend and
+        // specific device identifiers ("Vulkan0", "CUDA0", "MTL0", ...) as Device without triggering
+        // native library initialization.
+        public func ExplicitGpu(
+            backendOrDevice string,
+            gpuLayers int32 = -1,
+            logger ICiderLogger? = nil
+        ) LlamaDeviceOptions {
+            let o = LlamaDeviceOptions()
+            o.GpuLayers = gpuLayers
+            o.RequireGpu = true
+            o.ExplicitConfiguration = true
+            o.Logger = logger
+            let trimmed = backendOrDevice.Trim()
+            if LlamaDeviceOptions.IsKnownBackendName(trimmed) {
+                o.Backend = trimmed.ToLowerInvariant()
+            } else {
+                o.Device = trimmed
+            }
+            return o
+        }
+
+        private func IsKnownBackendName(value string) bool {
+            let lower = value.ToLowerInvariant()
+            return lower == "auto" ||
+                lower == "cpu" ||
+                lower == "vulkan" ||
+                lower == "cuda" ||
+                lower == "metal" ||
+                lower == "mtl" ||
+                lower == "rocm" ||
+                lower == "hip" ||
+                lower == "sycl" ||
+                lower == "opencl" ||
+                lower == "musa" ||
+                lower == "cann" ||
+                lower == "blas" ||
+                lower == "rpc"
         }
     }
 }
@@ -235,6 +309,59 @@ public class LlamaPlacement {
 public shared class LlamaRuntime {
     private let warnLock object = Object()
     private let warned HashSet[string] = HashSet[string]()
+
+    // Process-wide logger receiving native llama.cpp/ggml log callbacks and Cider.Native diagnostics.
+    // Setting a non-nil logger suppresses all stderr output from llama.cpp and Cider.Native.
+    public prop Logger ICiderLogger? {
+        get -> LlamaLogDispatcher.GetGlobalLogger()
+        set -> LlamaLogDispatcher.SetGlobalLogger(value)
+    }
+
+    // Attaches (or clears with nil) the process-wide ICiderLogger for native llama.cpp and Cider.Native logs.
+    public func SetLogger(logger ICiderLogger?) {
+        LlamaLogDispatcher.SetGlobalLogger(logger)
+    }
+
+    // Flushes any buffered partial native llama.cpp log line to active loggers.
+    public func FlushLogs() {
+        LlamaLogDispatcher.FlushNativeLogs()
+    }
+
+    // Explicitly initializes the native llama.cpp runtime before any model load.
+    // When explicitConfiguration is true, ignores CIDER_LLAMA_LIB, NUGET_PACKAGES, and GGML_BACKEND_PATH,
+    // attaches the optional logger, and guarantees zero stderr output from native initialization.
+    public func Initialize(
+        explicitConfiguration bool = false,
+        logger ICiderLogger? = nil,
+        nativeLibraryPath string? = nil,
+        extraBackendPaths[]?string = nil
+    ) {
+        let prevLogger = LlamaLogDispatcher.GetGlobalLogger()
+        let prevSuppress = LlamaLogDispatcher.GetGlobalSuppressStderr()
+        if let sink = logger {
+            LlamaLogDispatcher.SetGlobalLogger(sink)
+        }
+        if explicitConfiguration {
+            LlamaLogDispatcher.SetGlobalSuppressStderr(true)
+        }
+        try {
+            LlamaCppInterop.EnsureBackendInitialized(
+                explicitConfiguration,
+                nativeLibraryPath,
+                extraBackendPaths,
+                explicitConfiguration || logger != nil
+            )
+            LlamaLogDispatcher.FlushNativeLogs()
+        } catch (Exception) {
+            if explicitConfiguration {
+                LlamaLogDispatcher.SetGlobalSuppressStderr(prevSuppress)
+            }
+            if logger != nil {
+                LlamaLogDispatcher.SetGlobalLogger(prevLogger)
+            }
+            rethrow
+        }
+    }
 
     public func BackendLabel(backendName string) string {
         let lower = backendName.ToLowerInvariant()
@@ -418,8 +545,19 @@ public shared class LlamaRuntime {
         return sb.ToString()
     }
 
-    // Writes a warning to stderr once per distinct message (CIDER_LLAMA_QUIET=1 silences it).
-    public func Warn(message string) {
+    // Emits a Cider.Native warning. Routes exclusively to attached ICiderLogger(s) when present,
+    // drops silently when stderr suppression / ExplicitConfiguration is active, and otherwise writes
+    // once per distinct message to Console.Error (unless CIDER_LLAMA_QUIET=1).
+    public func Warn(message string, logger ICiderLogger? = nil, suppressStderr bool = false) {
+        if LlamaLogDispatcher.EmitCiderDiagnostic(
+            CiderLogLevel.Warning,
+            "Cider.Native",
+            message,
+            logger,
+            suppressStderr
+        ) {
+            return
+        }
         lock warnLock {
             if !warned.Add(message) {
                 return
@@ -501,21 +639,49 @@ public shared class LlamaRuntime {
         return String.Join(", ", names)
     }
 
-    // Resolves options (and the CIDER_LLAMA_* environment variables) to a placement. Throws when
-    // RequireGpu is set and the request cannot be met; otherwise falls back to the CPU with a reason.
+    // Resolves options (and the CIDER_LLAMA_* environment variables unless ExplicitConfiguration is true)
+    // to a placement. Throws when RequireGpu or ExplicitConfiguration is set and a requested GPU
+    // placement cannot be met; otherwise falls back to the CPU with a diagnostic reason.
     public func Select(options LlamaDeviceOptions?) LlamaPlacement {
         let o = options ?? LlamaDeviceOptions()
+        let selectScope = if o.ExplicitConfiguration || o.Logger != nil {
+            LlamaLogDispatcher.RegisterScope(o.Logger, o.ExplicitConfiguration)
+        } else {
+            nil
+        }
+        try {
+            return SelectCore(o, nil, nil)
+        } finally {
+            selectScope?.Dispose()
+        }
+    }
+
+    internal func SelectCore(
+        options LlamaDeviceOptions?,
+        overrideDevices[]?LlamaDeviceInfo,
+        envLookup((string) -> string?)?
+    ) LlamaPlacement {
+        let o = options ?? LlamaDeviceOptions()
+        let isExplicit = o.ExplicitConfiguration
         var backend = (o.Backend ?? "auto").Trim().ToLowerInvariant()
         if backend.Length == 0 {
             backend = "auto"
         }
         var device = o.Device
-        if backend == "auto" && device == nil {
-            let envBackend = Environment.GetEnvironmentVariable("CIDER_LLAMA_BACKEND")
+        if !isExplicit && backend == "auto" && device == nil {
+            let envBackend = if let lookup = envLookup {
+                lookup("CIDER_LLAMA_BACKEND")
+            } else {
+                Environment.GetEnvironmentVariable("CIDER_LLAMA_BACKEND")
+            }
             if let eb = envBackend && eb.Trim().Length > 0 {
                 backend = eb.Trim().ToLowerInvariant()
             }
-            let envDevice = Environment.GetEnvironmentVariable("CIDER_LLAMA_DEVICE")
+            let envDevice = if let lookup = envLookup {
+                lookup("CIDER_LLAMA_DEVICE")
+            } else {
+                Environment.GetEnvironmentVariable("CIDER_LLAMA_DEVICE")
+            }
             if let ed = envDevice && ed.Trim().Length > 0 {
                 device = ed.Trim()
             }
@@ -523,14 +689,40 @@ public shared class LlamaRuntime {
         let layers = o.GpuLayers
         let none = []LlamaDeviceInfo{}
 
-        if layers == 0 || (backend == "cpu" && device == nil) {
+        if backend == "cpu" && device == nil {
+            return LlamaPlacement(backend, device, layers, none, nil)
+        }
+        if layers == 0 && (!isExplicit || (backend == "auto" && device == nil)) {
             return LlamaPlacement(backend, device, layers, none, nil)
         }
 
-        let all = LlamaRuntime.Devices()
+        let all = if let provided = overrideDevices {
+            provided
+        } else {
+            if isExplicit {
+                LlamaCppInterop.EnsureBackendInitialized(true, o.NativeLibraryPath, o.ExtraBackendPaths, true)
+            }
+            LlamaRuntime.Devices()
+        }
         if all.Length == 0 {
+            if isExplicit || o.RequireGpu {
+                let errMsg = "GPU offload was requested (backend '$backend') but the ggml device registry is unavailable"
+                LlamaLogDispatcher.EmitCiderDiagnostic(
+                    CiderLogLevel.Error,
+                    "Cider.Native",
+                    errMsg,
+                    o.Logger,
+                    isExplicit
+                )
+                throw InvalidOperationException(errMsg)
+            }
             // Even a CPU-only runtime lists its CPU device, so the registry is not queryable here.
             return LlamaPlacement(backend, device, layers, none, nil, true)
+        }
+        let detail = if overrideDevices != nil {
+            ""
+        } else {
+            LlamaRuntime.NoGpuDetail()
         }
         var reason string? = nil
         let chosen = List[LlamaDeviceInfo]()
@@ -553,7 +745,7 @@ public shared class LlamaRuntime {
                     }
                     chosen.Add(f)
                 } else {
-                    reason = "device '$n' was not found (devices: ${LlamaRuntime.DeviceList(all)})${LlamaRuntime.NoGpuDetail()}"
+                    reason = "device '$n' was not found (devices: ${LlamaRuntime.DeviceList(all)})$detail"
                     break
                 }
             }
@@ -573,17 +765,29 @@ public shared class LlamaRuntime {
             if let best = LlamaRuntime.Best(candidates) {
                 chosen.Add(best)
             } else if backend == "auto" {
-                reason = "no GPU device was found${LlamaRuntime.NoGpuDetail()}"
+                reason = "no GPU device was found$detail"
             } else {
-                reason = "backend '$backend' has no usable GPU device (devices: ${LlamaRuntime.DeviceList(all)})${LlamaRuntime.NoGpuDetail()}"
+                reason = "backend '$backend' has no usable GPU device (devices: ${LlamaRuntime.DeviceList(all)})$detail"
             }
         }
 
         if let r = reason {
-            if o.RequireGpu {
-                throw InvalidOperationException("GPU offload was required but $r")
+            if o.RequireGpu || isExplicit {
+                let errMsg = if isExplicit && !o.RequireGpu {
+                    "Explicit configuration disables silent GPU-to-CPU fallback, but $r"
+                } else {
+                    "GPU offload was required but $r"
+                }
+                LlamaLogDispatcher.EmitCiderDiagnostic(
+                    CiderLogLevel.Error,
+                    "Cider.Native",
+                    errMsg,
+                    o.Logger,
+                    isExplicit
+                )
+                throw InvalidOperationException(errMsg)
             }
-            LlamaRuntime.Warn("running llama.cpp on the CPU: $r")
+            LlamaRuntime.Warn("running llama.cpp on the CPU: $r", o.Logger, false)
             return LlamaPlacement(backend, device, layers, none, r)
         }
         return LlamaPlacement(backend, device, layers, chosen.ToArray(), nil)
@@ -714,39 +918,72 @@ public class LlamaLoadedModel {
             options LlamaDeviceOptions?,
             contextParamsPerSlot[]LlamaContextParams
         ) LlamaLoadedModel {
-            LlamaCppInterop.EnsureBackendInitialized()
-            let placement = LlamaRuntime.Select(options)
-            let (model, contexts, error) = LlamaLoadedModel.TryLoadPool(path, placement, contextParamsPerSlot)
-            if model != IntPtr.Zero {
-                let (actualThreads, actualThreadsBatch) = LlamaCppInterop.ReadContextThreadCounts(
-                    contexts[0],
+            let isExplicit = options?.ExplicitConfiguration ?? false
+            let instLogger = options?.Logger
+            LlamaCppInterop.EnsureBackendInitialized(
+                isExplicit,
+                options?.NativeLibraryPath,
+                options?.ExtraBackendPaths,
+                isExplicit || instLogger != nil
+            )
+            try {
+                let placement = LlamaRuntime.Select(options)
+                let (model, contexts, error) = LlamaLoadedModel.TryLoadPool(path, placement, contextParamsPerSlot)
+                if model != IntPtr.Zero {
+                    let (actualThreads, actualThreadsBatch) = LlamaCppInterop.ReadContextThreadCounts(
+                        contexts[0],
+                        contextParamsPerSlot[0].n_threads,
+                        contextParamsPerSlot[0].n_threads_batch
+                    )
+                    let finalPlacement = placement.WithThreads(actualThreads, actualThreadsBatch)
+                    LlamaLogDispatcher.EmitCiderDiagnostic(
+                        CiderLogLevel.Info,
+                        "Cider.Native",
+                        "Loaded GGUF model '$path' (${finalPlacement.Describe()})",
+                        instLogger,
+                        isExplicit
+                    )
+                    return LlamaLoadedModel(model, contexts, finalPlacement)
+                }
+                if !placement.UsesGpu || (options?.RequireGpu ?? false) || isExplicit {
+                    LlamaLogDispatcher.EmitCiderDiagnostic(
+                        CiderLogLevel.Error,
+                        "Cider.Native",
+                        error,
+                        instLogger,
+                        isExplicit
+                    )
+                    throw InvalidOperationException(error)
+                }
+                let reason = "$error on ${placement.Describe()} (out of device memory?); retried on the CPU"
+                LlamaRuntime.Warn(reason, instLogger, false)
+                let cpu = LlamaPlacement(
+                    placement.RequestedBackend,
+                    placement.RequestedDevice,
+                    placement.RequestedGpuLayers,
+                    []LlamaDeviceInfo{},
+                    reason
+                )
+                let (model2, contexts2, error2) = LlamaLoadedModel.TryLoadPool(path, cpu, contextParamsPerSlot)
+                if model2 == IntPtr.Zero {
+                    LlamaLogDispatcher.EmitCiderDiagnostic(
+                        CiderLogLevel.Error,
+                        "Cider.Native",
+                        error2,
+                        instLogger,
+                        isExplicit
+                    )
+                    throw InvalidOperationException(error2)
+                }
+                let (actualThreads2, actualThreadsBatch2) = LlamaCppInterop.ReadContextThreadCounts(
+                    contexts2[0],
                     contextParamsPerSlot[0].n_threads,
                     contextParamsPerSlot[0].n_threads_batch
                 )
-                return LlamaLoadedModel(model, contexts, placement.WithThreads(actualThreads, actualThreadsBatch))
+                return LlamaLoadedModel(model2, contexts2, cpu.WithThreads(actualThreads2, actualThreadsBatch2))
+            } finally {
+                LlamaLogDispatcher.FlushNativeLogs()
             }
-            if !placement.UsesGpu || (options?.RequireGpu ?? false) {
-                throw InvalidOperationException(error)
-            }
-            let reason = "$error on ${placement.Describe()} (out of device memory?); retried on the CPU"
-            LlamaRuntime.Warn(reason)
-            let cpu = LlamaPlacement(
-                placement.RequestedBackend,
-                placement.RequestedDevice,
-                placement.RequestedGpuLayers,
-                []LlamaDeviceInfo{},
-                reason
-            )
-            let (model2, contexts2, error2) = LlamaLoadedModel.TryLoadPool(path, cpu, contextParamsPerSlot)
-            if model2 == IntPtr.Zero {
-                throw InvalidOperationException(error2)
-            }
-            let (actualThreads2, actualThreadsBatch2) = LlamaCppInterop.ReadContextThreadCounts(
-                contexts2[0],
-                contextParamsPerSlot[0].n_threads,
-                contextParamsPerSlot[0].n_threads_batch
-            )
-            return LlamaLoadedModel(model2, contexts2, cpu.WithThreads(actualThreads2, actualThreadsBatch2))
         }
     }
 }

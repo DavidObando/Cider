@@ -116,6 +116,14 @@ public struct LlamaSamplerChainParams {
 @UnmanagedFunctionPointer(CallingConvention.Cdecl)
 public delegate LlamaAbortCallback(userData nint) uint8;
 
+// Native log callback matching `typedef void (*ggml_log_callback)(enum ggml_log_level level, const char * text, void * user_data)`.
+@UnmanagedFunctionPointer(CallingConvention.Cdecl)
+public delegate LlamaLogCallback(level int32, text nint, userData nint);
+
+// Native backend score probe matching `int ggml_backend_score(void)` exported by ggml backend plugins.
+@UnmanagedFunctionPointer(CallingConvention.Cdecl)
+internal delegate GgmlBackendScoreCallback() int32;
+
 // Low-level P/Invoke bindings to libllama (llama.cpp 0.9.0) with automatic macOS Homebrew dylib resolution.
 public shared class LlamaCppInterop {
     public const LLAMA_TOKEN_NULL int32 = -1
@@ -126,13 +134,105 @@ public shared class LlamaCppInterop {
     public const LLAMA_STATE_SEQ_FLAGS_ON_DEVICE uint32 = 2U
     public const LLAMA_DEFAULT_SEED uint32 = 0xFFFFFFFFU
 
+    // ggml_log_level values from ggml.h (b12110).
+    public const GGML_LOG_LEVEL_NONE int32 = 0
+    public const GGML_LOG_LEVEL_DEBUG int32 = 1
+    public const GGML_LOG_LEVEL_INFO int32 = 2
+    public const GGML_LOG_LEVEL_WARN int32 = 3
+    public const GGML_LOG_LEVEL_ERROR int32 = 4
+    public const GGML_LOG_LEVEL_CONT int32 = 5
+
     private let syncLock object = Object()
     private var cachedHandle nint = IntPtr.Zero
+    private var cachedLibraryPath string = ""
     private var backendInitialized bool = false
+    private var nativeLogHookInstalled bool = false
     private var cachedGgmlHandle nint = IntPtr.Zero
     private var cachedGgmlBaseHandle nint = IntPtr.Zero
     private var nativeDir string = ""
+    private var loadedExtraBackends System.Collections.Generic.HashSet[string] =
+    System.Collections.Generic.HashSet[string](StringComparer.OrdinalIgnoreCase)
+    private var nativeLogCallbackDelegate LlamaLogCallback? = nil
+    private var nativeLogCallbackPtr nint = IntPtr.Zero
     private var resolverRegistered bool = RegisterResolver()
+
+    // True once libllama has been loaded into the current process.
+    public prop IsLoaded bool -> cachedHandle != IntPtr.Zero
+
+    // True while the native llama_log_set / ggml_log_set hook is installed.
+    internal prop IsNativeLogHookInstalled bool {
+        get {
+            lock syncLock {
+                return nativeLogHookInstalled
+            }
+        }
+    }
+
+    private func EnsureNativeLogCallbackRooted() nint {
+        if nativeLogCallbackPtr != IntPtr.Zero {
+            return nativeLogCallbackPtr
+        }
+        let cb LlamaLogCallback = (level int32, text nint, userData nint) ->
+        LlamaCppInterop.NativeLogCallbackHandler(level, text, userData)
+        nativeLogCallbackDelegate = cb
+        nativeLogCallbackPtr = Marshal.GetFunctionPointerForDelegate(cb)
+        return nativeLogCallbackPtr
+    }
+
+    private func NativeLogCallbackHandler(level int32, text nint, userData nint) {
+        try {
+            if text == IntPtr.Zero {
+                return
+            }
+            let message = Marshal.PtrToStringUTF8(text) ?? ""
+            if message.Length == 0 {
+                return
+            }
+            LlamaLogDispatcher.HandleNativeLog(level, message)
+        } catch (Exception) {
+            // Never allow managed exceptions to cross the C ABI boundary.
+
+        }
+    }
+
+    // Installs the process-lifetime native log callback on llama.cpp and ggml-base so native
+    // diagnostics route through LlamaLogDispatcher instead of writing to stderr.
+    public func InstallNativeLogHook() {
+        EnsureResolver()
+        lock syncLock {
+            if cachedHandle == IntPtr.Zero {
+                return
+            }
+            if nativeLogHookInstalled {
+                return
+            }
+            let cbPtr = EnsureNativeLogCallbackRooted()
+            try {
+                ggml_log_set(cbPtr, IntPtr.Zero)
+            } catch (DllNotFoundException) { } catch (EntryPointNotFoundException) { }
+            try {
+                llama_log_set(cbPtr, IntPtr.Zero)
+                nativeLogHookInstalled = true
+            } catch (DllNotFoundException) { } catch (EntryPointNotFoundException) { }
+        }
+    }
+
+    // Restores llama.cpp and ggml-base default stderr log callbacks when no logger or stderr
+    // suppression is active.
+    public func UninstallNativeLogHook() {
+        lock syncLock {
+            if cachedHandle == IntPtr.Zero || !nativeLogHookInstalled {
+                return
+            }
+            try {
+                llama_log_set(IntPtr.Zero, IntPtr.Zero)
+            } catch (DllNotFoundException) { } catch (EntryPointNotFoundException) { }
+            try {
+                ggml_log_set(IntPtr.Zero, IntPtr.Zero)
+            } catch (DllNotFoundException) { } catch (EntryPointNotFoundException) { }
+            nativeLogHookInstalled = false
+        }
+    }
 
     public func EnsureResolver() {
         if !resolverRegistered {
@@ -164,22 +264,73 @@ public shared class LlamaCppInterop {
         return true
     }
 
-    public func TryLoadLlamaLibrary() nint {
+    public func TryLoadLlamaLibrary(explicitConfiguration bool = false, explicitLibraryPath string? = nil) nint {
+        if explicitConfiguration {
+            if let libPath = explicitLibraryPath && libPath.Length > 0 {
+                if !Path.IsPathFullyQualified(libPath) {
+                    throw ArgumentException(
+                        "Explicit configuration requires an absolute NativeLibraryPath (got '$libPath').",
+                        "nativeLibraryPath"
+                    )
+                }
+                if !File.Exists(libPath) {
+                    return IntPtr.Zero
+                }
+            }
+        }
+
         if cachedHandle != IntPtr.Zero {
+            if explicitConfiguration {
+                if let libPath = explicitLibraryPath && libPath.Length > 0 {
+                    let fullRequested = Path.GetFullPath(libPath)
+                    if cachedLibraryPath.Length > 0 && !String.Equals(
+                        cachedLibraryPath,
+                        fullRequested,
+                        StringComparison.OrdinalIgnoreCase
+                    ) {
+                        return IntPtr.Zero
+                    }
+                }
+            }
             return cachedHandle
         }
 
         lock syncLock {
             if cachedHandle != IntPtr.Zero {
+                if explicitConfiguration {
+                    if let libPath = explicitLibraryPath && libPath.Length > 0 {
+                        let fullRequested = Path.GetFullPath(libPath)
+                        if cachedLibraryPath.Length > 0 && !String.Equals(
+                            cachedLibraryPath,
+                            fullRequested,
+                            StringComparison.OrdinalIgnoreCase
+                        ) {
+                            return IntPtr.Zero
+                        }
+                    }
+                }
                 return cachedHandle
             }
 
-            let envOverride = Environment.GetEnvironmentVariable("CIDER_LLAMA_LIB")
-            if let customLib = envOverride && customLib.Length > 0 {
-                if NativeLibrary.TryLoad(customLib, out let customHandle) && customHandle != IntPtr.Zero {
-                    cachedHandle = customHandle
-                    nativeDir = Path.GetDirectoryName(Path.GetFullPath(customLib)) ?? ""
+            if let explicitLib = explicitLibraryPath && explicitLib.Length > 0 {
+                if NativeLibrary.TryLoad(explicitLib, out let explicitHandle) && explicitHandle != IntPtr.Zero {
+                    cachedHandle = explicitHandle
+                    cachedLibraryPath = Path.GetFullPath(explicitLib)
+                    nativeDir = Path.GetDirectoryName(cachedLibraryPath) ?? ""
                     return cachedHandle
+                }
+                return IntPtr.Zero
+            }
+
+            if !explicitConfiguration {
+                let envOverride = Environment.GetEnvironmentVariable("CIDER_LLAMA_LIB")
+                if let customLib = envOverride && customLib.Length > 0 {
+                    if NativeLibrary.TryLoad(customLib, out let customHandle) && customHandle != IntPtr.Zero {
+                        cachedHandle = customHandle
+                        cachedLibraryPath = Path.GetFullPath(customLib)
+                        nativeDir = Path.GetDirectoryName(cachedLibraryPath) ?? ""
+                        return cachedHandle
+                    }
                 }
             }
 
@@ -204,6 +355,11 @@ public shared class LlamaCppInterop {
                     cachedHandle = h2
                     return cachedHandle
                 }
+            }
+
+            if explicitConfiguration {
+                // In explicit mode, never consult NUGET_PACKAGES, ~/.nuget/packages, or ambient system paths.
+                return IntPtr.Zero
             }
 
             // 3. Check restored Cider.Native.Runtime.<rid> package in ~/.nuget/packages
@@ -309,9 +465,14 @@ public shared class LlamaCppInterop {
     // Directory libllama was loaded from ("" when it came from a system search path).
     public prop NativeDirectory string -> nativeDir
 
-    // Registers dynamically loadable ggml backends (CPU, Metal, ...). Release builds of llama.cpp ship
-    // them as separate shared libraries, and model loading fails with "no backends are loaded" otherwise.
-    private func LoadGgmlBackends() {
+    // Registers dynamically loadable ggml backends (CPU, Metal, Vulkan, ...).
+    // In explicit mode, loads backends individually via ggml_backend_load(path) instead of
+    // ggml_backend_load_all_from_path so llama.cpp never calls getenv("GGML_BACKEND_PATH").
+    private func LoadGgmlBackends(explicitConfiguration bool) {
+        if explicitConfiguration {
+            LoadGgmlBackendsExplicit(nativeDir)
+            return
+        }
         try {
             if nativeDir.Length > 0 {
                 let dirPtr = Marshal.StringToCoTaskMemUTF8(nativeDir)
@@ -329,6 +490,151 @@ public shared class LlamaCppInterop {
         } catch (EntryPointNotFoundException) {
             // Older ggml builds without dynamic backend loading.
 
+        }
+    }
+
+    // Discovers the best compatible ggml backend shared library per backend family in dir, using
+    // ggml_backend_score() when multiple ISA variants exist (e.g. libggml-cpu-*.so). Never reads
+    // GGML_BACKEND_PATH.
+    internal func DiscoverBestBackendPaths(dir string)[]string {
+        let selected = System.Collections.Generic.List[string]()
+        if dir.Length == 0 || !Directory.Exists(dir) {
+            return selected.ToArray()
+        }
+
+        let families = []string{
+            "blas",
+            "zendnn",
+            "cann",
+            "cuda",
+            "hip",
+            "metal",
+            "rpc",
+            "sycl",
+            "vulkan",
+            "virtgpu",
+            "opencl",
+            "hexagon",
+            "musa",
+            "openvino",
+            "cpu"
+        }
+
+        let files = Directory.GetFiles(dir)
+        Array.Sort(files, StringComparer.OrdinalIgnoreCase)
+
+        for family in families {
+            let candidates = System.Collections.Generic.List[string]()
+            for fullPath in files {
+                let fileName = Path.GetFileName(fullPath)
+                if IsBackendModuleForFamily(fileName, family) {
+                    candidates.Add(fullPath)
+                }
+            }
+            if candidates.Count == 0 {
+                continue
+            }
+            if candidates.Count == 1 {
+                selected.Add(candidates[0])
+                continue
+            }
+
+            var bestPath string? = nil
+            var bestScore int32 = 0
+            for candidate in candidates {
+                let score = ProbeBackendScore(candidate)
+                if score > bestScore {
+                    bestScore = score
+                    bestPath = candidate
+                }
+            }
+            if let winner = bestPath {
+                selected.Add(winner)
+            }
+        }
+        return selected.ToArray()
+    }
+
+    internal func IsBackendModuleForFamily(fileName string, family string) bool {
+        let lower = fileName.ToLowerInvariant()
+        if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) {
+            return lower == "ggml-$family.dll" || (lower.StartsWith("ggml-$family-") && lower.EndsWith(".dll"))
+        }
+        if RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
+            return lower == "libggml-$family.dylib" ||
+                lower == "libggml-$family.0.dylib" ||
+                (lower.StartsWith("libggml-$family-") && lower.EndsWith(".dylib"))
+        }
+        return lower == "libggml-$family.so" ||
+            lower == "libggml-$family.so.0" ||
+            (lower.StartsWith("libggml-$family-") && lower.EndsWith(".so"))
+    }
+
+    private func ProbeBackendScore(modulePath string) int32 {
+        if !NativeLibrary.TryLoad(modulePath, out let handle) || handle == IntPtr.Zero {
+            return 0
+        }
+        try {
+            if NativeLibrary.TryGetExport(handle, "ggml_backend_score", out let scorePtr) && scorePtr != IntPtr.Zero {
+                let scoreFn = Marshal.GetDelegateForFunctionPointer[GgmlBackendScoreCallback](scorePtr)
+                return scoreFn()
+            }
+            return 1
+        } catch (Exception) {
+            return 0
+        } finally {
+            NativeLibrary.Free(handle)
+        }
+    }
+
+    private func LoadGgmlBackendsExplicit(dir string) {
+        let modulePaths = DiscoverBestBackendPaths(dir)
+        for path in modulePaths {
+            TryLoadSingleGgmlBackend(path)
+        }
+    }
+
+    private func LoadExtraGgmlBackends(extraBackendPaths[]?string) {
+        guard let paths = extraBackendPaths else {
+            return
+        }
+        for rawPath in paths {
+            if string.IsNullOrWhiteSpace(rawPath) {
+                throw ArgumentException("ExtraBackendPaths must not contain empty paths.", "extraBackendPaths")
+            }
+            if !Path.IsPathFullyQualified(rawPath) {
+                throw ArgumentException(
+                    "ExtraBackendPaths requires absolute file paths (got '$rawPath').",
+                    "extraBackendPaths"
+                )
+            }
+            if !File.Exists(rawPath) {
+                throw FileNotFoundException("Extra ggml backend module not found at '$rawPath'.", rawPath)
+            }
+            let fullPath = Path.GetFullPath(rawPath)
+            if !loadedExtraBackends.Add(fullPath) {
+                continue
+            }
+            let reg = TryLoadSingleGgmlBackend(fullPath)
+            if reg == IntPtr.Zero {
+                loadedExtraBackends.Remove(fullPath)
+                throw InvalidOperationException("ggml_backend_load failed for explicit backend module '$fullPath'.")
+            }
+        }
+    }
+
+    private func TryLoadSingleGgmlBackend(modulePath string) nint {
+        try {
+            let pathPtr = Marshal.StringToCoTaskMemUTF8(modulePath)
+            try {
+                return ggml_backend_load(pathPtr)
+            } finally {
+                Marshal.FreeCoTaskMem(pathPtr)
+            }
+        } catch (DllNotFoundException) {
+            return IntPtr.Zero
+        } catch (EntryPointNotFoundException) {
+            return IntPtr.Zero
         }
     }
 
@@ -394,6 +700,7 @@ public shared class LlamaCppInterop {
             let fullPath = Path.Combine(dir, libName)
             if File.Exists(fullPath) {
                 if NativeLibrary.TryLoad(fullPath, out let handle) && handle != IntPtr.Zero {
+                    cachedLibraryPath = Path.GetFullPath(fullPath)
                     nativeDir = dir
                     return handle
                 }
@@ -438,24 +745,66 @@ public shared class LlamaCppInterop {
     }
 
     // Safely checks whether libllama can be dynamically loaded on the current machine.
-    public func IsAvailable() bool {
+    public func IsAvailable(explicitConfiguration bool = false, explicitLibraryPath string? = nil) bool {
         EnsureResolver()
-        return TryLoadLlamaLibrary() != IntPtr.Zero
+        return TryLoadLlamaLibrary(explicitConfiguration, explicitLibraryPath) != IntPtr.Zero
     }
 
     // Ensures llama_backend_init() has been called once in the current process.
-    public func EnsureBackendInitialized() {
+    // Throws before any P/Invoke when libllama cannot be loaded (preventing the parameterless
+    // DllImportResolver from falling back to ambient CIDER_LLAMA_LIB / NuGet / system paths), and
+    // installs the native log callback BEFORE loading ggml backends or calling llama_backend_init
+    // whenever a logger is attached or explicit/stderr-suppressed mode is requested.
+    public func EnsureBackendInitialized(
+        explicitConfiguration bool = false,
+        explicitLibraryPath string? = nil,
+        extraBackendPaths[]?string = nil,
+        suppressStderr bool = false
+    ) {
         EnsureResolver()
-        if backendInitialized {
+        let handle = TryLoadLlamaLibrary(explicitConfiguration, explicitLibraryPath)
+        RequireLoadedHandle(handle, explicitConfiguration, explicitLibraryPath)
+        LlamaLogDispatcher.ReconcileNativeHook(suppressStderr || explicitConfiguration)
+        RunUnderSyncLockWithDeferredLogs(
+            () -> {
+                if !backendInitialized {
+                    LoadGgmlBackends(explicitConfiguration)
+                    llama_backend_init()
+                    backendInitialized = true
+                }
+                LoadExtraGgmlBackends(extraBackendPaths)
+            }
+        )
+    }
+
+    // Executes native init work under syncLock. Because LlamaLogDispatcher delivers all native log
+    // entries asynchronously on its dedicated background worker thread, no user callback ever runs
+    // under syncLock; FlushNativeLogs() drains queued init entries after syncLock is released.
+    internal func RunUnderSyncLockWithDeferredLogs(work() -> void) {
+        try {
+            lock syncLock {
+                work()
+            }
+        } finally {
+            LlamaLogDispatcher.FlushNativeLogs()
+        }
+    }
+
+    internal func RequireLoadedHandle(handle nint, explicitConfiguration bool, explicitLibraryPath string?) {
+        if handle != IntPtr.Zero {
             return
         }
-        lock syncLock {
-            if !backendInitialized {
-                LoadGgmlBackends()
-                llama_backend_init()
-                backendInitialized = true
+        if explicitConfiguration {
+            let target = if let p = explicitLibraryPath && p.Length > 0 {
+                " at explicit path '$p'"
+            } else {
+                " from bundled application runtime directories"
             }
+            throw DllNotFoundException(
+                "Explicit configuration failed to load libllama$target (ambient CIDER_LLAMA_LIB, NuGet cache, and system library search are disabled)."
+            )
         }
+        throw DllNotFoundException("libllama native library is not available on this machine")
     }
 
     // C bool returns are declared as uint8 (compare with 0): G# 0.5.698 does not emit
@@ -502,6 +851,12 @@ public shared class LlamaCppInterop {
 
     @DllImport("ggml-base", CallingConvention: CallingConvention.Cdecl)
     public func ggml_backend_reg_name(reg nint) nint;
+
+    @DllImport("ggml-base", CallingConvention: CallingConvention.Cdecl)
+    public func ggml_log_set(logCallback nint, userData nint);
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_log_set(logCallback nint, userData nint);
 
     // True when a loaded ggml backend exposes a GPU device (llama_supports_gpu_offload also counts RPC).
     public func HasGpuDevice() bool {

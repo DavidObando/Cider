@@ -15,7 +15,13 @@ public class ServerCliOptions {
     public var ServedModel string = "jev-1.13.0"
     public var BackendKind string = "ollama"
     public var OllamaUrl string = "http://127.0.0.1:11434"
+    public var UpstreamUrl string? = nil
     public var GgufOrModel string = ""
+    public var ExplicitConfig bool = false
+    public var ModelExplicitlySet bool = false
+    public var BackendExplicitlySet bool = false
+    public var OllamaUrlExplicitlySet bool = false
+    public var GgufExplicitlySet bool = false
     public var MaxInflight int32 = 8
     public var RequestTimeoutMs int32 = 0
     public var SelfTest bool = false
@@ -95,6 +101,11 @@ public class ServerCliOptions {
             return existing
         }
 
+        if ExplicitConfig {
+            // In explicit-config mode, never read ambient CIDER_API_KEY from the environment.
+            return nil
+        }
+
         let envRaw = if let lookup = envLookup {
             lookup("CIDER_API_KEY")
         } else {
@@ -156,6 +167,71 @@ public class ServerCliOptions {
         }
     }
 
+    // Builds LlamaDeviceOptions from parsed CLI options, propagating ExplicitConfig.
+    public func BuildLlamaDeviceOptions(logger ICiderLogger? = nil) LlamaDeviceOptions {
+        let deviceOptions = LlamaDeviceOptions()
+        deviceOptions.Backend = LlamaBackend
+        deviceOptions.Device = LlamaDevice
+        deviceOptions.GpuLayers = GpuLayers
+        deviceOptions.RequireGpu = RequireGpu
+        deviceOptions.ExplicitConfiguration = ExplicitConfig
+        deviceOptions.Logger = logger
+        return deviceOptions
+    }
+
+    // Enforces explicit-configuration invariants: no default backend, model, Ollama/upstream URL,
+    // or Ollama tag / relative GGUF path resolution, and no silent GPU-to-CPU fallback.
+    public func ValidateExplicitConfig() {
+        if !ExplicitConfig || ShowHelp {
+            return
+        }
+        if BackendExplicitlySet && !ServerCliOptions.IsKnownBackendKind(BackendKind) {
+            throw ArgumentException(
+                "Unknown --backend '$BackendKind' in --explicit-config mode; expected one of: llamacpp, managed, ollama, systemone, http, deterministic.",
+                "backend"
+            )
+        }
+        if !SelfTest && !ListDevices {
+            if !BackendExplicitlySet {
+                throw ArgumentException(
+                    "--explicit-config requires an explicit --backend (llamacpp, managed, ollama, systemone, http, or deterministic)."
+                )
+            }
+            if !ModelExplicitlySet || string.IsNullOrWhiteSpace(ServedModel) {
+                throw ArgumentException("--explicit-config requires an explicit non-empty --model.")
+            }
+            if BackendKind == "llamacpp" || BackendKind == "managed" {
+                if !GgufExplicitlySet || string.IsNullOrWhiteSpace(GgufOrModel) {
+                    throw ArgumentException(
+                        "--explicit-config with --backend $BackendKind requires an explicit absolute --gguf path."
+                    )
+                }
+                if !Path.IsPathFullyQualified(GgufOrModel) {
+                    throw ArgumentException(
+                        "--explicit-config requires an absolute --gguf file path; Ollama tags and relative paths are disabled (got '$GgufOrModel').",
+                        "gguf"
+                    )
+                }
+            } else if BackendKind == "ollama" {
+                if !OllamaUrlExplicitlySet || string.IsNullOrWhiteSpace(OllamaUrl) {
+                    throw ArgumentException(
+                        "--explicit-config with --backend ollama requires an explicit --ollama-url."
+                    )
+                }
+                OllamaRawBackend.ResolveConfiguredBaseUrl(OllamaUrl, true)
+            } else if BackendKind == "systemone" || BackendKind == "http" {
+                SystemOneHttpBackend.ResolveConfiguredEndpoint(UpstreamUrl, true)
+            }
+        }
+        if BackendKind == "llamacpp" && !SelfTest && !ListDevices {
+            let explicitCpu = (LlamaBackend == "cpu" && LlamaDevice == nil) ||
+                (GpuLayers == 0 && LlamaBackend == "auto" && LlamaDevice == nil)
+            if !explicitCpu {
+                RequireGpu = true
+            }
+        }
+    }
+
     // Rejects backend-incompatible flags cleanly before starting the server.
     public func ValidateForBackend(backend ILogitBackend) {
         let hasExplicitBudget = ContextSize > 0 || StateTruncation != StateTruncationPolicy.Reject
@@ -173,6 +249,15 @@ public class ServerCliOptions {
     }
 
     shared {
+        public func IsKnownBackendKind(backendKind string) bool {
+            return backendKind == "llamacpp" ||
+                backendKind == "managed" ||
+                backendKind == "ollama" ||
+                backendKind == "systemone" ||
+                backendKind == "http" ||
+                backendKind == "deterministic"
+        }
+
         public func Parse(args[]string) ServerCliOptions {
             let opts = ServerCliOptions()
             var i = 0
@@ -191,16 +276,29 @@ public class ServerCliOptions {
                     i = i + 2
                 } else if arg == "--model" && i + 1 < args.Length {
                     opts.ServedModel = args[i + 1]
+                    opts.ModelExplicitlySet = true
                     i = i + 2
                 } else if arg == "--backend" && i + 1 < args.Length {
                     opts.BackendKind = args[i + 1].Trim().ToLowerInvariant()
+                    opts.BackendExplicitlySet = true
                     i = i + 2
                 } else if arg == "--ollama-url" && i + 1 < args.Length {
                     opts.OllamaUrl = args[i + 1]
+                    opts.OllamaUrlExplicitlySet = true
+                    i = i + 2
+                } else if arg == "--upstream-url" {
+                    if i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]) {
+                        throw ArgumentException("Missing or empty value for --upstream-url", "upstreamUrl")
+                    }
+                    opts.UpstreamUrl = args[i + 1].Trim()
                     i = i + 2
                 } else if arg == "--gguf" && i + 1 < args.Length {
                     opts.GgufOrModel = args[i + 1]
+                    opts.GgufExplicitlySet = true
                     i = i + 2
+                } else if arg == "--explicit-config" {
+                    opts.ExplicitConfig = true
+                    i = i + 1
                 } else if arg == "--max-inflight" && i + 1 < args.Length {
                     if Int32.TryParse(args[i + 1], out let parsedInflight) && parsedInflight > 0 {
                         opts.MaxInflight = parsedInflight
@@ -416,6 +514,7 @@ public class ServerCliOptions {
                 )
             }
 
+            opts.ValidateExplicitConfig()
             return opts
         }
 
@@ -426,9 +525,13 @@ Server options:
   --socket PATH                    Listen on a user-only Unix domain socket (Linux/macOS, 0600) or
                                    current-user Windows named pipe instead of TCP loopback
   --model NAME                     Served model identifier (default: jev-1.13.0)
-  --backend KIND                   Backend: ollama | llamacpp | managed | deterministic (default: ollama)
+  --backend KIND                   Backend: ollama | llamacpp | managed | systemone | deterministic (default: ollama)
   --ollama-url URL                 Ollama base URL (default: http://127.0.0.1:11434)
+  --upstream-url URL               Upstream /v1/systemone URL when --backend systemone
   --gguf PATH_OR_TAG               GGUF file path or Ollama model tag for llamacpp/managed
+  --explicit-config                Disable all ambient env vars (CIDER_API_KEY, CIDER_LLAMA_*, GGML_BACKEND_PATH,
+                                   OLLAMA_MODELS), require explicit absolute --gguf or --ollama-url/--upstream-url,
+                                   require explicit --backend and --model, and disable silent GPU-to-CPU fallback
   --max-inflight N                 Maximum concurrent HTTP requests (default: 8)
   --request-timeout-ms N           Default per-request timeout in ms (default: 0, disabled)
   --api-key-file PATH              Read Bearer API key from a file (trims trailing CR/LF)

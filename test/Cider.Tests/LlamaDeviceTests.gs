@@ -8,6 +8,7 @@ import Xunit
 
 // Device discovery and selection. Needs libllama (bundled through the Cider.Server reference) but
 // no model and no GPU.
+@Collection("LlamaRuntimeProcessState")
 public class LlamaDeviceSelectionTests {
     @Fact
     public func Runtime_RegistersACpuDevice() {

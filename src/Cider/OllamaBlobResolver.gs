@@ -8,7 +8,6 @@ import System.Text.Json
 // Resolves local Ollama model names (e.g. "qwen3.8:27b", "qwen3:0.6b") directly to their
 // on-disk GGUF blob files under ~/.ollama/models/blobs/ without requiring the Ollama daemon.
 public shared class OllamaBlobResolver {
-
     // Repo parts may contain a namespace separator ("namespace/model"); each segment must be safe.
     private func IsSafeRepoPart(repoPart string) bool {
         if repoPart.Length == 0 || repoPart.Length > 256 {
@@ -19,7 +18,12 @@ public shared class OllamaBlobResolver {
                 return false
             }
             for ch in segment {
-                let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-'
+                let ok = (ch >= 'a' && ch <= 'z') ||
+                    (ch >= 'A' && ch <= 'Z') ||
+                    (ch >= '0' && ch <= '9') ||
+                    ch == '.' ||
+                    ch == '_' ||
+                    ch == '-'
                 if !ok {
                     return false
                 }
@@ -33,7 +37,12 @@ public shared class OllamaBlobResolver {
             return false
         }
         for ch in tag {
-            let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-'
+            let ok = (ch >= 'a' && ch <= 'z') ||
+                (ch >= 'A' && ch <= 'Z') ||
+                (ch >= '0' && ch <= '9') ||
+                ch == '.' ||
+                ch == '_' ||
+                ch == '-'
             if !ok {
                 return false
             }
@@ -48,6 +57,42 @@ public shared class OllamaBlobResolver {
         }
         let home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
         return Path.Combine(home, ".ollama", "models")
+    }
+
+    // Resolves ONLY an explicit, fully-qualified existing file path without reading OLLAMA_MODELS
+    // or probing ~/.ollama/models manifests. Rejects Ollama tags (e.g. "qwen3:0.6b") and relative paths.
+    public func TryResolveExplicitGgufPath(path string) string? {
+        if string.IsNullOrWhiteSpace(path) {
+            return nil
+        }
+        if !Path.IsPathFullyQualified(path) {
+            return nil
+        }
+        if !File.Exists(path) {
+            return nil
+        }
+        return Path.GetFullPath(path)
+    }
+
+    // Validates and resolves an explicit absolute GGUF file path, throwing a descriptive exception on
+    // empty values, relative paths, Ollama tags, or missing files without touching ~/.ollama/models.
+    public func ResolveExplicitGgufPath(path string) string {
+        if string.IsNullOrWhiteSpace(path) {
+            throw ArgumentException(
+                "Explicit configuration requires a non-empty absolute path to a GGUF file.",
+                "modelOrPath"
+            )
+        }
+        if !Path.IsPathFullyQualified(path) {
+            throw ArgumentException(
+                "Explicit configuration requires an absolute GGUF file path; Ollama tag and relative path resolution are disabled (got '$path').",
+                "modelOrPath"
+            )
+        }
+        if !File.Exists(path) {
+            throw FileNotFoundException("GGUF file not found at explicit path '$path'.", path)
+        }
+        return Path.GetFullPath(path)
     }
 
     // Resolves either a direct .gguf file path or an Ollama model tag to an existing GGUF file path,
@@ -70,8 +115,8 @@ public shared class OllamaBlobResolver {
         var tagPart = "latest"
         let colonIdx = modelOrPath.IndexOf(':')
         if colonIdx >= 0 {
-            repoPart = modelOrPath[..colonIdx]
-            tagPart = modelOrPath[(colonIdx + 1)..]
+            repoPart = modelOrPath[.. colonIdx]
+            tagPart = modelOrPath[(colonIdx + 1) ..]
             if tagPart.Length == 0 {
                 tagPart = "latest"
             }
@@ -104,12 +149,11 @@ public shared class OllamaBlobResolver {
         return nil
     }
 
-
     private func IsValidSha256Digest(digest string) bool {
         if !digest.StartsWith("sha256:") {
             return false
         }
-        let hex = digest[7..]
+        let hex = digest[7 ..]
         if hex.Length != 64 {
             return false
         }

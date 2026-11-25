@@ -42,12 +42,24 @@ func Main(args[]string) {
     }
 
     if opts.ListDevices || (opts.SelfTest && opts.BackendKind == "llamacpp") {
-        if !LlamaCppInterop.IsAvailable() {
-            Console.Error.WriteLine("libllama native library is not available on this machine")
-            Environment.ExitCode = 1
-            return
+        if opts.ExplicitConfig {
+            try {
+                // Keeps persistent native stderr suppression active across Describe(), Devices(),
+                // RegisteredBackends(), and BackendLoadErrors().
+                LlamaRuntime.Initialize(explicitConfiguration: true)
+            } catch (Exception) {
+                Console.Error.WriteLine("libllama native library is not available on this machine")
+                Environment.ExitCode = 1
+                return
+            }
+        } else {
+            if !LlamaCppInterop.IsAvailable() {
+                Console.Error.WriteLine("libllama native library is not available on this machine")
+                Environment.ExitCode = 1
+                return
+            }
+            LlamaCppInterop.EnsureBackendInitialized()
         }
-        LlamaCppInterop.EnsureBackendInitialized()
         Console.Write(LlamaRuntime.Describe())
         var cpuDevice = false
         for d in LlamaRuntime.Devices() {
@@ -65,11 +77,7 @@ func Main(args[]string) {
         }
     }
 
-    let deviceOptions = LlamaDeviceOptions()
-    deviceOptions.Backend = opts.LlamaBackend
-    deviceOptions.Device = opts.LlamaDevice
-    deviceOptions.GpuLayers = opts.GpuLayers
-    deviceOptions.RequireGpu = opts.RequireGpu
+    let deviceOptions = opts.BuildLlamaDeviceOptions()
 
     let targetModel = if opts.GgufOrModel.Length > 0 {
         opts.GgufOrModel
@@ -91,7 +99,8 @@ func Main(args[]string) {
             enableCrossRequestPrefixCache: opts.EnablePrefixCache,
             maxConcurrency: opts.ContextPoolSize,
             threads: opts.Threads,
-            threadsBatch: opts.ThreadsBatch
+            threadsBatch: opts.ThreadsBatch,
+            explicitConfiguration: opts.ExplicitConfig
         )
         opts.ApplyToBackend(llama)
         llamaCpp = llama
@@ -105,9 +114,19 @@ func Main(args[]string) {
     } else if let llama = llamaCpp {
         llama
     } else if opts.BackendKind == "managed" {
-        Qwen3ManagedBackend.FromModelOrPath(targetModel, allowEmbeddingFastPath: true)
+        Qwen3ManagedBackend.FromModelOrPath(
+            targetModel,
+            allowEmbeddingFastPath: true,
+            explicitConfiguration: opts.ExplicitConfig
+        )
+    } else if opts.BackendKind == "systemone" || opts.BackendKind == "http" {
+        SystemOneHttpBackend(
+            endpointUrl: opts.UpstreamUrl,
+            explicitConfiguration: opts.ExplicitConfig,
+            defaultModel: opts.ServedModel
+        )
     } else {
-        OllamaRawBackend(opts.OllamaUrl)
+        OllamaRawBackend(opts.OllamaUrl, explicitConfiguration: opts.ExplicitConfig)
     }
 
     try {
@@ -118,7 +137,7 @@ func Main(args[]string) {
         return
     }
 
-    let client = DecisionClient(backend, opts.ServedModel)
+    let client = DecisionClient(backend, opts.ServedModel, opts.ExplicitConfig)
     opts.ApplyToDecisionOptions(client.DefaultOptions)
     using let server = SystemOneServer(client, opts.ServedModel)
     server.EnforceModelId = opts.EnforceModelId

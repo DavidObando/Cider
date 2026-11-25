@@ -157,7 +157,16 @@ public class DecisionOptions {
 
 // A complete System One decision request.
 public class DecisionRequest {
-    public var Model string = "jev-latest"
+    private var model string = "jev-latest"
+    internal var HasExplicitModel bool = false
+
+    public prop Model string {
+        get -> model
+        set {
+            model = value
+            HasExplicitModel = !string.IsNullOrWhiteSpace(value)
+        }
+    }
     public var State StateValue = StateValue.FromText("")
     public var Questions[]NamedQuestion = []NamedQuestion{}
     public var Options DecisionOptions = DecisionOptions()
