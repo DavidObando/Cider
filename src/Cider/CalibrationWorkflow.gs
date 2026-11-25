@@ -78,6 +78,9 @@ public class CalibrationExample {
 
 // Options controlling calibration fitting, parameter estimation, and selective-accuracy threshold selection.
 public class CalibrationFitOptions {
+    // Lower temperature floor enforced by DecisionMath.FitTemperature / FitPlattScaling and permuted fitters.
+    public const MinAllowedTemperature float64 = 1e-4
+
     public var TargetSelectiveAccuracy float64 = 0.90
     public var MinSelectiveCoverage float64 = 0.0
     public var FitLabelBiases bool = false
@@ -119,11 +122,11 @@ public class CalibrationFitOptions {
         if Permutations < 1 || Permutations > 255 {
             throw ArgumentOutOfRangeException("Permutations", Permutations, "Permutations must be in [1, 255].")
         }
-        if !CalibrationProfile.IsValidTemperature(MinTemperature) {
+        if !CalibrationProfile.IsValidTemperature(MinTemperature) || MinTemperature < MinAllowedTemperature {
             throw ArgumentOutOfRangeException(
                 "MinTemperature",
                 MinTemperature,
-                "MinTemperature must be finite and strictly positive."
+                "MinTemperature must be finite and >= $MinAllowedTemperature."
             )
         }
         if !CalibrationProfile.IsValidTemperature(MaxTemperature) || MaxTemperature < MinTemperature {

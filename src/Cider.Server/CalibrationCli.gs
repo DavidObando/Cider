@@ -322,12 +322,13 @@ public class CalibrationCliOptions {
                 } else if arg == "--min-temperature" {
                     let rawT = RequireValue(args, i, arg)
                     if !Double.TryParse(rawT, NumberStyles.Float, CultureInfo.InvariantCulture, out let parsedT) ||
-                        !CalibrationProfile
-                        .IsValidTemperature(parsedT) {
+                        !CalibrationProfile.IsValidTemperature(parsedT) ||
+                        parsedT < CalibrationFitOptions
+                        .MinAllowedTemperature {
                         throw ArgumentOutOfRangeException(
                             "minTemperature",
                             rawT,
-                            "--min-temperature must be a finite positive number (got '$rawT')."
+                            "--min-temperature must be a finite number >= ${CalibrationFitOptions.MinAllowedTemperature} (got '$rawT')."
                         )
                     }
                     opts.MinTemperature = parsedT
@@ -681,9 +682,11 @@ public shared class CalibrationDatasetLoader {
                             prop.Value.GetString()
                         } else if prop.Value.ValueKind == JsonValueKind.Null {
                             nil
+                        } else if prop.Value.ValueKind == JsonValueKind.Object {
+                            CanonicalJson.CanonicalizeJsonText(prop.Value.GetRawText())
                         } else {
                             throw FormatException(
-                                "Line $lineNumber: Choice criteria description for '${prop.Name}' must be a string."
+                                "Line $lineNumber: Choice criteria description for '${prop.Name}' must be a string, object, or null."
                             )
                         }
                         optionsList.Add(ChoiceOption(prop.Name, desc))
@@ -706,9 +709,16 @@ public shared class CalibrationDatasetLoader {
                         kElem.ValueKind == JsonValueKind
                         .String {
                         var desc string? = nil
-                        if item.TryGetProperty("description", out let dElem) &&
-                            dElem.ValueKind == JsonValueKind.String {
-                            desc = dElem.GetString()
+                        if item.TryGetProperty("description", out let dElem) && dElem.ValueKind != JsonValueKind.Null {
+                            if dElem.ValueKind == JsonValueKind.String {
+                                desc = dElem.GetString()
+                            } else if dElem.ValueKind == JsonValueKind.Object {
+                                desc = CanonicalJson.CanonicalizeJsonText(dElem.GetRawText())
+                            } else {
+                                throw FormatException(
+                                    "Line $lineNumber: Choice option 'description' must be a string, object, or null."
+                                )
+                            }
                         }
                         optionsList.Add(ChoiceOption(kElem.GetString() ?? "", desc))
                     } else {
@@ -891,7 +901,7 @@ public shared class CalibrationCli {
                 "0.000"
             }
             let threshStr = if let t = e.SuggestedConfidenceThreshold {
-                let tFmt = t.ToString("F3", inv)
+                let tFmt = t.ToString("G17", inv)
                 let covFmt = (m.SelectiveCoverage * 100.0).ToString("F1", inv)
                 let accFmt = (m.AchievedSelectiveAccuracy * 100.0).ToString("F1", inv)
                 "$tFmt ($covFmt% / $accFmt%)"

@@ -1075,4 +1075,70 @@ public class CalibrationWorkflowTests {
             () -> CalibrationWorkflow.FitAsync(asyncClient, examples, CalibrationFitOptions(), asyncCts.Token)
         )
     }
+
+    @Fact
+    public func CalibrationDatasetLoader_CanonicalizesObjectChoiceDescriptions_MatchingSystemOneServer() {
+        let jsonl = `{"question_id":"dept","state":"Invoice issue","question":{"type":"choice","instructions":"Route","criteria":{"billing":{"z":1,"a":"refund"},"tech":{"b":true,"a":2}}},"label":"billing"}`
+        let examples = CalibrationDatasetLoader.ParseJsonl(jsonl)
+        Assert.Equal(1, examples.Length)
+        let choices = examples[0].Question.Choices
+        Assert.Equal(2, choices.Length)
+        Assert.Equal("{\"a\":\"refund\",\"z\":1}", choices[0].Description)
+        Assert.Equal("{\"a\":2,\"b\":true}", choices[1].Description)
+
+        // Verify byte-for-byte parity with SystemOneServer.TryParseDecisionRequest
+        let serverReqJson = `{"model":"m","state":"Invoice issue","questions":{"dept":{"type":"choice","instructions":"Route","criteria":{"billing":{"z":1,"a":"refund"},"tech":{"b":true,"a":2}}}}}`
+        let (status, _, parsedReq) = SystemOneServer.TryParseDecisionRequest(serverReqJson)
+        Assert.Equal(200, status)
+        let serverChoices = parsedReq!!.Questions[0].Definition.Choices
+        Assert.Equal(serverChoices[0].Description, choices[0].Description)
+        Assert.Equal(serverChoices[1].Description, choices[1].Description)
+    }
+
+    @Fact
+    public func CalibrationCli_FormatMetricsReport_PreservesRoundTripThresholdPrecision() {
+        let preciseThreshold = 0.8451234567890123
+        let profile = CalibrationProfile()
+        profile.ModelHash = HashA
+        profile.ModelId = "prec-v1"
+        profile.PromptLayout = "chatml"
+        profile.PromptPolicy = PromptPolicy.StateFirstV1
+
+        let entry = CalibrationEntry()
+        entry.QuestionId = "q1"
+        entry.QuestionType = QuestionKind.Choice
+        entry.Temperature = 1.5
+        entry.SuggestedConfidenceThreshold = preciseThreshold
+        entry.Metrics.SampleCount = 10
+        entry.Metrics.SelectiveCoverage = 0.8
+        entry.Metrics.AchievedSelectiveAccuracy = 0.95
+        profile.SetEntry(entry)
+
+        let report = CalibrationCli.FormatMetricsReport(profile, "cal.json")
+        let expectedG17 = preciseThreshold.ToString("G17", System.Globalization.CultureInfo.InvariantCulture)
+        Assert.Contains(expectedG17, report)
+        Assert.Equal(preciseThreshold, Double.Parse(expectedG17, System.Globalization.CultureInfo.InvariantCulture))
+    }
+
+    @Fact
+    public func CalibrationFitOptions_RejectsMinTemperatureBelowFitterFloorBeforeEvaluation() {
+        var evaluated = false
+        let backend = DeterministicLogitBackend()
+        backend.ModelHash = HashA
+        backend.LogitProvider = (_, _) -> {
+            evaluated = true
+            return map[string, float64]{"a": 1.0, "b": 0.0}
+        }
+        let client = DecisionClient(backend, "floor-test")
+        let q = Question.ChoiceFromKeys("Pick", "a", "b")
+        let examples = []CalibrationExample{CalibrationExample.Choice("q1", "s", q, "a")}
+
+        let opts = CalibrationFitOptions()
+        opts.MinTemperature = 1e-5
+        opts.MaxTemperature = 2e-5
+
+        Assert.Throws[ArgumentOutOfRangeException](() -> opts.Validate())
+        Assert.Throws[ArgumentOutOfRangeException](() -> CalibrationWorkflow.Fit(client, examples, opts))
+        Assert.False(evaluated, "Expected validation to reject MinTemperature < 1e-4 before evaluating any examples.")
+    }
 }
