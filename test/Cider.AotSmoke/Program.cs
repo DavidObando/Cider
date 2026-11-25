@@ -153,6 +153,22 @@ Console.WriteLine($"canonical_json={canonical}");
 Console.WriteLine($"brier={brier.ToString("F6", culture)}");
 Console.WriteLine($"layouts=detected:{detectedLlama?.Name},gemma:{gemmaLayout.Name},add_special:{llamaPlan.AddSpecialPrefixTokens},label_ids:{validatedIds[0]}:{validatedIds[1]}");
 
+// Embeddings API (DeterministicLogitBackend + EmbeddingMath + provenance)
+var embOpts = new EmbeddingOptions { Pooling = EmbeddingPooling.Mean, Normalize = true };
+var embSync = backend.Embed(["duplicate invoice refund request", "invoice billing refund", "gardening tips for tomatoes"], embOpts);
+var embAsync = await backend.EmbedAsync(["duplicate invoice refund request"], embOpts, CancellationToken.None);
+var embSimRelated = EmbeddingMath.CosineSimilarity(embSync.Embeddings[0], embSync.Embeddings[1]);
+var embSimUnrelated = EmbeddingMath.CosineSimilarity(embSync.Embeddings[0], embSync.Embeddings[2]);
+var embNorm = EmbeddingMath.L2Norm(embSync.Embeddings[0]);
+var embZeroNorm = EmbeddingMath.L2Normalize([0.0f, 0.0f, 0.0f]);
+if (embSync.Dimensions != 64 || embSync.Embeddings.Length != 3 || embAsync.Embeddings.Length != 1 ||
+    Math.Abs(embNorm - 1.0) > 1e-5 || embZeroNorm.Any(float.IsNaN) ||
+    embSync.Provenance.Pooling != EmbeddingPooling.Mean || !embSync.Provenance.Normalized)
+{
+    throw new InvalidOperationException("Embedding API smoke check failed.");
+}
+Console.WriteLine($"embeddings.dims={embSync.Dimensions} pooling={embSync.Provenance.Pooling} norm={embNorm.ToString("F6", culture)} sim_rel={embSimRelated.ToString("F6", culture)} sim_unrel={embSimUnrelated.ToString("F6", culture)}");
+
 // 2. Cider.Native: SelectiveLmHead + synthetic GGUF v3 parser
 float[] hidden = [1.0f, -0.5f, 2.0f, 0.25f];
 float[] normWeight = [1.0f, 1.0f, 1.0f, 1.0f];
@@ -254,6 +270,9 @@ if (!string.IsNullOrWhiteSpace(ggufPath))
     Console.WriteLine($"gguf_decision.department={nativeDept.SelectedChoice} conf={nativeDept.Confidence.ToString("F6", culture)}");
     Console.WriteLine($"gguf_decision.urgency={nativeUrg.ScoreValue.ToString("F6", culture)} conf={nativeUrg.Confidence.ToString("F6", culture)}");
     Console.WriteLine($"gguf_decision.refund={nativeRef.NoulValue.ToString("F6", culture)}");
+
+    var nativeEmb = llamaBackend.Embed(["duplicate invoice charge refund", "gardening soil tomatoes"]);
+    Console.WriteLine($"gguf_embeddings.dims={nativeEmb.Dimensions} pooling={nativeEmb.Provenance.Pooling} hash_len={nativeEmb.Provenance.ModelHash.Length}");
 }
 
 return 0;

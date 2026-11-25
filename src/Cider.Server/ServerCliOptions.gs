@@ -18,6 +18,9 @@ public class ServerCliOptions {
     public var OllamaUrl string = "http://127.0.0.1:11434"
     public var UpstreamUrl string? = nil
     public var GgufOrModel string = ""
+    public var EmbeddingGguf string? = nil
+    public var EmbeddingModel string? = nil
+    public var EmbeddingContextSize int32 = 0
     public var ExplicitConfig bool = false
     public var ModelExplicitlySet bool = false
     public var BackendExplicitlySet bool = false
@@ -238,7 +241,15 @@ public class ServerCliOptions {
                 )
             }
         }
-        if BackendKind == "llamacpp" && !SelfTest && !ListDevices {
+        if let embPath = EmbeddingGguf {
+            if !Path.IsPathFullyQualified(embPath) {
+                throw ArgumentException(
+                    "--explicit-config requires an absolute --embedding-gguf file path; Ollama tags and relative paths are disabled (got '$embPath').",
+                    "embeddingGguf"
+                )
+            }
+        }
+        if (BackendKind == "llamacpp" || EmbeddingGguf != nil) && !SelfTest && !ListDevices {
             let explicitCpu = (LlamaBackend == "cpu" && LlamaDevice == nil) ||
                 (GpuLayers == 0 && LlamaBackend == "auto" && LlamaDevice == nil)
             if !explicitCpu {
@@ -255,15 +266,28 @@ public class ServerCliOptions {
                 "Backend '${backend.Name()}' does not support --context-size or --state-truncation (requires an ITokenCountingBackend such as llamacpp, managed, or deterministic)"
             )
         }
-        let hasExplicitThreads = Threads > 0 || ThreadsBatch > 0
-        if hasExplicitThreads && !(backend is LlamaCppBackend) && !(SelfTest && BackendKind == "llamacpp") {
+        if EmbeddingContextSize > 0 && EmbeddingGguf == nil {
             throw NotSupportedException(
-                "Backend '${backend.Name()}' does not support --threads or --threads-batch (requires --backend llamacpp)"
+                "--embedding-context-size requires --embedding-gguf to configure a dedicated embedding model"
             )
         }
-        if LlamaBackendPaths.Count > 0 && !(backend is LlamaCppBackend) && !(SelfTest && BackendKind == "llamacpp") {
+        if EmbeddingModel != nil && EmbeddingGguf == nil {
             throw NotSupportedException(
-                "Backend '${backend.Name()}' does not support --llama-backend-path (requires --backend llamacpp)"
+                "--embedding-model requires --embedding-gguf to configure a dedicated embedding model"
+            )
+        }
+        let usesNativeLlama = (backend is LlamaCppBackend) ||
+            (SelfTest && BackendKind == "llamacpp") ||
+            EmbeddingGguf != nil
+        let hasExplicitThreads = Threads > 0 || ThreadsBatch > 0
+        if hasExplicitThreads && !usesNativeLlama {
+            throw NotSupportedException(
+                "Backend '${backend.Name()}' does not support --threads or --threads-batch (requires --backend llamacpp or --embedding-gguf)"
+            )
+        }
+        if LlamaBackendPaths.Count > 0 && !usesNativeLlama {
+            throw NotSupportedException(
+                "Backend '${backend.Name()}' does not support --llama-backend-path (requires --backend llamacpp or --embedding-gguf)"
             )
         }
     }
@@ -315,6 +339,41 @@ public class ServerCliOptions {
                 } else if arg == "--gguf" && i + 1 < args.Length {
                     opts.GgufOrModel = args[i + 1]
                     opts.GgufExplicitlySet = true
+                    i = i + 2
+                } else if arg == "--embedding-gguf" {
+                    if i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]) {
+                        throw ArgumentException("Missing or empty value for --embedding-gguf", "embeddingGguf")
+                    }
+                    opts.EmbeddingGguf = args[i + 1].Trim()
+                    i = i + 2
+                } else if arg == "--embedding-model" {
+                    if i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]) {
+                        throw ArgumentException("Missing or empty value for --embedding-model", "embeddingModel")
+                    }
+                    opts.EmbeddingModel = args[i + 1].Trim()
+                    i = i + 2
+                } else if arg == "--embedding-context-size" {
+                    if i + 1 >= args.Length {
+                        throw ArgumentOutOfRangeException(
+                            "embeddingContextSize",
+                            "Missing value for --embedding-context-size; expected an integer >= 1"
+                        )
+                    }
+                    let rawEmbCtx = args[i + 1]
+                    if !Int32.TryParse(
+                        rawEmbCtx,
+                        NumberStyles.Integer,
+                        CultureInfo.InvariantCulture,
+                        out let parsedEmbCtx
+                    ) ||
+                        parsedEmbCtx < 1 {
+                        throw ArgumentOutOfRangeException(
+                            "embeddingContextSize",
+                            rawEmbCtx,
+                            "--embedding-context-size must be an integer >= 1 (got '$rawEmbCtx')"
+                        )
+                    }
+                    opts.EmbeddingContextSize = parsedEmbCtx
                     i = i + 2
                 } else if arg == "--explicit-config" {
                     opts.ExplicitConfig = true
@@ -572,6 +631,11 @@ Server options:
   --ollama-url URL                 Ollama base URL (default: http://127.0.0.1:11434)
   --upstream-url URL               Upstream /v1/systemone URL when --backend systemone
   --gguf PATH_OR_TAG               GGUF file path or Ollama model tag for llamacpp/managed
+  --embedding-gguf PATH_OR_TAG     Optional dedicated GGUF path or Ollama tag for POST /v1/embeddings
+                                   (when omitted, /v1/embeddings uses the active backend if supported)
+  --embedding-model NAME           Optional served model ID for POST /v1/embeddings when --embedding-gguf is set
+                                   (defaults to --model; advertised in GET /v1/models when distinct)
+  --embedding-context-size N       Context window in tokens for --embedding-gguf (default: --context-size or 2048)
   --explicit-config                Disable all ambient env vars (CIDER_API_KEY, CIDER_LLAMA_*, GGML_BACKEND_PATH,
                                    OLLAMA_MODELS), require explicit absolute --gguf or --ollama-url/--upstream-url,
                                    require explicit --backend and --model, and disable silent GPU-to-CPU fallback

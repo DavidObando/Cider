@@ -144,9 +144,37 @@ func Main(args[]string) {
         return
     }
 
+    var dedicatedEmbedder LlamaEmbedder? = nil
+    if !opts.SelfTest {
+        if let embGguf = opts.EmbeddingGguf {
+            let embNCtx = if opts.EmbeddingContextSize > 0 {
+                uint32(opts.EmbeddingContextSize)
+            } else if opts.ContextSize > 0 {
+                uint32(opts.ContextSize)
+            } else {
+                2048U
+            }
+            dedicatedEmbedder = LlamaEmbedder(
+                embGguf,
+                nGpuLayers: opts.GpuLayers,
+                nCtx: embNCtx,
+                device: deviceOptions,
+                threads: opts.Threads,
+                threadsBatch: opts.ThreadsBatch,
+                explicitConfiguration: opts.ExplicitConfig
+            )
+        }
+    }
+
     let client = DecisionClient(backend, opts.ServedModel, opts.ExplicitConfig)
     opts.ApplyToDecisionOptions(client.DefaultOptions)
     using let server = SystemOneServer(client, opts.ServedModel)
+    if let embedder = dedicatedEmbedder {
+        server.EmbeddingBackend = embedder
+        if let embModel = opts.EmbeddingModel && embModel.Length > 0 {
+            server.EmbeddingModelId = embModel
+        }
+    }
     server.EnforceModelId = opts.EnforceModelId
     server.ApiKey = opts.ApiKey
     server.MaxInflight = opts.MaxInflight
@@ -154,65 +182,73 @@ func Main(args[]string) {
         server.DefaultRequestTimeout = TimeSpan.FromMilliseconds(float64(opts.RequestTimeoutMs))
     }
 
-    if opts.SelfTest {
-        let sampleRequest = `{"model":"` +
-            opts.ServedModel +
-            `","state":"Customer charged twice on invoice #912 and requests immediate refund.","questions":{"dept":{"type":"choice","instructions":"Route the ticket to the right department.","criteria":{"billing":"Invoices, charges, and refunds","tech":"Outages and bugs"}},"urg":{"type":"score","instructions":"Rate ticket urgency.","criteria":["Low","Med","High"]},"refund":{"type":"noul","instructions":"Is the customer requesting a refund?","criteria":{"true":"Customer asks for a refund","false":"No refund requested"}}}}`
-        var authHeader string? = nil
-        if let key = opts.ApiKey && key.Length > 0 {
-            authHeader = "Bearer " + key
-        }
-        let (status, _, body) = server.HandleRawRequest("POST", "/v1/systemone", authHeader, sampleRequest)
-        Console.WriteLine(body)
-        if status != 200 {
-            Environment.ExitCode = 1
-        }
-        return
-    }
-
-    if let llama = llamaCpp {
-        let effectiveLayout = client.DefaultOptions.Layout?.Name ?? llama.DetectedPromptLayout?.Name ?? "chatml"
-        Console.WriteLine("llama.cpp placement: ${llama.DescribeDiagnostics()} (layout: $effectiveLayout)")
-    }
-
     try {
-        if let sockPath = opts.SocketPath {
-            let bound = server.StartSocket(sockPath)
-            let scheme = if OperatingSystem.IsWindows() {
-                "pipe"
-            } else {
-                "unix"
+        if opts.SelfTest {
+            let sampleRequest = `{"model":"` +
+                opts.ServedModel +
+                `","state":"Customer charged twice on invoice #912 and requests immediate refund.","questions":{"dept":{"type":"choice","instructions":"Route the ticket to the right department.","criteria":{"billing":"Invoices, charges, and refunds","tech":"Outages and bugs"}},"urg":{"type":"score","instructions":"Rate ticket urgency.","criteria":["Low","Med","High"]},"refund":{"type":"noul","instructions":"Is the customer requesting a refund?","criteria":{"true":"Customer asks for a refund","false":"No refund requested"}}}}`
+            var authHeader string? = nil
+            if let key = opts.ApiKey && key.Length > 0 {
+                authHeader = "Bearer " + key
             }
-            Console.WriteLine(
-                "Cider System One Server listening on ${scheme}://$bound (model: ${opts.ServedModel}, backend: ${backend.Name()})"
-            )
-        } else {
-            let actualPort = server.Start(opts.Port)
-            Console.WriteLine(
-                "Cider System One Server listening on http://127.0.0.1:$actualPort (model: ${opts.ServedModel}, backend: ${backend.Name()})"
-            )
+            let (status, _, body) = server.HandleRawRequest("POST", "/v1/systemone", authHeader, sampleRequest)
+            Console.WriteLine(body)
+            if status != 200 {
+                Environment.ExitCode = 1
+            }
+            return
         }
-    } catch (ex Exception) {
-        Console.Error.WriteLine("Failed to start server: ${ex.Message}")
-        Environment.ExitCode = 1
-        return
-    }
 
-    using let shutdownEvent = ManualResetEventSlim(false)
-    Console.CancelKeyPress += (_, e) -> {
-        e.Cancel = true
-        shutdownEvent.Set()
-    }
-    using let sigTermReg = PosixSignalRegistration.Create(
-        PosixSignal.SIGTERM,
-        ctx -> {
-            ctx.Cancel = true
+        if let llama = llamaCpp {
+            let effectiveLayout = client.DefaultOptions.Layout?.Name ?? llama.DetectedPromptLayout?.Name ?? "chatml"
+            Console.WriteLine("llama.cpp placement: ${llama.DescribeDiagnostics()} (layout: $effectiveLayout)")
+        }
+        if let embedder = dedicatedEmbedder {
+            Console.WriteLine("llama.cpp embedder: ${embedder.DescribeDiagnostics()}")
+        }
+
+        try {
+            if let sockPath = opts.SocketPath {
+                let bound = server.StartSocket(sockPath)
+                let scheme = if OperatingSystem.IsWindows() {
+                    "pipe"
+                } else {
+                    "unix"
+                }
+                Console.WriteLine(
+                    "Cider System One Server listening on ${scheme}://$bound (model: ${opts.ServedModel}, backend: ${backend.Name()})"
+                )
+            } else {
+                let actualPort = server.Start(opts.Port)
+                Console.WriteLine(
+                    "Cider System One Server listening on http://127.0.0.1:$actualPort (model: ${opts.ServedModel}, backend: ${backend.Name()})"
+                )
+            }
+        } catch (ex Exception) {
+            Console.Error.WriteLine("Failed to start server: ${ex.Message}")
+            Environment.ExitCode = 1
+            return
+        }
+
+        using let shutdownEvent = ManualResetEventSlim(false)
+        Console.CancelKeyPress += (_, e) -> {
+            e.Cancel = true
             shutdownEvent.Set()
         }
-    )
-    AppDomain.CurrentDomain.ProcessExit += (_, _) -> {
+        using let sigTermReg = PosixSignalRegistration.Create(
+            PosixSignal.SIGTERM,
+            ctx -> {
+                ctx.Cancel = true
+                shutdownEvent.Set()
+            }
+        )
+        AppDomain.CurrentDomain.ProcessExit += (_, _) -> {
+            server.Stop()
+        }
+        shutdownEvent.Wait()
         server.Stop()
+    } finally {
+        dedicatedEmbedder?.Dispose()
+        llamaCpp?.Dispose()
     }
-    shutdownEvent.Wait()
-    server.Stop()
 }
