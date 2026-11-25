@@ -24,7 +24,16 @@ import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
-RIDS = ("linux-x64", "linux-arm64", "win-x64", "win-arm64", "osx-x64", "osx-arm64")
+RIDS = (
+    "linux-x64",
+    "linux-arm64",
+    "linux-musl-x64",
+    "linux-musl-arm64",
+    "win-x64",
+    "win-arm64",
+    "osx-x64",
+    "osx-arm64",
+)
 RUNTIME_PACKAGES = tuple(f"Cider.Native.Runtime.{rid}" for rid in RIDS)
 # Dependency order: Cider.NET first, then Cider.Native (depends on Cider.NET and restores Cider.Native.Runtime.<rid>), then Cider.Server (tool).
 SDK_PACKAGES = ("Cider.NET", "Cider.Native", "Cider.Server")
@@ -50,7 +59,7 @@ CORE = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
 PRERELEASE_IDENTIFIER = rf"(?:{NUMBER}|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
 TAG_PATTERN = re.compile(rf"v(?P<core>{CORE})(?:-(?P<pre>{PRERELEASE_IDENTIFIER}(?:\.{PRERELEASE_IDENTIFIER})*))?")
 PACKAGE_FILE = re.compile(
-    r"^(?P<id>Cider\.Native\.Runtime\.(?:linux-x64|linux-arm64|win-x64|win-arm64|osx-x64|osx-arm64)|Cider\.NET|Cider\.Native|Cider\.Server)\.(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\.(?P<ext>nupkg|snupkg)$"
+    r"^(?P<id>Cider\.Native\.Runtime\.(?:linux-x64|linux-arm64|linux-musl-x64|linux-musl-arm64|win-x64|win-arm64|osx-x64|osx-arm64)|Cider\.NET|Cider\.Native|Cider\.Server)\.(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\.(?P<ext>nupkg|snupkg)$"
 )
 
 

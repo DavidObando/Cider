@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Checks that the six Cider.Native.Runtime.<rid> packages exist on a NuGet feed (modeled after DavidObando/gsharp).
+"""Checks that the eight Cider.Native.Runtime.<rid> packages exist on a NuGet feed (modeled after DavidObando/gsharp).
 
 Cider.Native restores `Cider.Native.Runtime.<rid>` at its own exact version with PackageDownload.
-On the six supported RIDs a restore fails when that package is missing, so a release must publish
-the six RID packages first and prove that they exist before and after pushing Cider.Native.
+On the eight supported RIDs a restore fails when that package is missing, so a release must publish
+the eight RID packages first and prove that they exist before and after pushing Cider.Native.
 """
 
 from __future__ import annotations
@@ -16,7 +16,16 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-RIDS = ("linux-x64", "linux-arm64", "win-x64", "win-arm64", "osx-x64", "osx-arm64")
+RIDS = (
+    "linux-x64",
+    "linux-arm64",
+    "linux-musl-x64",
+    "linux-musl-arm64",
+    "win-x64",
+    "win-arm64",
+    "osx-x64",
+    "osx-arm64",
+)
 SDK_PACKAGES = ("Cider.NET", "Cider.Native", "Cider.Server")
 NATIVE_PATTERN = re.compile(r"^Cider\.Native\.(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.nupkg$")
 DEFAULT_BASE = "https://api.nuget.org/v3-flatcontainer"

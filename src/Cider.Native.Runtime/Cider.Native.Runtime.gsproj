@@ -22,7 +22,7 @@
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <Description>Prebuilt native llama.cpp runtime libraries for Cider.Native. Reference Cider.Native, which restores the matching Cider.Native.Runtime.&lt;rid&gt; package automatically.</Description>
 
-    <CiderRuntimePackRuntimeIdentifiers>linux-x64;linux-arm64;win-x64;win-arm64;osx-x64;osx-arm64</CiderRuntimePackRuntimeIdentifiers>
+    <CiderRuntimePackRuntimeIdentifiers>linux-x64;linux-arm64;linux-musl-x64;linux-musl-arm64;win-x64;win-arm64;osx-x64;osx-arm64</CiderRuntimePackRuntimeIdentifiers>
     <IsPackable Condition=" '$(CiderRuntimePackRid)' == '' ">false</IsPackable>
     <IsPackable Condition=" '$(CiderRuntimePackRid)' != '' ">true</IsPackable>
   </PropertyGroup>
@@ -38,7 +38,7 @@
   </ItemGroup>
 
   <!-- When `dotnet pack Cider.slnx` runs, BeforeTargets="Pack" runs before NuGet's Pack condition check
-       and fans out inner Pack calls for each of the 6 RIDs. -->
+       and fans out inner Pack calls for each of the 8 RIDs. -->
   <Target Name="CiderPackRuntimeRids" BeforeTargets="Pack" Condition=" '$(CiderRuntimePackRid)' == '' ">
     <ItemGroup>
       <_CiderRuntimePackRid Include="$(CiderRuntimePackRuntimeIdentifiers)" />

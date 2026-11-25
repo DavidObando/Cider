@@ -24,7 +24,7 @@
 
   <Import Project="..\..\build\Cider.HostNativeRuntime.targets" />
 
-  <!-- Pack uses the complete six-RID payload below, not the host-only publish copy. -->
+  <!-- Pack uses the complete eight-RID payload below, not the host-only publish copy. -->
   <Target Name="CiderExcludePublishedNativeRuntimeFromTool" AfterTargets="PackTool">
     <ItemGroup>
       <TfmSpecificPackageFile Remove="$(PublishDir)runtimes/**/*" />
@@ -39,7 +39,7 @@
     </PropertyGroup>
     <Exec Command="python3 &quot;$(MSBuildThisFileDirectory)..\..\build\stage-llama-runtimes.py&quot; --rid all --output &quot;$(_CiderServerRuntimeRoot)&quot;" />
     <ItemGroup>
-      <_CiderServerRuntimeRid Include="linux-x64;linux-arm64;win-x64;win-arm64;osx-x64;osx-arm64" />
+      <_CiderServerRuntimeRid Include="linux-x64;linux-arm64;linux-musl-x64;linux-musl-arm64;win-x64;win-arm64;osx-x64;osx-arm64" />
       <None Include="$(_CiderServerRuntimeRoot)\%(_CiderServerRuntimeRid.Identity)\*"
             Pack="true"
             PackagePath="tools/$(TargetFramework)/any/runtimes/%(_CiderServerRuntimeRid.Identity)/native/"
