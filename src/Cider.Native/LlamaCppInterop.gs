@@ -754,6 +754,25 @@ public shared class LlamaCppInterop {
         }
     }
 
+    internal func ValidateLoadedBackendApiVersion(
+        fullPath string,
+        reg nint,
+        apiVersion int32,
+        unloadAction(nint) -> void
+    ) {
+        if apiVersion == EXPECTED_GGML_BACKEND_API_VERSION {
+            return
+        }
+        try {
+            unloadAction(reg)
+        } catch (DllNotFoundException) { } catch (EntryPointNotFoundException) { }
+        let message = "Explicit ggml backend module '$fullPath' has incompatible ggml backend API version $apiVersion (expected $EXPECTED_GGML_BACKEND_API_VERSION for ggml-org/llama.cpp $EXPECTED_LLAMA_RELEASE) and was unloaded. Supply a matching backend module and runtime from ggml-org/llama.cpp $EXPECTED_LLAMA_RELEASE."
+        LlamaLogDispatcher.EmitCiderDiagnostic(CiderLogLevel.Error, "Cider.Native", message, nil, true)
+        throw InvalidOperationException(message)
+    }
+
+    internal func IsExtraBackendCached(fullPath string) bool -> loadedExtraBackends.ContainsKey(fullPath)
+
     private func LoadValidatedSingleGgmlBackend(fullPath string) string {
         if loadedExtraBackends.TryGetValue(fullPath, out let existingName) {
             return existingName
@@ -770,6 +789,8 @@ public shared class LlamaCppInterop {
         }
 
         let apiVersion = Marshal.ReadInt32(reg)
+        ValidateLoadedBackendApiVersion(fullPath, reg, apiVersion, r -> ggml_backend_unload(r))
+
         var regName = ""
         try {
             let namePtr = ggml_backend_reg_name(reg)
@@ -1057,6 +1078,10 @@ public shared class LlamaCppInterop {
     // Returns the registered backend, or NULL when the module cannot be loaded.
     @DllImport("ggml", CallingConvention: CallingConvention.Cdecl)
     public func ggml_backend_load(path nint) nint;
+
+    // Unloads a dynamically loaded backend and removes it from the ggml registry.
+    @DllImport("ggml", CallingConvention: CallingConvention.Cdecl)
+    public func ggml_backend_unload(reg nint);
 
     // ggml_backend_dev_type: 0 = CPU, 1 = GPU, 2 = integrated GPU, 3 = accelerator, 4 = meta.
     @DllImport("ggml-base", CallingConvention: CallingConvention.Cdecl)

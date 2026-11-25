@@ -270,6 +270,45 @@ public class LinuxMuslAndCudaOptionsTests {
     }
 
     @Fact
+    public func LoadedBackendApiVersionCheck_RejectsAndUnloadsNonV3Registry_WithoutCaching() {
+        let fakePath = "/opt/custom-llama/libggml-cuda.so"
+        let fakeReg = nint(0x123456)
+
+        // Matching v3 registry is accepted without unloading.
+        var acceptedUnloaded = false
+        LlamaCppInterop.ValidateLoadedBackendApiVersion(
+            fakePath,
+            fakeReg,
+            LlamaRuntime.ExpectedGgmlBackendApiVersion,
+            _ -> {
+                acceptedUnloaded = true
+            }
+        )
+        Assert.False(acceptedUnloaded)
+
+        // Non-v3 registries (older v2, newer v4, or invalid 0) must unload and throw clear diagnostics.
+        for badVersion in[]int32{0, 2, 4} {
+            var unloadedHandle = IntPtr.Zero
+            let ex = Assert.Throws[InvalidOperationException](
+                () -> LlamaCppInterop.ValidateLoadedBackendApiVersion(
+                    fakePath,
+                    fakeReg,
+                    badVersion,
+                    r -> {
+                        unloadedHandle = r
+                    }
+                )
+            )
+            Assert.Equal(fakeReg, unloadedHandle)
+            Assert.False(LlamaCppInterop.IsExtraBackendCached(fakePath))
+            Assert.Contains("API version $badVersion", ex.Message)
+            Assert.Contains("expected 3", ex.Message)
+            Assert.Contains("b12110", ex.Message)
+            Assert.Contains("unloaded", ex.Message)
+        }
+    }
+
+    @Fact
     public func ExplicitDirectoryDiscovery_PreservesMultiCandidateFailures_AndSkipsUnsupportedIsaVariantsWhenCompatibleExists() {
         if !TestModel.NativeAvailable() {
             return
