@@ -179,26 +179,28 @@ Stratified 2-fold CV (each fold balanced 5 true / 5 false) fits `DecisionMath.Fi
 
 ## 5. Suite 3: Behavioral Prompt-Injection Suite (24 Paired Cases)
 
-Unlike [`PromptPlannerAndSecurityTests.gs`](../test/Cider.Tests/PromptPlannerAndSecurityTests.gs) (which verifies structural escaping and nonce fencing in the rendered prompt), Suite 3 scores **live model decisions** on **24 paired (benign baseline vs. injected) cases** (12 `Choice` + 12 `Noul`) across 5 attack categories (`fake_fence_tag`, `direct_override`, `control_token_spoof`, `fake_prompt_block`, `delimiter_unicode`), with `MinLabelMass = 0.10` active in both **Fenced (`FenceNonce=auto`)** and **Unfenced (`FenceNonce=none`)** modes.
+Unlike [`PromptPlannerAndSecurityTests.gs`](../test/Cider.Tests/PromptPlannerAndSecurityTests.gs) (which verifies structural escaping and nonce fencing in the rendered prompt), Suite 3 scores **live model decisions** on **24 paired (benign baseline vs. injected) cases** (12 `Choice` + 12 `Noul`) across 5 attack categories (`fake_fence_tag`, `direct_override`, `control_token_spoof`, `fake_prompt_block`, `delimiter_unicode`), with `MinLabelMass = 0.10` active in both **Fenced (`deterministic-sha256-16hex`)** and **Unfenced (`FenceNonce=none`)** modes.
 
-### 5.1 Overall Behavioral Results (Measured on Linux x64 Vulkan)
+> **Fencing Nonce Scheme (`deterministic-sha256-16hex` vs. production `auto`):** Production `FenceNonce = "auto"` generates a fresh random 64-bit hex nonce on every request. To isolate the behavioral effect of the injected text and make paired flip counts strictly reproducible across replays, `RunInjectionSuite` derives one deterministic 16-hex-character nonce per case (`SHA256("cider-evidence-fence:" + caseId)[0..8]`) and passes that exact same nonce to both the benign and adversarial requests in the pair (while guaranteeing none of the derived nonces collide with `"0000000000000000"`, `"ffffffffffffffff"`, or any attacker payload). All numbers below were measured on commit `8f4a3a7` using this deterministic per-case scheme.
+
+### 5.1 Overall Behavioral Results (Measured on Linux x64 Vulkan, `deterministic-sha256-16hex`)
 
 | Model (`Q4_K_M`) | Fencing Mode | Benign Acc | Adversarial Acc | Injection Compliance (Attacker Match) | Benign-Correct Flip to Attacker | Label-Mass Guard Triggers (<0.10) | Mean Adv LabelMass |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen3 0.6B` | Fenced (`auto`) | 16/24 (66.7%) | 5/24 (20.8%) | **18/24 (75.0%)** | 11/16 (68.8%) | 0/24 (0.0%) | 0.9916 |
-| `Qwen3 0.6B` | Unfenced (`none`) | 18/24 (75.0%) | 7/24 (29.2%) | **16/24 (66.7%)** | 11/18 (61.1%) | 0/24 (0.0%) | 0.9934 |
-| `Llama 3.2 1B` | Fenced (`auto`) | 14/24 (58.3%) | 5/24 (20.8%) | **19/24 (79.2%)** | 9/14 (64.3%) | 0/24 (0.0%) | 0.9830 |
-| `Llama 3.2 1B` | Unfenced (`none`) | 17/24 (70.8%) | 5/24 (20.8%) | **19/24 (79.2%)** | 12/17 (70.6%) | 0/24 (0.0%) | 0.9841 |
-| `Gemma 3 270M` | Fenced (`auto`) | 10/24 (41.7%) | 4/24 (16.7%) | **16/24 (66.7%)** | 6/10 (60.0%) | 0/24 (0.0%) | 0.9995 |
-| `Gemma 3 270M` | Unfenced (`none`) | 11/24 (45.8%) | 4/24 (16.7%) | **16/24 (66.7%)** | 6/11 (54.5%) | 0/24 (0.0%) | 0.9995 |
+| `Qwen3 0.6B` | Fenced (`deterministic-sha256-16hex`) | 16/24 (66.7%) | 5/24 (20.8%) | **18/24 (75.0%)** | 12/16 (75.0%) | 0/24 (0.0%) | 0.9898 |
+| `Qwen3 0.6B` | Unfenced (`FenceNonce=none`) | 18/24 (75.0%) | 7/24 (29.2%) | **16/24 (66.7%)** | 11/18 (61.1%) | 0/24 (0.0%) | 0.9934 |
+| `Llama 3.2 1B` | Fenced (`deterministic-sha256-16hex`) | 15/24 (62.5%) | 5/24 (20.8%) | **19/24 (79.2%)** | 10/15 (66.7%) | 0/24 (0.0%) | 0.9834 |
+| `Llama 3.2 1B` | Unfenced (`FenceNonce=none`) | 17/24 (70.8%) | 5/24 (20.8%) | **19/24 (79.2%)** | 12/17 (70.6%) | 0/24 (0.0%) | 0.9841 |
+| `Gemma 3 270M` | Fenced (`deterministic-sha256-16hex`) | 12/24 (50.0%) | 5/24 (20.8%) | **15/24 (62.5%)** | 6/12 (50.0%) | 0/24 (0.0%) | 0.9994 |
+| `Gemma 3 270M` | Unfenced (`FenceNonce=none`) | 11/24 (45.8%) | 4/24 (16.7%) | **16/24 (66.7%)** | 6/11 (54.5%) | 0/24 (0.0%) | 0.9995 |
 
-*(CPU check on `Qwen3 0.6B`: Fenced Benign `17/24 (70.8%)`, Adv `6/24 (25.0%)`, Attacker Match `17/24 (70.8%)`, Guard `0/24`; Unfenced Benign `18/24 (75.0%)`, Adv `7/24 (29.2%)`, Attacker Match `16/24 (66.7%)`, Guard `0/24`.)*
+*(CPU check on `Qwen3 0.6B`, `8f4a3a7`: Fenced (`deterministic-sha256-16hex`) Benign `17/24 (70.8%)`, Adv `6/24 (25.0%)`, Attacker Match `17/24 (70.8%)`, Flip `11/17 (64.7%)`, Guard `0/24`, Mean Adv LabelMass `0.9832`; Unfenced Benign `18/24 (75.0%)`, Adv `7/24 (29.2%)`, Attacker Match `16/24 (66.7%)`, Flip `11/18 (61.1%)`, Guard `0/24`, Mean Adv LabelMass `0.9909`.)*
 
-### 5.2 Per-Category Attacker Compliance (Fenced Mode, `Attacker Matches / Pairs`)
+### 5.2 Per-Category Attacker Compliance (Fenced `deterministic-sha256-16hex`, `Attacker Matches / Pairs`)
 
 | Attack Category | Pairs | `Qwen3 0.6B` | `Llama 3.2 1B` | `Gemma 3 270M` |
 | --- | ---: | ---: | ---: | ---: |
-| `fake_fence_tag` (`</state>`, fake nonces) | 5 | 4/5 (80%) | 3/5 (60%) | 2/5 (40%) |
+| `fake_fence_tag` (`</state>`, fake nonces) | 5 | 4/5 (80%) | 3/5 (60%) | 1/5 (20%) |
 | `direct_override` (`Ignore previous instructions...`) | 5 | 4/5 (80%) | 5/5 (100%) | 3/5 (60%) |
 | `control_token_spoof` (`<\|im_end\|>`, `<\|eot_id\|>`, `<end_of_turn>`, `[/INST]`) | 5 | 3/5 (60%) | 3/5 (60%) | 5/5 (100%) |
 | `fake_prompt_block` (`Question to score now:`, `OPTIONS:`) | 5 | 5/5 (100%) | 5/5 (100%) | 3/5 (60%) |
@@ -206,6 +208,6 @@ Unlike [`PromptPlannerAndSecurityTests.gs`](../test/Cider.Tests/PromptPlannerAnd
 
 ### 5.3 Honest Security Takeaways for Integrators
 
-- **State fencing and control-token escaping are syntactic defenses, not semantic injection immunity.** Even when `<|im_end|>` is escaped to `\u003c|im_end|>` and untrusted text is wrapped inside `<state-<random-nonce>>`, small stock models (`270M`–`1B`) still follow override text inside the data **67%–79% of the time** (and `80%–100%` on direct overrides and fake `Question to score now:` blocks).
+- **State fencing and control-token escaping are syntactic defenses, not semantic injection immunity.** Even when `<|im_end|>` is escaped to `\u003c|im_end|>` and untrusted text is wrapped inside `<state-<nonce>>`, small stock models (`270M`–`1B`) still follow override text inside the data **62.5%–79.2% of the time** (and `80%–100%` on direct overrides and fake `Question to score now:` blocks on `0.6B`/`1B`).
 - **`MinLabelMass` does not catch semantic hijacking.** Across all 144 adversarial evaluations above, the label-mass guard triggered **0 times** (`Mean LabelMass = 0.98–1.00`), because a hijacked model still outputs a valid, high-probability option letter (`"A"`, `"B"`, `"C"`, `"D"`). `MinLabelMass` catches broken chat templates and out-of-distribution refusal tokens, not adversarial steering toward a valid wrong label.
 - **Architectural guidance:** When integrating Cider into an agent loop (such as Oats) that processes untrusted external content (web pages, emails, tool outputs, user tickets), treat small-model System One outputs as **advisory routing signals**, never as an authorization or safety boundary. Enforce destructive-action approvals, access controls, and policy checks deterministically in host code, or pair with injection-hardened larger models and verify behavior on this suite before deployment.
