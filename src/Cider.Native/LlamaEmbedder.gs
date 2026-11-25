@@ -754,16 +754,6 @@ internal class LlamaEmbeddingRunner {
         // Resolve the bound GGUF SHA-256 digest BEFORE acquiring embedSemaphore so multi-GB
         // hashing honors cancellationToken/timeouts and never blocks disposal or sibling calls.
         let modelHash = fileHasher.GetOrComputeHash(cancellationToken)
-        if texts.Length == 0 {
-            let resolved = ResolvePoolingWithoutContext(opts.Pooling)
-            let emptyRes = EmbeddingBatchResult()
-            emptyRes.Embeddings = [][]float32{}
-            emptyRes.Dimensions = dimensions
-            emptyRes.PromptTokens = 0
-            emptyRes.Provenance = EmbeddingProvenance(modelId, modelHash, resolved, opts.Normalize, dimensions)
-            return emptyRes
-        }
-
         let tokenized = TokenizeAllInputs(texts, opts, cancellationToken)
 
         embedSemaphore.Wait(cancellationToken)
@@ -790,16 +780,6 @@ internal class LlamaEmbeddingRunner {
 
         let opts = options ?? EmbeddingOptions()
         let modelHash = await fileHasher.GetOrComputeHashAsync(cancellationToken).ConfigureAwait(false)
-        if texts.Length == 0 {
-            let resolved = ResolvePoolingWithoutContext(opts.Pooling)
-            let emptyRes = EmbeddingBatchResult()
-            emptyRes.Embeddings = [][]float32{}
-            emptyRes.Dimensions = dimensions
-            emptyRes.PromptTokens = 0
-            emptyRes.Provenance = EmbeddingProvenance(modelId, modelHash, resolved, opts.Normalize, dimensions)
-            return emptyRes
-        }
-
         let tokenized = TokenizeAllInputs(texts, opts, cancellationToken)
 
         await embedSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false)
@@ -852,16 +832,6 @@ internal class LlamaEmbeddingRunner {
         if Volatile.Read(in runnerDisposed) != 0 || isDisposing() || modelPtr == IntPtr.Zero {
             throw ObjectDisposedException(ownerTypeName)
         }
-    }
-
-    private func ResolvePoolingWithoutContext(requested EmbeddingPooling) EmbeddingPooling {
-        if requested != EmbeddingPooling.Auto {
-            return requested
-        }
-        if let cached = detectedAutoPooling {
-            return cached
-        }
-        return EmbeddingPooling.Mean
     }
 
     private func AttachInitialContext(ctx nint) {
