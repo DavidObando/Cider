@@ -755,6 +755,15 @@ public class DecisionClient {
             )
         }
 
+        if effectiveRequest.Options.Policy == PromptPolicy.PromptStructureV1 && effectiveRequest.Questions.Length > 1 {
+            throw CalibrationMismatchException(
+                CalibrationMismatchKind.IncompatibleMultiQuestionPolicy,
+                "Per-question calibration profiles cannot be applied to multi-question requests under PromptPolicy.PromptStructureV1 because PromptStructureV1 embeds all sibling question instructions in the shared prefix. Use PromptPolicy.StateFirstV1 (or another question-independent policy) for multi-question calibration.",
+                CalibrationProfile.FormatPolicyName(PromptPolicy.StateFirstV1),
+                CalibrationProfile.FormatPolicyName(PromptPolicy.PromptStructureV1)
+            )
+        }
+
         let effectiveLayoutName = PromptPlanner.ResolveLayout(effectiveRequest.Options).Name
         if !profile.PromptLayout.Equals(effectiveLayoutName, StringComparison.OrdinalIgnoreCase) {
             throw CalibrationMismatchException(

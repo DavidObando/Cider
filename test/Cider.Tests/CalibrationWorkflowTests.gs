@@ -324,7 +324,7 @@ public class CalibrationWorkflowTests {
         profile.ModelHash = HashA
         profile.ModelId = "multi-q"
         profile.PromptLayout = "chatml"
-        profile.PromptPolicy = PromptPolicy.PromptStructureV1
+        profile.PromptPolicy = PromptPolicy.StateFirstV1
 
         let e1 = CalibrationEntry()
         e1.QuestionId = "q1"
@@ -349,6 +349,7 @@ public class CalibrationWorkflowTests {
             NamedQuestion("q2", q),
             NamedQuestion("q3", q)
         )
+        req.Options.Policy = PromptPolicy.StateFirstV1
         req.Options.ChoiceTemperature = 1.0
 
         let resp = client.Decide(req)
@@ -720,5 +721,339 @@ public class CalibrationWorkflowTests {
             )
         )
         Assert.Contains("Line 1", badEx.Message)
+    }
+
+    @Fact
+    public func CalibrateCli_DefaultsToPerRunFenceNonce_And_PreservesExplicitNone() {
+        let scratchDir = CreateScratchDir("fence-nonce")
+        try {
+            let datasetPath = Path.Combine(scratchDir, "ds.jsonl")
+            let outDefault = Path.Combine(scratchDir, "cal-default.json")
+            let outNone = Path.Combine(scratchDir, "cal-none.json")
+            let line = `{"question_id":"dept","state":"Invoice issue","question":{"type":"choice","instructions":"Route","criteria":{"billing":"Billing","tech":"Tech"}},"label":"billing"}`
+            File.WriteAllText(datasetPath, line, UTF8Encoding(false))
+
+            // Default CLI run (no --fence-nonce): generates a per-run hex nonce matching serving mode's state fencing
+            let defaultBackend = ServerBackendFactory.CreateDeterministicBackend()
+            let defaultOut = StringWriter()
+            let defaultErr = StringWriter()
+            let defaultRc = CalibrationCli.Run(
+                []string{"--dataset", datasetPath, "--output", outDefault, "--backend", "deterministic"},
+                defaultOut,
+                defaultErr,
+                defaultBackend
+            )
+            Assert.Equal(0, defaultRc)
+            Assert.NotNull(defaultBackend.LastPlannedBatch)
+            let generatedNonce = defaultBackend.LastPlannedBatch!!.FenceNonce
+            Assert.True(generatedNonce.Length > 0, "Expected non-empty default fence nonce during CLI calibration")
+            Assert.Contains("<state-$generatedNonce>", defaultBackend.LastPlannedBatch!!.SharedPrefix)
+
+            // Explicit --fence-nonce none: keeps state unfenced
+            let noneBackend = ServerBackendFactory.CreateDeterministicBackend()
+            let noneOut = StringWriter()
+            let noneErr = StringWriter()
+            let noneRc = CalibrationCli.Run(
+                []string{
+                    "--dataset",
+                    datasetPath,
+                    "--output",
+                    outNone,
+                    "--backend",
+                    "deterministic",
+                    "--fence-nonce",
+                    "none"
+                },
+                noneOut,
+                noneErr,
+                noneBackend
+            )
+            Assert.Equal(0, noneRc)
+            Assert.NotNull(noneBackend.LastPlannedBatch)
+            Assert.Equal("", noneBackend.LastPlannedBatch!!.FenceNonce)
+            Assert.DoesNotContain("<state-", noneBackend.LastPlannedBatch!!.SharedPrefix)
+        } finally {
+            CleanupDir(scratchDir)
+        }
+    }
+
+    @Fact
+    public func MultiQuestion_PromptStructureV1_WithCalibration_IsRejected_WithIncompatibleMultiQuestionPolicy() {
+        let backend = DeterministicLogitBackend()
+        backend.ModelVersion = "v1-coupled"
+        backend.ModelHash = HashA
+
+        let profile = CalibrationProfile()
+        profile.ModelHash = HashA
+        profile.ModelId = "v1-coupled"
+        profile.PromptLayout = "chatml"
+        profile.PromptPolicy = PromptPolicy.PromptStructureV1
+
+        let entry = CalibrationEntry()
+        entry.QuestionId = "q1"
+        entry.QuestionType = QuestionKind.Choice
+        entry.Temperature = 1.5
+        profile.SetEntry(entry)
+
+        let client = DecisionClient(backend, "v1-coupled")
+        client.SetCalibration(profile)
+
+        let q = Question.ChoiceFromKeys("Pick", "a", "b")
+
+        // Single-question PromptStructureV1 succeeds
+        let singleReq = DecisionRequest.Create("v1-coupled", "state", NamedQuestion("q1", q))
+        singleReq.Options.Policy = PromptPolicy.PromptStructureV1
+        Assert.NotNull(client.Decide(singleReq).GetAnswer("q1"))
+
+        // Multi-question PromptStructureV1 is rejected fail-closed directing callers to StateFirstV1
+        let multiReq = DecisionRequest.Create("v1-coupled", "state", NamedQuestion("q1", q), NamedQuestion("q2", q))
+        multiReq.Options.Policy = PromptPolicy.PromptStructureV1
+        let ex = Assert.Throws[CalibrationMismatchException](() -> client.Decide(multiReq))
+        Assert.Equal(CalibrationMismatchKind.IncompatibleMultiQuestionPolicy, ex.MismatchKind)
+        Assert.Contains("StateFirstV1", ex.Message)
+    }
+
+    @Fact
+    public func PlattScaling_WithTemperatureBoundsExcludingOne_ClampsInitialTemperatureAndJointlyFitsBias() {
+        // Construct binary logits where T=1.0, b=0.0 has lower NLL than T=2.0, b=0.0,
+        // while a non-zero bias b at T=2.0 achieves strictly better NLL than (T=2.0, b=0.0).
+        // Previously, initializing bestT = 1.0 outside [2.0, 5.0] let the out-of-range incumbent
+        // win and get clamped to 2.0 with b=0.0 instead of jointly fitting b inside [2.0, 5.0].
+        let trueLogits = []float64{3.2, 2.8, 2.4, 1.9, 1.4, 0.9, 0.4, -0.2}
+        let falseLogits = []float64{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}
+        let outcomes = []bool{true, true, true, true, true, true, false, false}
+
+        let (fitT, fitB) = DecisionMath.FitPlattScaling(trueLogits, falseLogits, outcomes, 2.0, 5.0, 4.0, 40)
+        Assert.InRange(fitT, 2.0, 5.0)
+        Assert.True(Math.Abs(fitB) > 0.1, "Expected jointly fitted non-zero bias inside [2.0, 5.0], got b=$fitB")
+
+        let nllFitted = EvaluateBinaryNllHelper(trueLogits, falseLogits, outcomes, fitT, fitB)
+        let nllClampedZeroBias = EvaluateBinaryNllHelper(trueLogits, falseLogits, outcomes, 2.0, 0.0)
+        Assert.True(
+            nllFitted < nllClampedZeroBias,
+            "Expected jointly fitted ($fitT, $fitB) NLL=$nllFitted < clamped (2.0, 0.0) NLL=$nllClampedZeroBias"
+        )
+
+        // Verify the exact same property on permuted CalibrationWorkflow.FitPermutedPlatt with MinTemperature=2.0
+        let backend = DeterministicLogitBackend()
+        backend.ModelVersion = "bounds-noul"
+        backend.ModelHash = HashA
+        backend.LogitProvider = (_, state) -> {
+            let idx = Int32.Parse(state.TextValue)
+            return map[string, float64]{"true": trueLogits[idx], "false": falseLogits[idx]}
+        }
+
+        let noulQ = Question.Noul("Is positive?")
+        let examples = [outcomes.Length]CalibrationExample
+        for i in 0 ... outcomes.Length {
+            examples[i] = CalibrationExample.Noul("yn", i.ToString(), noulQ, outcomes[i])
+        }
+
+        let client = DecisionClient(backend, "bounds-noul")
+        let fitOpts = CalibrationFitOptions()
+        fitOpts.Permutations = 2
+        fitOpts.FitNoulBias = true
+        fitOpts.MinTemperature = 2.0
+        fitOpts.MaxTemperature = 5.0
+
+        let profile = CalibrationWorkflow.Fit(client, examples, fitOpts)
+        let entry = profile.GetEntry("yn")!!
+        Assert.InRange(entry.Temperature, 2.0, 5.0)
+        Assert.True(
+            Math.Abs(entry.NoulLogitBias) > 0.1,
+            "Expected jointly fitted permuted bias inside [2.0, 5.0], got b=${entry.NoulLogitBias}"
+        )
+        let nllPermFitted = EvaluateBinaryNllHelper(
+            trueLogits,
+            falseLogits,
+            outcomes,
+            entry.Temperature,
+            entry.NoulLogitBias
+        )
+        Assert.True(nllPermFitted < nllClampedZeroBias)
+    }
+
+    private func EvaluateBinaryNllHelper(
+        trueLogits[]float64,
+        falseLogits[]float64,
+        outcomes[]bool,
+        t float64,
+        b float64
+    ) float64 {
+        var sum = 0.0
+        for i in 0 ... outcomes.Length {
+            let p = DecisionMath.NoulFromBinaryLogits(trueLogits[i], falseLogits[i], t, b)
+            let pGold = if outcomes[i] {
+                p
+            } else {
+                1.0 - p
+            }
+            sum = sum - Math.Log(Math.Clamp(pGold, 1e-15, 1.0))
+        }
+        return sum / float64(outcomes.Length)
+    }
+
+    @Fact
+    public func ServerCliOptions_ModelHash_SupportsNonIdentityBackends_And_RejectsMismatch() {
+        let scratchDir = CreateScratchDir("server-model-hash")
+        try {
+            let profile = CalibrationProfile()
+            profile.ModelHash = HashA
+            profile.ModelId = "unidentified-v1"
+            profile.PromptLayout = "chatml"
+            profile.PromptPolicy = PromptPolicy.StateFirstV1
+            let entry = CalibrationEntry()
+            entry.QuestionId = "q1"
+            entry.QuestionType = QuestionKind.Choice
+            entry.Temperature = 2.2
+            profile.SetEntry(entry)
+
+            let calPath = Path.Combine(scratchDir, "cal.json")
+            profile.SaveToFile(calPath)
+
+            // 1. Without --model-hash on a non-IModelIdentityProvider backend -> rejected fail-closed
+            let unidBackend = UnidentifiedBackend()
+            let optsNoHash = ServerCliOptions.Parse(
+                []string{"--policy", "state-first-v1", "--calibration-file", calPath}
+            )
+            let clientNoHash = DecisionClient(unidBackend, "unidentified-v1")
+            optsNoHash.ApplyToDecisionOptions(clientNoHash.DefaultOptions)
+            let missingEx = Assert.Throws[CalibrationMismatchException](
+                () -> optsNoHash.LoadAndValidateCalibration(clientNoHash, unidBackend)
+            )
+            Assert.Equal(CalibrationMismatchKind.MissingModelIdentity, missingEx.MismatchKind)
+
+            // 2. With matching --model-hash on a non-IModelIdentityProvider backend -> loads and serves calibrated probabilities
+            let optsWithHash = ServerCliOptions.Parse(
+                []string{"--policy", "state-first-v1", "--calibration-file", calPath, "--model-hash", HashA}
+            )
+            let clientWithHash = DecisionClient(unidBackend, "unidentified-v1")
+            optsWithHash.ApplyToDecisionOptions(clientWithHash.DefaultOptions)
+            let loaded = optsWithHash.LoadAndValidateCalibration(clientWithHash, unidBackend)
+            Assert.NotNull(loaded)
+            Assert.Equal(HashA, clientWithHash.DefaultOptions.ExpectedModelHash)
+
+            using let server = SystemOneServer(clientWithHash, "unidentified-v1")
+            let (status, _, body) = server.HandleRawRequest(
+                "POST",
+                "/v1/systemone",
+                nil,
+                `{"model":"unidentified-v1","state":"hello","questions":{"q1":{"type":"choice","instructions":"Pick","criteria":{"a":"A","b":"B"}}}}`
+            )
+            Assert.Equal(200, status)
+            using let doc = JsonDocument.Parse(body)
+            let probA = doc
+                .RootElement
+                .GetProperty("answers")
+                .GetProperty("q1")
+                .GetProperty("probabilities")
+                .GetProperty("a")
+                .GetDouble()
+            let expectedA = DecisionMath.Softmax([]float64{2.0, 1.0}, 2.2)[0]
+            Assert.InRange(Math.Abs(probA - expectedA), 0.0, 1e-6)
+
+            // 3. Mismatched --model-hash against calibration file -> rejected
+            let optsWrongHash = ServerCliOptions.Parse(
+                []string{"--policy", "state-first-v1", "--calibration-file", calPath, "--model-hash", HashB}
+            )
+            let clientWrongHash = DecisionClient(unidBackend, "unidentified-v1")
+            optsWrongHash.ApplyToDecisionOptions(clientWrongHash.DefaultOptions)
+            let mismatchEx = Assert.Throws[CalibrationMismatchException](
+                () -> optsWrongHash.LoadAndValidateCalibration(clientWrongHash, unidBackend)
+            )
+            Assert.Equal(CalibrationMismatchKind.ModelHash, mismatchEx.MismatchKind)
+
+            // 4. Mismatched --model-hash against IModelIdentityProvider backend -> rejected
+            let detBackend = DeterministicLogitBackend()
+            detBackend.ModelHash = HashB
+            let clientDet = DecisionClient(detBackend, "det")
+            optsWithHash.ApplyToDecisionOptions(clientDet.DefaultOptions)
+            let backendMismatchEx = Assert.Throws[CalibrationMismatchException](
+                () -> optsWithHash.LoadAndValidateCalibration(clientDet, detBackend)
+            )
+            Assert.Equal(CalibrationMismatchKind.ModelHash, backendMismatchEx.MismatchKind)
+        } finally {
+            CleanupDir(scratchDir)
+        }
+    }
+
+    @Fact
+    public func SuggestConfidenceThreshold_LinearSweep_HandlesTiesBoundariesUnachievableAndLargeInputs() {
+        // Tied confidences at 0.75: [F, T] together yield 1/2 (0.50); with 0.90 [T] -> 2/3 (0.667) at 0.75,
+        // so lowest threshold achieving >= 0.90 is 0.90 (cov 1/3, acc 1.0).
+        let tiedConfs = []float64{0.75, 0.90, 0.75}
+        let tiedCorrect = []bool{false, true, true}
+        let (tTied, accTied, covTied) = CalibrationWorkflow.SuggestConfidenceThreshold(tiedConfs, tiedCorrect, 0.90)
+        Assert.NotNull(tTied)
+        Assert.Equal(0.90, tTied!!, 12)
+        Assert.Equal(1.0, accTied, 12)
+        Assert.InRange(Math.Abs(covTied - (1.0 / 3.0)), 0.0, 1e-12)
+
+        // Exact 0.0 baseline when full dataset already meets target
+        let (tZero, accZero, covZero) = CalibrationWorkflow.SuggestConfidenceThreshold(
+            []float64{0.6, 0.8, 0.9},
+            []bool{true, true, true},
+            0.95
+        )
+        Assert.NotNull(tZero)
+        Assert.Equal(0.0, tZero!!, 12)
+        Assert.Equal(1.0, accZero, 12)
+        Assert.Equal(1.0, covZero, 12)
+
+        // Large input (20,000 items, unachievable target) completes rapidly in O(n log n)
+        let n = 20000
+        let largeConfs = [n]float64
+        let largeCorrect = [n]bool
+        for i in 0 ... n {
+            largeConfs[i] = float64(i) / float64(n)
+            largeCorrect[i] = (i % 2) == 0
+        }
+        let (tLarge, accLarge, covLarge) = CalibrationWorkflow.SuggestConfidenceThreshold(
+            largeConfs,
+            largeCorrect,
+            0.99
+        )
+        Assert.Null(tLarge)
+        Assert.Equal(0.0, accLarge, 12)
+        Assert.Equal(0.0, covLarge, 12)
+    }
+
+    @Fact
+    public async func CalibrationWorkflow_Fit_HonorsCancellationDuringFinalizeFitResult() {
+        let q = Question.ChoiceFromKeys("Pick", "a", "b")
+        let examples = []CalibrationExample{
+            CalibrationExample.Choice("q1", "0", q, "a"),
+            CalibrationExample.Choice("q1", "1", q, "b")
+        }
+
+        // Sync: cancel token on the final example's logit callback so evaluation finishes and FinalizeFitResult observes cancellation
+        using let syncCts = CancellationTokenSource()
+        let syncBackend = DeterministicLogitBackend()
+        syncBackend.ModelHash = HashA
+        syncBackend.LogitProvider = (_, state) -> {
+            if state.TextValue == "1" {
+                syncCts.Cancel()
+            }
+            return map[string, float64]{"a": 2.0, "b": 0.5}
+        }
+        let syncClient = DecisionClient(syncBackend, "cancel-sync")
+        Assert.Throws[OperationCanceledException](
+            () -> CalibrationWorkflow.Fit(syncClient, examples, CalibrationFitOptions(), syncCts.Token)
+        )
+
+        // Async: same cancellation boundary during FinalizeFitResult
+        using let asyncCts = CancellationTokenSource()
+        let asyncBackend = DeterministicLogitBackend()
+        asyncBackend.ModelHash = HashA
+        asyncBackend.LogitProvider = (_, state) -> {
+            if state.TextValue == "1" {
+                asyncCts.Cancel()
+            }
+            return map[string, float64]{"a": 2.0, "b": 0.5}
+        }
+        let asyncClient = DecisionClient(asyncBackend, "cancel-async")
+        await Assert.ThrowsAsync[OperationCanceledException](
+            () -> CalibrationWorkflow.FitAsync(asyncClient, examples, CalibrationFitOptions(), asyncCts.Token)
+        )
     }
 }

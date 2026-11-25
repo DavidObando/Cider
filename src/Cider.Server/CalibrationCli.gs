@@ -87,7 +87,15 @@ public class CalibrationCliOptions {
         if ModelExplicitlySet && !string.IsNullOrWhiteSpace(ModelId) {
             opts.ModelId = ModelId
         }
-        opts.FenceNonce = FenceNonce
+        if let fn = FenceNonce {
+            opts.FenceNonce = fn
+        } else {
+            // Match cider-server serving mode's default cryptographic state fencing with a per-run
+            // 64-bit hex nonce so fitting and serving share identical fenced prompt structure.
+            let generated = CanonicalJson.GenerateFenceNonce()
+            FenceNonce = generated
+            opts.FenceNonce = generated
+        }
         opts.StateTruncation = StateTruncation
         opts.StateTruncationHeadRatio = StateTruncationHeadRatio
         if ContextSize > 0 {
@@ -342,7 +350,9 @@ public class CalibrationCliOptions {
                     i = i + 2
                 } else if arg == "--fence-nonce" {
                     let fn = RequireValue(args, i, arg)
-                    if fn.Equals("none", StringComparison.OrdinalIgnoreCase) {
+                    if fn.Equals("process", StringComparison.OrdinalIgnoreCase) {
+                        opts.FenceNonce = CanonicalJson.GenerateFenceNonce()
+                    } else if fn.Equals("none", StringComparison.OrdinalIgnoreCase) {
                         opts.FenceNonce = ""
                     } else if fn.Equals("auto", StringComparison.OrdinalIgnoreCase) {
                         opts.FenceNonce = "auto"
@@ -478,7 +488,7 @@ Calibration fitting options:
   --no-noul-bias                   Fit 1-parameter temperature only for binary Noul (disable Platt bias)
   --min-temperature T              Minimum temperature search bound (default: 0.05)
   --max-temperature T              Maximum temperature search bound (default: 5.0)
-  --fence-nonce VALUE              none | auto | <token>
+  --fence-nonce VALUE              process | auto | none | <token> (default: per-run random 64-bit hex)
 
 llama.cpp & budgeting options:
   --gpu-layers N                   GPU layers to offload (-1 = all, 0 = CPU only; default: -1)

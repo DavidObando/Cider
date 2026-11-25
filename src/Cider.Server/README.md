@@ -83,11 +83,14 @@ disables silent GPU-to-CPU fallback, and forwards explicit mode to the backend.
 
 Packaged calibration workflow & `--calibration-file`: run `cider-server calibrate --dataset <jsonl> --output <cal.json>`
 (with `--backend llamacpp|deterministic|managed|ollama`, `--gguf`, `--layout`, `--policy`, `--permutations`,
-`--target-selective-accuracy`, `--min-selective-coverage`, `--fit-label-biases`, `--no-noul-bias`, and `--explicit-config`)
+`--target-selective-accuracy`, `--min-selective-coverage`, `--fit-label-biases`, `--no-noul-bias`, `--fence-nonce`
+[defaults to a per-run random 64-bit hex nonce matching serving mode], and `--explicit-config`)
 to fit per-`question_id` temperatures, optional label biases, and Platt Noul bias, print before/after metrics and
-suggested confidence thresholds, and write a schema v1 calibration JSON file. Pass `--calibration-file <path>` (and
-optional `--require-all-calibrated`) in serving mode to validate `model_hash`, `prompt_policy`, and effective
-`prompt_layout` fail-closed at startup and apply per-question calibrations to `/v1/systemone` requests (ADR-0018).
+suggested confidence thresholds, and write a schema v1 calibration JSON file. Pass `--calibration-file <path>` (plus
+optional `--model-hash <sha256>` when serving with `managed`/`ollama` backends that do not implement
+`IModelIdentityProvider`, and optional `--require-all-calibrated`) in serving mode to validate `model_hash`,
+`prompt_policy`, and effective `prompt_layout` fail-closed at startup and apply per-question calibrations to
+`/v1/systemone` requests (use `--policy state-first-v1` for multi-question calibrated requests; ADR-0018).
 
 Dedicated embeddings model: pass `--embedding-gguf PATH_OR_TAG` (and optional `--embedding-model NAME` and
 `--embedding-context-size N`) to serve `POST /v1/embeddings` from a dedicated `LlamaEmbedder` GGUF (respecting

@@ -269,7 +269,15 @@ public shared class CalibrationWorkflow {
             evaluatedGroups[qid] = samples
         }
 
-        return FinalizeFitResult(modelHash, modelId, effectiveLayoutName, opts, groups, evaluatedGroups)
+        return FinalizeFitResult(
+            modelHash,
+            modelId,
+            effectiveLayoutName,
+            opts,
+            groups,
+            evaluatedGroups,
+            cancellationToken
+        )
     }
 
     // Fits a CalibrationProfile asynchronously and returns both the profile and per-example predictions.
@@ -308,43 +316,80 @@ public shared class CalibrationWorkflow {
             evaluatedGroups[qid] = samples
         }
 
-        return FinalizeFitResult(modelHash, modelId, effectiveLayoutName, opts, groups, evaluatedGroups)
+        return FinalizeFitResult(
+            modelHash,
+            modelId,
+            effectiveLayoutName,
+            opts,
+            groups,
+            evaluatedGroups,
+            cancellationToken
+        )
     }
 
-    // Scans candidate TopProbability thresholds in ascending order to find the lowest threshold achieving
-    // selectiveAccuracy >= targetSelectiveAccuracy with coverage > 0 and coverage >= minSelectiveCoverage.
-    // Returns (nil, 0.0, 0.0) when no candidate threshold meets the target.
+    // Scans candidate TopProbability thresholds in ascending order in O(n log n) time to find the lowest
+    // threshold achieving selectiveAccuracy >= targetSelectiveAccuracy with coverage > 0 and
+    // coverage >= minSelectiveCoverage. Returns (nil, 0.0, 0.0) when no candidate threshold meets the target.
     public func SuggestConfidenceThreshold(
         confidences[]float64,
         correct[]bool,
         targetSelectiveAccuracy float64,
-        minSelectiveCoverage float64 = 0.0
+        minSelectiveCoverage float64 = 0.0,
+        cancellationToken CancellationToken = default(CancellationToken)
     )(threshold float64?, achievedSelectiveAccuracy float64, selectiveCoverage float64) {
+        cancellationToken.ThrowIfCancellationRequested()
         let n = Math.Min(confidences.Length, correct.Length)
         if n == 0 {
             return nil, 0.0, 0.0
         }
 
-        let candidates = [n + 1]float64
-        candidates[0] = 0.0
+        let sortedConfs = [n]float64
+        let sortedCorrect = [n]bool
+        var totalCorrect = 0
         for i in 0 ... n {
-            candidates[i + 1] = Math.Clamp(confidences[i], 0.0, 1.0)
-        }
-        Array.Sort(candidates)
-
-        var prev = -1.0
-        for i in 0 ... candidates.Length {
-            let tau = candidates[i]
-            if i > 0 && Math.Abs(tau - prev) <= 1e-15 {
-                continue
+            sortedConfs[i] = Math.Clamp(confidences[i], 0.0, 1.0)
+            let ok = correct[i]
+            sortedCorrect[i] = ok
+            if ok {
+                totalCorrect = totalCorrect + 1
             }
-            prev = tau
-            let (cov, acc) = DecisionMath.SelectiveAccuracyAtConfidence(confidences, correct, tau)
+        }
+        cancellationToken.ThrowIfCancellationRequested()
+
+        // First check threshold = 0.0 (all samples accepted, coverage = 1.0).
+        let fullAcc = float64(totalCorrect) / float64(n)
+        if 1.0 + 1e-12 >= minSelectiveCoverage && fullAcc + 1e-12 >= targetSelectiveAccuracy {
+            return 0.0, fullAcc, 1.0
+        }
+
+        Array.Sort[float64, bool](sortedConfs, sortedCorrect)
+        cancellationToken.ThrowIfCancellationRequested()
+
+        // Sweep ascending unique confidence thresholds: at groupStart, every item in [groupStart..n)
+        // has confidence >= tau and every item in [0..groupStart) has confidence < tau.
+        var remainingCorrect = totalCorrect
+        var idx = 0
+        while idx < n {
+            if (idx & 1023) == 0 {
+                cancellationToken.ThrowIfCancellationRequested()
+            }
+            let tau = sortedConfs[idx]
+            let accepted = n - idx
+            let cov = float64(accepted) / float64(n)
+            let acc = float64(remainingCorrect) / float64(accepted)
             if cov > 0.0 && cov + 1e-12 >= minSelectiveCoverage && acc + 1e-12 >= targetSelectiveAccuracy {
                 return tau, acc, cov
             }
+            // Drop all samples tied at tau before advancing to the next strictly higher threshold.
+            while idx < n && sortedConfs[idx] == tau {
+                if sortedCorrect[idx] {
+                    remainingCorrect = remainingCorrect - 1
+                }
+                idx = idx + 1
+            }
         }
 
+        cancellationToken.ThrowIfCancellationRequested()
         return nil, 0.0, 0.0
     }
 
@@ -632,8 +677,10 @@ public shared class CalibrationWorkflow {
         effectiveLayoutName string,
         opts CalibrationFitOptions,
         groups map[string, List[IndexedExample]],
-        evaluatedGroups map[string, List[EvaluatedCalibrationSample]]
+        evaluatedGroups map[string, List[EvaluatedCalibrationSample]],
+        cancellationToken CancellationToken
     ) CalibrationFitResult {
+        cancellationToken.ThrowIfCancellationRequested()
         let profile = CalibrationProfile()
         profile.SchemaVersion = CalibrationProfile.CurrentSchemaVersion
         profile.ModelHash = modelHash
@@ -652,29 +699,34 @@ public shared class CalibrationWorkflow {
         Array.Sort(sortedQids, StringComparer.Ordinal)
 
         for i in 0 ... sortedQids.Length {
+            cancellationToken.ThrowIfCancellationRequested()
             let qid = sortedQids[i]
             let samples = evaluatedGroups[qid]
             let kind = samples[0].Example.Question.Kind
             let qRes = if kind == QuestionKind.Choice {
-                FitChoiceQuestion(qid, samples, opts)
+                FitChoiceQuestion(qid, samples, opts, cancellationToken)
             } else if kind == QuestionKind.Score {
-                FitScoreQuestion(qid, samples, opts)
+                FitScoreQuestion(qid, samples, opts, cancellationToken)
             } else {
-                FitNoulQuestion(qid, samples, opts)
+                FitNoulQuestion(qid, samples, opts, cancellationToken)
             }
             profile.Entries[qid] = qRes.Entry
             questionResults[qid] = qRes
         }
 
+        cancellationToken.ThrowIfCancellationRequested()
         profile.Validate()
+        cancellationToken.ThrowIfCancellationRequested()
         return CalibrationFitResult(profile, questionResults)
     }
 
     private func FitChoiceQuestion(
         questionId string,
         samples List[EvaluatedCalibrationSample],
-        opts CalibrationFitOptions
+        opts CalibrationFitOptions,
+        cancellationToken CancellationToken
     ) CalibrationQuestionFitResult {
+        cancellationToken.ThrowIfCancellationRequested()
         let count = samples.Count
         let goldIndices = [count]int32
         var maxBranches = 1
@@ -723,7 +775,8 @@ public shared class CalibrationWorkflow {
         }
 
         // Fit temperature minimizing exact post-averaging multiclass NLL.
-        let fittedTemp = if maxBranches == 1 {
+        cancellationToken.ThrowIfCancellationRequested()
+        let fittedTemp = if maxBranches == 1 && !cancellationToken.CanBeCanceled {
             let debiasedRows = [count][]float64
             for i in 0 ... count {
                 let raw = samples[i].Results[0].LabelLogits
@@ -750,7 +803,8 @@ public shared class CalibrationWorkflow {
                 opts.MinTemperature,
                 opts.MaxTemperature,
                 opts.GridSteps,
-                t -> EvaluateMulticlassSampleNll(samples, goldIndices, true, t, optBiases)
+                t -> EvaluateMulticlassSampleNll(samples, goldIndices, true, t, optBiases),
+                cancellationToken
             )
         }
 
@@ -804,9 +858,11 @@ public shared class CalibrationWorkflow {
             confsAfter,
             correctAfter,
             opts.TargetSelectiveAccuracy,
-            opts.MinSelectiveCoverage
+            opts.MinSelectiveCoverage,
+            cancellationToken
         )
 
+        cancellationToken.ThrowIfCancellationRequested()
         let metrics = CalibrationEntryMetrics()
         metrics.SampleCount = count
         metrics.AccuracyBefore = float64(hitsBefore) / float64(count)
@@ -839,8 +895,10 @@ public shared class CalibrationWorkflow {
     private func FitScoreQuestion(
         questionId string,
         samples List[EvaluatedCalibrationSample],
-        opts CalibrationFitOptions
+        opts CalibrationFitOptions,
+        cancellationToken CancellationToken
     ) CalibrationQuestionFitResult {
+        cancellationToken.ThrowIfCancellationRequested()
         let count = samples.Count
         let goldIndices = [count]int32
         var maxBranches = 1
@@ -879,7 +937,8 @@ public shared class CalibrationWorkflow {
             nil
         }
 
-        let fittedTemp = if maxBranches == 1 {
+        cancellationToken.ThrowIfCancellationRequested()
+        let fittedTemp = if maxBranches == 1 && !cancellationToken.CanBeCanceled {
             let debiasedRows = [count][]float64
             for i in 0 ... count {
                 let raw = samples[i].Results[0].LabelLogits
@@ -906,7 +965,8 @@ public shared class CalibrationWorkflow {
                 opts.MinTemperature,
                 opts.MaxTemperature,
                 opts.GridSteps,
-                t -> EvaluateMulticlassSampleNll(samples, goldIndices, false, t, optBiases)
+                t -> EvaluateMulticlassSampleNll(samples, goldIndices, false, t, optBiases),
+                cancellationToken
             )
         }
 
@@ -959,9 +1019,11 @@ public shared class CalibrationWorkflow {
             confsAfter,
             correctAfter,
             opts.TargetSelectiveAccuracy,
-            opts.MinSelectiveCoverage
+            opts.MinSelectiveCoverage,
+            cancellationToken
         )
 
+        cancellationToken.ThrowIfCancellationRequested()
         let metrics = CalibrationEntryMetrics()
         metrics.SampleCount = count
         metrics.AccuracyBefore = float64(hitsBefore) / float64(count)
@@ -994,8 +1056,10 @@ public shared class CalibrationWorkflow {
     private func FitNoulQuestion(
         questionId string,
         samples List[EvaluatedCalibrationSample],
-        opts CalibrationFitOptions
+        opts CalibrationFitOptions,
+        cancellationToken CancellationToken
     ) CalibrationQuestionFitResult {
+        cancellationToken.ThrowIfCancellationRequested()
         let count = samples.Count
         let expected = [count]bool
         for i in 0 ... count {
@@ -1010,7 +1074,8 @@ public shared class CalibrationWorkflow {
                 opts.MinTemperature,
                 opts.MaxTemperature,
                 opts.GridSteps,
-                t -> EvaluateRatingNoulNll(samples, expected, t)
+                t -> EvaluateRatingNoulNll(samples, expected, t),
+                cancellationToken
             )
             fittedBias = 0.0
         } else {
@@ -1037,7 +1102,8 @@ public shared class CalibrationWorkflow {
                 }
             }
 
-            if !anyReverse {
+            cancellationToken.ThrowIfCancellationRequested()
+            if !anyReverse && !cancellationToken.CanBeCanceled {
                 if opts.FitNoulBias {
                     let (t, b) = DecisionMath.FitPlattScaling(
                         fwdTrue,
@@ -1081,7 +1147,8 @@ public shared class CalibrationWorkflow {
                     opts.MinTemperature,
                     opts.MaxTemperature,
                     opts.MaxAbsNoulBias,
-                    opts.PlattGridSteps
+                    opts.PlattGridSteps,
+                    cancellationToken
                 )
                 fittedTemp = t
                 fittedBias = b
@@ -1090,7 +1157,8 @@ public shared class CalibrationWorkflow {
                     opts.MinTemperature,
                     opts.MaxTemperature,
                     opts.GridSteps,
-                    t -> EvaluatePermutedNoulNll(fwdTrue, fwdFalse, revTrue, revFalse, hasReverse, expected, t, 0.0)
+                    t -> EvaluatePermutedNoulNll(fwdTrue, fwdFalse, revTrue, revFalse, hasReverse, expected, t, 0.0),
+                    cancellationToken
                 )
                 fittedBias = 0.0
             }
@@ -1157,9 +1225,11 @@ public shared class CalibrationWorkflow {
             confsAfter,
             correctAfter,
             opts.TargetSelectiveAccuracy,
-            opts.MinSelectiveCoverage
+            opts.MinSelectiveCoverage,
+            cancellationToken
         )
 
+        cancellationToken.ThrowIfCancellationRequested()
         let metrics = CalibrationEntryMetrics()
         metrics.SampleCount = count
         metrics.AccuracyBefore = float64(hitsBefore) / float64(count)
@@ -1385,8 +1455,10 @@ public shared class CalibrationWorkflow {
         minTemp float64,
         maxTemp float64,
         steps int32,
-        objective(float64) -> float64
+        objective(float64) -> float64,
+        cancellationToken CancellationToken
     ) float64 {
+        cancellationToken.ThrowIfCancellationRequested()
         let lo = if minTemp > 1e-4 {
             minTemp
         } else {
@@ -1409,6 +1481,7 @@ public shared class CalibrationWorkflow {
         var bestTemp = lo
         var bestNll = objective(lo)
         for k in 1 ... gridSteps + 1 {
+            cancellationToken.ThrowIfCancellationRequested()
             let t = lo + (hi - lo) * (float64(k) / float64(gridSteps))
             let nll = objective(t)
             if nll < bestNll {
@@ -1436,6 +1509,7 @@ public shared class CalibrationWorkflow {
         var fc = objective(c)
         var fd = objective(d)
         for iter in 0 ... 32 {
+            cancellationToken.ThrowIfCancellationRequested()
             if fc < fd {
                 b = d
                 d = c
@@ -1450,6 +1524,7 @@ public shared class CalibrationWorkflow {
                 fd = objective(d)
             }
         }
+        cancellationToken.ThrowIfCancellationRequested()
         let mid = 0.5 * (a + b)
         if objective(mid) < bestNll {
             bestTemp = mid
@@ -1467,8 +1542,10 @@ public shared class CalibrationWorkflow {
         minTemp float64,
         maxTemp float64,
         maxAbsBias float64,
-        steps int32
+        steps int32,
+        cancellationToken CancellationToken
     )(temperature float64, logitBias float64) {
+        cancellationToken.ThrowIfCancellationRequested()
         let loT = if minTemp > 1e-4 {
             minTemp
         } else {
@@ -1490,11 +1567,12 @@ public shared class CalibrationWorkflow {
             20
         }
 
-        var bestT = 1.0
+        var bestT = Math.Clamp(1.0, loT, hiT)
         var bestB = 0.0
         var bestNll = EvaluatePermutedNoulNll(fwdTrue, fwdFalse, revTrue, revFalse, hasReverse, expected, bestT, bestB)
 
         for tIdx in 0 ... gridSteps + 1 {
+            cancellationToken.ThrowIfCancellationRequested()
             let t = loT + (hiT - loT) * (float64(tIdx) / float64(gridSteps))
             for bIdx in 0 ... gridSteps + 1 {
                 let b = -absB + (2.0 * absB) * (float64(bIdx) / float64(gridSteps))
@@ -1512,6 +1590,7 @@ public shared class CalibrationWorkflow {
         let stepB = (2.0 * absB) / float64(gridSteps)
 
         for pass in 0 ... 3 {
+            cancellationToken.ThrowIfCancellationRequested()
             var ba = Math.Max(-absB, bestB - stepB)
             var bb = Math.Min(absB, bestB + stepB)
             var bc = bb - invPhi * (bb - ba)
@@ -1519,6 +1598,7 @@ public shared class CalibrationWorkflow {
             var fbc = EvaluatePermutedNoulNll(fwdTrue, fwdFalse, revTrue, revFalse, hasReverse, expected, bestT, bc)
             var fbd = EvaluatePermutedNoulNll(fwdTrue, fwdFalse, revTrue, revFalse, hasReverse, expected, bestT, bd)
             for iter in 0 ... 20 {
+                cancellationToken.ThrowIfCancellationRequested()
                 if fbc < fbd {
                     bb = bd
                     bd = bc
@@ -1556,6 +1636,7 @@ public shared class CalibrationWorkflow {
             var ftc = EvaluatePermutedNoulNll(fwdTrue, fwdFalse, revTrue, revFalse, hasReverse, expected, tc, bestB)
             var ftd = EvaluatePermutedNoulNll(fwdTrue, fwdFalse, revTrue, revFalse, hasReverse, expected, td, bestB)
             for iter in 0 ... 20 {
+                cancellationToken.ThrowIfCancellationRequested()
                 if ftc < ftd {
                     tb = td
                     td = tc

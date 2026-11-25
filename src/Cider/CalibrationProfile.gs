@@ -13,6 +13,7 @@ public enum CalibrationMismatchKind {
     MissingModelIdentity,
     PromptLayout,
     PromptPolicy,
+    IncompatibleMultiQuestionPolicy,
     QuestionType,
     LabelBiasLength,
     NoulStrategy,

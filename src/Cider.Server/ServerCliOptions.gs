@@ -54,6 +54,7 @@ public class ServerCliOptions {
     public var StateTruncation StateTruncationPolicy = StateTruncationPolicy.Reject
     public var StateTruncationHeadRatio float64 = 0.5
     public var CalibrationFile string? = nil
+    public var ModelHash string? = nil
     public var RequireAllQuestionsCalibrated bool = false
 
     // Resolves the server API key from --api-key-file, --api-key-stdin, deprecated --api-key,
@@ -177,6 +178,9 @@ public class ServerCliOptions {
             options.MaxContextTokens = ContextSize
         }
         options.RequireAllQuestionsCalibrated = RequireAllQuestionsCalibrated
+        if let mh = ModelHash && mh.Length > 0 {
+            options.ExpectedModelHash = mh
+        }
     }
 
     // Loads and validates --calibration-file onto client at server startup (fail-closed on model_hash,
@@ -185,7 +189,7 @@ public class ServerCliOptions {
         guard let calPath = CalibrationFile && !string.IsNullOrWhiteSpace(calPath) else {
             return nil
         }
-        let profile = client.LoadCalibration(calPath)
+        let profile = client.LoadCalibration(calPath, ModelHash)
         client.RequireAllQuestionsCalibrated = RequireAllQuestionsCalibrated
 
         if profile.PromptPolicy != client.DefaultOptions.Policy {
@@ -657,6 +661,19 @@ public class ServerCliOptions {
                     }
                     opts.CalibrationFile = args[i + 1].Trim()
                     i = i + 2
+                } else if arg == "--model-hash" {
+                    if i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]) {
+                        throw ArgumentException("Missing or empty value for --model-hash", "modelHash")
+                    }
+                    let rawHash = args[i + 1].Trim()
+                    if !CalibrationProfile.IsValidSha256Hex(rawHash) {
+                        throw ArgumentException(
+                            "--model-hash must be a 64-character lowercase SHA-256 hex digest (got '$rawHash').",
+                            "modelHash"
+                        )
+                    }
+                    opts.ModelHash = rawHash
+                    i = i + 2
                 } else if arg == "--require-all-calibrated" {
                     opts.RequireAllQuestionsCalibrated = true
                     i = i + 1
@@ -746,6 +763,8 @@ Prompt, cache, and budgeting options:
   --state-truncation POLICY        reject | middle | head | tail (default: reject)
   --state-truncation-head-ratio R  Fraction of state kept at head under middle truncation (0..1; default: 0.5)
   --calibration-file PATH          Versioned JSON calibration profile to validate at startup and apply per question_id
+  --model-hash SHA256              Explicit 64-char lowercase SHA-256 hex model hash for --calibration-file verification
+                                   (required for backends without IModelIdentityProvider; verified against backend if supported)
   --require-all-calibrated         Reject requests containing any question_id absent from --calibration-file
 `
     }
