@@ -149,6 +149,19 @@ public shared class LlamaCppInterop {
     public const LLAMA_STATE_SEQ_FLAGS_ON_DEVICE uint32 = 2U
     public const LLAMA_DEFAULT_SEED uint32 = 0xFFFFFFFFU
 
+    // enum llama_pooling_type values from llama.h (b12110).
+    public const LLAMA_POOLING_TYPE_UNSPECIFIED int32 = -1
+    public const LLAMA_POOLING_TYPE_NONE int32 = 0
+    public const LLAMA_POOLING_TYPE_MEAN int32 = 1
+    public const LLAMA_POOLING_TYPE_CLS int32 = 2
+    public const LLAMA_POOLING_TYPE_LAST int32 = 3
+    public const LLAMA_POOLING_TYPE_RANK int32 = 4
+
+    // enum llama_attention_type values from llama.h (b12110).
+    public const LLAMA_ATTENTION_TYPE_UNSPECIFIED int32 = -1
+    public const LLAMA_ATTENTION_TYPE_CAUSAL int32 = 0
+    public const LLAMA_ATTENTION_TYPE_NON_CAUSAL int32 = 1
+
     // ggml_log_level values from ggml.h (b12110).
     public const GGML_LOG_LEVEL_NONE int32 = 0
     public const GGML_LOG_LEVEL_DEBUG int32 = 1
@@ -1172,6 +1185,60 @@ public shared class LlamaCppInterop {
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_model_is_hybrid(model nint) uint8;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_model_n_embd(model nint) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_model_n_embd_out(model nint) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_model_has_encoder(model nint) uint8;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_model_has_decoder(model nint) uint8;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_pooling_type(ctx nint) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_set_embeddings(ctx nint, @MarshalAs(UnmanagedType.U1) embeddings bool);
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_set_causal_attn(ctx nint, @MarshalAs(UnmanagedType.U1) causalAttn bool);
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_encode(ctx nint, batch LlamaBatch) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_get_embeddings(ctx nint) nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_get_embeddings_ith(ctx nint, i int32) nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_get_embeddings_seq(ctx nint, seqId int32) nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_n_batch(ctx nint) uint32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_n_ubatch(ctx nint) uint32;
+
+    // Reads the output embedding dimension of a loaded llama_model (preferring llama_model_n_embd_out
+    // for deepstack/projected models and falling back to llama_model_n_embd).
+    public func ReadModelEmbeddingDimensions(model nint) int32 {
+        if model == IntPtr.Zero {
+            return 0
+        }
+        try {
+            let embdOut = llama_model_n_embd_out(model)
+            if embdOut > 0 {
+                return embdOut
+            }
+        } catch (EntryPointNotFoundException) { }
+        return llama_model_n_embd(model)
+    }
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_tokenize(

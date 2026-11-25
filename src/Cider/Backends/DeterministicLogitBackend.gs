@@ -2,18 +2,24 @@ package Cider
 
 import System
 import System.Collections.Generic
+import System.Security.Cryptography
+import System.Text
 import System.Threading
 import System.Threading.Tasks
 
-// Programmable in-memory ILogitBackend for deterministic unit testing, calibration fitting,
-// permutation-invariance testing, token budgeting tests, and low-label-mass fault injection.
-public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend {
+// Programmable in-memory ILogitBackend and IEmbeddingBackend for deterministic unit testing, calibration
+// fitting, permutation-invariance testing, token budgeting tests, and low-label-mass fault injection.
+public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend, IEmbeddingBackend {
     public var ModelVersion string = "cider-deterministic-1.0"
     public var DefaultLabelMass float64 = 0.99
     public var PositionBiasFirstSlot float64 = 0.0
     public var SlotPositionBiases[]float64 = []float64{}
     public var SimulatedSharedPrefixTokens int32 = 64
     public var SimulatedSuffixTokens int32 = 16
+    // Configurable embedding vector dimensionality for deterministic embedding tests (must be > 0).
+    public var EmbeddingDimensions int32 = 64
+    // Optional explicit SHA-256 hex model hash override for deterministic embedding provenance tests.
+    public var EmbeddingModelHash string? = nil
     // Configurable context window in tokens (0 = unbounded by default).
     private var contextWindowTokens int32 = 0
     // Optional custom token counter (text, addSpecial, parseSpecial) -> token count for deterministic tests.
@@ -124,6 +130,92 @@ public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend {
                 }
             }
             return tokens
+        }
+
+        // Deterministic lexical feature-hashing embedding used for CI-safe unit and server tests.
+        // Produces stable dimensions, responds to token overlap for cosine-similarity sanity checks,
+        // and distinguishes Mean / Last / Cls pooling modes deterministically.
+        internal func ComputeDeterministicEmbedding(text string, dimensions int32, pooling EmbeddingPooling)[]float32 {
+            let accum = [dimensions]float64
+            let poolingTag = EmbeddingMath.FormatPoolingWireName(pooling)
+            let parts = text.ToLowerInvariant().Split(
+                []char{
+                    ' ',
+                    '\t',
+                    '\r',
+                    '\n',
+                    ',',
+                    '.',
+                    '!',
+                    '?',
+                    ';',
+                    ':',
+                    '"',
+                    '\'',
+                    '(',
+                    ')',
+                    '[',
+                    ']',
+                    '{',
+                    '}',
+                    '/',
+                    '-'
+                },
+                StringSplitOptions.RemoveEmptyEntries
+            )
+
+            if parts.Length == 0 {
+                let hash = SHA256.HashData(Encoding.UTF8.GetBytes("empty:$poolingTag"))
+                let vec = [dimensions]float32
+                for d in 0 ... dimensions {
+                    let b = hash[d % hash.Length]
+                    vec[d] = (float32(b) / 127.5F) - 1.0F
+                }
+                return vec
+            }
+
+            let startIdx = if pooling == EmbeddingPooling.Last {
+                parts.Length - 1
+            } else {
+                0
+            }
+            let endIdx = if pooling == EmbeddingPooling.Cls {
+                1
+            } else {
+                parts.Length
+            }
+
+            var termCount = 0
+            for idx in startIdx ... endIdx {
+                let token = parts[idx]
+                let hash = SHA256.HashData(Encoding.UTF8.GetBytes("$poolingTag:$token"))
+                // Sparse signed feature hashing (hashing trick): each token projects onto 2 deterministic
+                // coordinates so texts sharing words reliably achieve higher cosine similarity than disjoint texts.
+                let probes = Math.Min(2, dimensions)
+                for p in 0 ... probes {
+                    let b0 = int32(hash[(p * 4) % hash.Length])
+                    let b1 = int32(hash[(p * 4 + 1) % hash.Length])
+                    let coord = ((b0 << 8) | b1) % dimensions
+                    let sign = if (hash[(p * 4 + 2) % hash.Length] & uint8(1)) == uint8(0) {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                    accum[coord] = accum[coord] + sign
+                }
+                termCount = termCount + 1
+            }
+
+            let scale = if termCount > 0 {
+                1.0 / float64(termCount)
+            } else {
+                1.0
+            }
+            let vec = [dimensions]float32
+            for d in 0 ... dimensions {
+                vec[d] = float32(accum[d] * scale)
+            }
+            return vec
         }
     }
 
@@ -240,5 +332,79 @@ public class DeterministicLogitBackend : ILogitBackend, ITokenCountingBackend {
             return Task.FromCanceled[BatchScoreResult](cancellationToken)
         }
         return Task.FromResult[BatchScoreResult](ScoreBatch(batch, request, cancellationToken))
+    }
+
+    public func Embed(
+        texts[]string,
+        options EmbeddingOptions? = nil,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) EmbeddingBatchResult {
+        cancellationToken.ThrowIfCancellationRequested()
+        let opts = options ?? EmbeddingOptions()
+        let dims = if EmbeddingDimensions > 0 {
+            EmbeddingDimensions
+        } else {
+            throw ArgumentOutOfRangeException(
+                "EmbeddingDimensions",
+                EmbeddingDimensions,
+                "EmbeddingDimensions must be > 0"
+            )
+        }
+        let resolvedPooling = if opts.Pooling == EmbeddingPooling.Auto {
+            EmbeddingPooling.Mean
+        } else {
+            opts.Pooling
+        }
+        let modelHash = if let explicitHash = EmbeddingModelHash && explicitHash.Length > 0 {
+            explicitHash
+        } else {
+            EmbeddingMath.Sha256HexUtf8(ModelVersion)
+        }
+
+        let count = texts.Length
+        let embeddings = [count][]float32
+        var totalPromptTokens = 0
+
+        for i in 0 ... count {
+            cancellationToken.ThrowIfCancellationRequested()
+            let text = texts[i] ?? ""
+            var tokenCount = CountTokens(text, opts.AddSpecialTokens, false)
+            if contextWindowTokens > 0 && tokenCount > contextWindowTokens {
+                if !opts.TruncateToContext {
+                    throw StateTooLargeException(
+                        contextWindowTokens,
+                        tokenCount,
+                        tokenCount,
+                        contextWindowTokens,
+                        "Embedding input at index $i requires $tokenCount tokens, exceeding context window of $contextWindowTokens tokens"
+                    )
+                }
+                tokenCount = contextWindowTokens
+            }
+            totalPromptTokens = totalPromptTokens + tokenCount
+            let vec = DeterministicLogitBackend.ComputeDeterministicEmbedding(text, dims, resolvedPooling)
+            if opts.Normalize {
+                EmbeddingMath.L2NormalizeInPlace(vec)
+            }
+            embeddings[i] = vec
+        }
+
+        let res = EmbeddingBatchResult()
+        res.Embeddings = embeddings
+        res.Dimensions = dims
+        res.PromptTokens = totalPromptTokens
+        res.Provenance = EmbeddingProvenance(ModelVersion, modelHash, resolvedPooling, opts.Normalize, dims)
+        return res
+    }
+
+    public func EmbedAsync(
+        texts[]string,
+        options EmbeddingOptions? = nil,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) Task[EmbeddingBatchResult] {
+        if cancellationToken.IsCancellationRequested {
+            return Task.FromCanceled[EmbeddingBatchResult](cancellationToken)
+        }
+        return Task.FromResult[EmbeddingBatchResult](Embed(texts, options, cancellationToken))
     }
 }

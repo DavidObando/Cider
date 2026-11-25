@@ -1,0 +1,609 @@
+package Cider.Tests
+
+import Cider
+import Cider.Native
+import Cider.Server
+import System
+import System.Collections.Generic
+import System.IO
+import System.Net
+import System.Net.Http
+import System.Net.Sockets
+import System.Text
+import System.Text.Json
+import System.Threading
+import System.Threading.Tasks
+import Xunit
+
+// Stub ILogitBackend that intentionally does NOT implement IEmbeddingBackend (for HTTP 501 tests).
+internal class NonEmbeddingStubBackend : ILogitBackend {
+    public func Name() string -> "stub-no-embeddings"
+
+    public func ScoreBatch(batch PlannedPromptBatch, request DecisionRequest) BatchScoreResult {
+        let res = BatchScoreResult()
+        res.ModelVersion = "stub-1.0"
+        return res
+    }
+}
+
+// Slow IEmbeddingBackend stub for testing HTTP 504 timeout and HTTP 499 cancellation behavior.
+internal class CancellableSlowEmbeddingBackend : IEmbeddingBackend {
+    public var DelayMs int32 = 5000
+
+    public func Embed(
+        texts[]string,
+        options EmbeddingOptions? = nil,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) EmbeddingBatchResult {
+        cancellationToken.WaitHandle.WaitOne(DelayMs)
+        cancellationToken.ThrowIfCancellationRequested()
+        let res = EmbeddingBatchResult()
+        res.Dimensions = 4
+        res.Embeddings = [][]float32{[]float32{1.0F, 0.0F, 0.0F, 0.0F}}
+        res.PromptTokens = 1
+        res.Provenance = EmbeddingProvenance("slow-stub", "0", EmbeddingPooling.Mean, true, 4)
+        return res
+    }
+
+    public async func EmbedAsync(
+        texts[]string,
+        options EmbeddingOptions? = nil,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) EmbeddingBatchResult {
+        await Task.Delay(DelayMs, cancellationToken).ConfigureAwait(false)
+        let res = EmbeddingBatchResult()
+        res.Dimensions = 4
+        res.Embeddings = [][]float32{[]float32{1.0F, 0.0F, 0.0F, 0.0F}}
+        res.PromptTokens = 1
+        res.Provenance = EmbeddingProvenance("slow-stub", "0", EmbeddingPooling.Mean, true, 4)
+        return res
+    }
+}
+
+public class EmbeddingsTests {
+    shared {
+        private func FindShortWorkspaceRoot() string {
+            var dir = Directory.GetCurrentDirectory()
+            while dir.Length > 0 {
+                if File.Exists(Path.Combine(dir, "Cider.slnx")) {
+                    return dir
+                }
+                let parent = Path.GetDirectoryName(dir)
+                if let p = parent && p != dir {
+                    dir = p
+                } else {
+                    break
+                }
+            }
+            return Directory.GetCurrentDirectory()
+        }
+
+        private func MakeShortScratchDir(prefix string) string {
+            let root = FindShortWorkspaceRoot()
+            let dir = Path.Combine(root, "." + prefix + Guid.NewGuid().ToString("N")[.. 4])
+            Directory.CreateDirectory(dir)
+            return dir
+        }
+
+        private func SendRawUnixHttpAsync(socketPath string, rawHttp string) Task[string] {
+            return Task.Run[string](
+                async () -> {
+                    using let sock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+                    await sock.ConnectAsync(UnixDomainSocketEndPoint(socketPath)).ConfigureAwait(false)
+                    using let ns = NetworkStream(sock, false)
+                    let reqBytes = Encoding.UTF8.GetBytes(rawHttp)
+                    await ns.WriteAsync(reqBytes, 0, reqBytes.Length).ConfigureAwait(false)
+                    await ns.FlushAsync().ConfigureAwait(false)
+                    using let reader = StreamReader(ns, Encoding.UTF8)
+                    return await reader.ReadToEndAsync().ConfigureAwait(false)
+                }
+            )
+        }
+    }
+
+    @Fact
+    public func EmbeddingMath_L2Normalize_HandlesUnitZeroEmptyAndPreservesInput() {
+        let input = []float32{3.0F, 4.0F}
+        let norm = EmbeddingMath.L2Normalize(input)
+
+        Assert.Equal(3.0F, input[0])
+        Assert.Equal(4.0F, input[1])
+        Assert.InRange(Math.Abs(float64(norm[0]) - 0.6), 0.0, 1e-6)
+        Assert.InRange(Math.Abs(float64(norm[1]) - 0.8), 0.0, 1e-6)
+        Assert.InRange(Math.Abs(EmbeddingMath.L2Norm(norm) - 1.0), 0.0, 1e-6)
+
+        let zero = []float32{0.0F, 0.0F, 0.0F}
+        let normZero = EmbeddingMath.L2Normalize(zero)
+        Assert.Equal(3, normZero.Length)
+        for v in normZero {
+            Assert.False(Single.IsNaN(v))
+            Assert.False(Single.IsInfinity(v))
+            Assert.Equal(0.0F, v)
+        }
+
+        let empty = EmbeddingMath.L2Normalize([]float32{})
+        Assert.Empty(empty)
+        Assert.Equal(0.0, EmbeddingMath.L2Norm(empty))
+    }
+
+    @Fact
+    public func EmbeddingMath_CosineSimilarity_CoversIdenticalOrthogonalOppositeZeroAndMismatch() {
+        let a = []float32{1.0F, 2.0F, 3.0F}
+        let aScaled = []float32{2.0F, 4.0F, 6.0F}
+        let aOpp = []float32{-1.0F, -2.0F, -3.0F}
+        let x = []float32{1.0F, 0.0F, 0.0F}
+        let y = []float32{0.0F, 1.0F, 0.0F}
+        let zero = []float32{0.0F, 0.0F, 0.0F}
+
+        Assert.InRange(Math.Abs(EmbeddingMath.CosineSimilarity(a, a) - 1.0), 0.0, 1e-6)
+        Assert.InRange(Math.Abs(EmbeddingMath.CosineSimilarity(a, aScaled) - 1.0), 0.0, 1e-6)
+        Assert.InRange(Math.Abs(EmbeddingMath.CosineSimilarity(a, aOpp) + 1.0), 0.0, 1e-6)
+        Assert.InRange(Math.Abs(EmbeddingMath.CosineSimilarity(x, y)), 0.0, 1e-6)
+
+        let zeroSim = EmbeddingMath.CosineSimilarity(a, zero)
+        Assert.False(Double.IsNaN(zeroSim))
+        Assert.Equal(0.0, zeroSim)
+        Assert.Equal(0.0, EmbeddingMath.CosineSimilarity([]float32{}, []float32{}))
+
+        Assert.Throws[ArgumentException](() -> EmbeddingMath.CosineSimilarity([]float32{1.0F, 2.0F}, []float32{1.0F}))
+    }
+
+    @Fact
+    public func EmbeddingMath_PoolingWireNameRoundTrip() {
+        Assert.Equal("auto", EmbeddingMath.FormatPoolingWireName(EmbeddingPooling.Auto))
+        Assert.Equal("mean", EmbeddingMath.FormatPoolingWireName(EmbeddingPooling.Mean))
+        Assert.Equal("last", EmbeddingMath.FormatPoolingWireName(EmbeddingPooling.Last))
+        Assert.Equal("cls", EmbeddingMath.FormatPoolingWireName(EmbeddingPooling.Cls))
+
+        let (okMean, pMean) = EmbeddingMath.TryParsePoolingWireName("MEAN")
+        Assert.True(okMean)
+        Assert.Equal(EmbeddingPooling.Mean, pMean)
+
+        let (okLast, pLast) = EmbeddingMath.TryParsePoolingWireName(" last ")
+        Assert.True(okLast)
+        Assert.Equal(EmbeddingPooling.Last, pLast)
+
+        let (okBad, _) = EmbeddingMath.TryParsePoolingWireName("max")
+        Assert.False(okBad)
+    }
+
+    @Fact
+    public async func DeterministicLogitBackend_EmbedAndEmbedAsync_StableDimensionsProvenanceAndCancellation() {
+        let backend = DeterministicLogitBackend()
+        backend.EmbeddingDimensions = 48
+        backend.ModelVersion = "det-embed-v1"
+
+        let texts = []string{
+            "Customer was charged twice on invoice 912 and needs a refund",
+            "Duplicate invoice charge refund request from customer",
+            "How to prune tomato plants in summer vegetable gardening"
+        }
+
+        let res = backend.Embed(texts)
+        let resAsync = await backend.EmbedAsync(texts)
+
+        Assert.Equal(48, res.Dimensions)
+        Assert.Equal(3, res.Embeddings.Length)
+        Assert.True(res.PromptTokens > 0)
+        Assert.Equal("det-embed-v1", res.Provenance.ModelId)
+        Assert.Equal(64, res.Provenance.ModelHash.Length)
+        Assert.Equal(EmbeddingPooling.Mean, res.Provenance.Pooling)
+        Assert.True(res.Provenance.Normalized)
+        Assert.Equal(48, res.Provenance.Dimensions)
+
+        for i in 0 ... 3 {
+            Assert.Equal(48, res.Embeddings[i].Length)
+            Assert.InRange(Math.Abs(EmbeddingMath.L2Norm(res.Embeddings[i]) - 1.0), 0.0, 1e-5)
+            Assert.InRange(
+                Math.Abs(EmbeddingMath.CosineSimilarity(res.Embeddings[i], resAsync.Embeddings[i]) - 1.0),
+                0.0,
+                1e-6
+            )
+        }
+
+        let simRelated = EmbeddingMath.CosineSimilarity(res.Embeddings[0], res.Embeddings[1])
+        let simUnrelated = EmbeddingMath.CosineSimilarity(res.Embeddings[0], res.Embeddings[2])
+        Assert.True(simRelated > simUnrelated, "Expected related ($simRelated) > unrelated ($simUnrelated)")
+
+        // Pooling switch changes provenance and vector
+        let lastOpts = EmbeddingOptions()
+        lastOpts.Pooling = EmbeddingPooling.Last
+        lastOpts.Normalize = false
+        let lastRes = backend.Embed([]string{"invoice charge refund"}, lastOpts)
+        Assert.Equal(EmbeddingPooling.Last, lastRes.Provenance.Pooling)
+        Assert.False(lastRes.Provenance.Normalized)
+
+        // Empty batch returns empty embeddings with stable provenance
+        let emptyRes = backend.Embed([]string{})
+        Assert.Empty(emptyRes.Embeddings)
+        Assert.Equal(48, emptyRes.Dimensions)
+        Assert.Equal(0, emptyRes.PromptTokens)
+
+        // Context overflow throws StateTooLargeException unless TruncateToContext = true
+        backend.ContextWindowTokens = 4
+        Assert.Throws[StateTooLargeException](() -> backend.Embed([]string{"one two three four five six seven eight"}))
+        let truncOpts = EmbeddingOptions()
+        truncOpts.TruncateToContext = true
+        let truncRes = backend.Embed([]string{"one two three four five six seven eight"}, truncOpts)
+        Assert.Equal(4, truncRes.PromptTokens)
+
+        // Cancellation honored synchronously and asynchronously
+        using let cts = CancellationTokenSource()
+        cts.Cancel()
+        Assert.Throws[OperationCanceledException](() -> backend.Embed(texts, nil, cts.Token))
+        await Assert.ThrowsAnyAsync[OperationCanceledException](() -> backend.EmbedAsync(texts, nil, cts.Token))
+    }
+
+    @Fact
+    public async func SystemOneServer_EmbeddingsEndpoint_OpenAiShapeProvenanceOptionsAndErrors() {
+        let backend = DeterministicLogitBackend()
+        backend.EmbeddingDimensions = 32
+        backend.ContextWindowTokens = 12
+        let client = DecisionClient(backend, "cider-embed-test")
+        using let server = SystemOneServer(client, "cider-embed-test")
+        server.ApiKey = "secret-embed-key"
+
+        // 1. Unauthorized without Bearer token -> 401
+        let (unauthStatus, _, _) = server.HandleRawRequest("POST", "/v1/embeddings", nil, `{"input":"hello"}`)
+        Assert.Equal(401, unauthStatus)
+
+        let auth = "Bearer secret-embed-key"
+
+        // 2. Single string input -> OpenAI-compatible list shape + provenance
+        let (singleStatus, _, singleBody) = server.HandleRawRequest(
+            "POST",
+            "/v1/embeddings",
+            auth,
+            `{"model":"cider-embed-test","input":"duplicate invoice refund"}`
+        )
+        Assert.Equal(200, singleStatus)
+        using let singleDoc = JsonDocument.Parse(singleBody)
+        let sRoot = singleDoc.RootElement
+        Assert.Equal("list", sRoot.GetProperty("object").GetString())
+        Assert.Equal("cider-embed-test", sRoot.GetProperty("model").GetString())
+        let sData = sRoot.GetProperty("data")
+        Assert.Equal(1, sData.GetArrayLength())
+        Assert.Equal("embedding", sData[0].GetProperty("object").GetString())
+        Assert.Equal(0, sData[0].GetProperty("index").GetInt32())
+        Assert.Equal(32, sData[0].GetProperty("embedding").GetArrayLength())
+        Assert.True(sRoot.GetProperty("usage").GetProperty("prompt_tokens").GetInt32() > 0)
+        Assert.Equal(
+            sRoot.GetProperty("usage").GetProperty("prompt_tokens").GetInt32(),
+            sRoot.GetProperty("usage").GetProperty("total_tokens").GetInt32()
+        )
+        let sProv = sRoot.GetProperty("provenance")
+        Assert.Equal("mean", sProv.GetProperty("pooling").GetString())
+        Assert.True(sProv.GetProperty("normalized").GetBoolean())
+        Assert.Equal(32, sProv.GetProperty("dimensions").GetInt32())
+        Assert.Equal(64, (sProv.GetProperty("model_hash").GetString() ?? "").Length)
+
+        // 3. Array input with explicit pooling & normalize=false
+        let batchResp = await server.HandleRawRequestAsync(
+            "POST",
+            "/v1/embeddings",
+            auth,
+            `{"input":["invoice refund","gardening soil"],"pooling":"last","normalize":false}`
+        )
+        Assert.Equal(200, batchResp.StatusCode)
+        using let batchDoc = JsonDocument.Parse(batchResp.ResponseBody)
+        let bRoot = batchDoc.RootElement
+        Assert.Equal(2, bRoot.GetProperty("data").GetArrayLength())
+        Assert.Equal(0, bRoot.GetProperty("data")[0].GetProperty("index").GetInt32())
+        Assert.Equal(1, bRoot.GetProperty("data")[1].GetProperty("index").GetInt32())
+        Assert.Equal("last", bRoot.GetProperty("provenance").GetProperty("pooling").GetString())
+        Assert.False(bRoot.GetProperty("provenance").GetProperty("normalized").GetBoolean())
+
+        // 4. Validation errors (400 / 422 / 405)
+        let (badJsonStatus, _, _) = server.HandleRawRequest("POST", "/v1/embeddings", auth, "{not json")
+        Assert.Equal(400, badJsonStatus)
+
+        let (missingInputStatus, _, _) = server.HandleRawRequest("POST", "/v1/embeddings", auth, `{}`)
+        Assert.Equal(422, missingInputStatus)
+
+        let (emptyStrStatus, _, _) = server.HandleRawRequest("POST", "/v1/embeddings", auth, `{"input":""}`)
+        Assert.Equal(422, emptyStrStatus)
+
+        let (emptyArrStatus, _, _) = server.HandleRawRequest("POST", "/v1/embeddings", auth, `{"input":[]}`)
+        Assert.Equal(422, emptyArrStatus)
+
+        let (nonStrArrStatus, _, _) = server.HandleRawRequest("POST", "/v1/embeddings", auth, `{"input":[123]}`)
+        Assert.Equal(422, nonStrArrStatus)
+
+        let (badPoolStatus, _, _) = server.HandleRawRequest(
+            "POST",
+            "/v1/embeddings",
+            auth,
+            `{"input":"hello","pooling":"max"}`
+        )
+        Assert.Equal(422, badPoolStatus)
+
+        let (badNormStatus, _, _) = server.HandleRawRequest(
+            "POST",
+            "/v1/embeddings",
+            auth,
+            `{"input":"hello","normalize":"yes"}`
+        )
+        Assert.Equal(422, badNormStatus)
+
+        let (getMethodStatus, _, _) = server.HandleRawRequest("GET", "/v1/embeddings", auth, "")
+        Assert.Equal(405, getMethodStatus)
+
+        // 5. EnforceModelId rejects mismatch with 400
+        server.EnforceModelId = true
+        let (wrongModelStatus, _, _) = server.HandleRawRequest(
+            "POST",
+            "/v1/embeddings",
+            auth,
+            `{"model":"other-model","input":"hello"}`
+        )
+        Assert.Equal(400, wrongModelStatus)
+        server.EnforceModelId = false
+
+        // 6. Oversized text returns 413 state_too_large (and truncate_to_context succeeds)
+        let longText = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi"
+        let (tooLargeStatus, _, tooLargeBody) = server.HandleRawRequest(
+            "POST",
+            "/v1/embeddings",
+            auth,
+            "{\"input\":\"$longText\"}"
+        )
+        Assert.Equal(413, tooLargeStatus)
+        Assert.Contains("state_too_large", tooLargeBody)
+
+        let (truncOkStatus, _, _) = server.HandleRawRequest(
+            "POST",
+            "/v1/embeddings",
+            auth,
+            "{\"input\":\"$longText\",\"truncate_to_context\":true}"
+        )
+        Assert.Equal(200, truncOkStatus)
+    }
+
+    @Fact
+    public async func SystemOneServer_Embeddings_Returns501WithoutSupport_AndSupportsOverrideTimeoutCancel() {
+        let stub = NonEmbeddingStubBackend()
+        let client = DecisionClient(stub, "stub-model")
+        using let server = SystemOneServer(client, "stub-model")
+
+        // Without IEmbeddingBackend -> 501
+        let (status501, _, body501) = server.HandleRawRequest("POST", "/v1/embeddings", nil, `{"input":"hello"}`)
+        Assert.Equal(501, status501)
+        Assert.Contains("not_implemented", body501)
+
+        // Attaching a dedicated EmbeddingBackend enables /v1/embeddings even when decision backend lacks it
+        let dedicated = DeterministicLogitBackend()
+        dedicated.EmbeddingDimensions = 16
+        server.EmbeddingBackend = dedicated
+        server.EmbeddingModelId = "dedicated-embedder"
+        let (status200, _, body200) = server.HandleRawRequest("POST", "/v1/embeddings", nil, `{"input":"hello"}`)
+        Assert.Equal(200, status200)
+        using let doc = JsonDocument.Parse(body200)
+        Assert.Equal("dedicated-embedder", doc.RootElement.GetProperty("model").GetString())
+        Assert.Equal(16, doc.RootElement.GetProperty("provenance").GetProperty("dimensions").GetInt32())
+
+        // Timeout -> 504 deadline_exceeded; caller cancellation -> 499 cancelled
+        let slow = CancellableSlowEmbeddingBackend()
+        slow.DelayMs = 5000
+        server.EmbeddingBackend = slow
+
+        let timeoutResp = await server.HandleRawRequestAsync(
+            "POST",
+            "/v1/embeddings",
+            nil,
+            `{"input":"slow","timeout_ms":50}`
+        )
+        Assert.Equal(504, timeoutResp.StatusCode)
+        Assert.Contains("deadline_exceeded", timeoutResp.ResponseBody)
+
+        using let cts = CancellationTokenSource(50)
+        let cancelResp = await server.HandleRawRequestAsync(
+            "POST",
+            "/v1/embeddings",
+            nil,
+            `{"input":"slow"}`,
+            cts.Token
+        )
+        Assert.Equal(499, cancelResp.StatusCode)
+        Assert.Contains("cancelled", cancelResp.ResponseBody)
+    }
+
+    @Fact
+    public async func SystemOneServer_Embeddings_WorksOverLoopbackTcpAndUnixDomainSocket() {
+        let backend = DeterministicLogitBackend()
+        backend.EmbeddingDimensions = 24
+        let client = DecisionClient(backend, "ipc-embed-model")
+
+        // 1. Loopback TCP
+        using let tcpServer = SystemOneServer(client, "ipc-embed-model")
+        tcpServer.ApiKey = "tcp-embed-secret"
+        let port = tcpServer.Start(0)
+        using let http = HttpClient()
+        let reqMsg = HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:$port/v1/embeddings")
+        reqMsg.Headers.Add("Authorization", "Bearer tcp-embed-secret")
+        reqMsg.Content = StringContent(`{"input":["hello world","goodbye world"]}`, Encoding.UTF8, "application/json")
+        let tcpResp = await http.SendAsync(reqMsg)
+        Assert.Equal(HttpStatusCode.OK, tcpResp.StatusCode)
+        let tcpBody = await tcpResp.Content.ReadAsStringAsync()
+        using let tcpDoc = JsonDocument.Parse(tcpBody)
+        Assert.Equal("list", tcpDoc.RootElement.GetProperty("object").GetString())
+        Assert.Equal(2, tcpDoc.RootElement.GetProperty("data").GetArrayLength())
+        Assert.Equal(24, tcpDoc.RootElement.GetProperty("provenance").GetProperty("dimensions").GetInt32())
+        tcpServer.Stop()
+
+        // 2. Local Unix domain socket (Linux/macOS)
+        if OperatingSystem.IsWindows() {
+            return
+        }
+        let scratchDir = MakeShortScratchDir("emb")
+        let sockPath = Path.Combine(scratchDir, "cider.sock")
+        try {
+            using let sockServer = SystemOneServer(client, "ipc-embed-model")
+            sockServer.ApiKey = "uds-embed-secret"
+            let bound = sockServer.StartSocket(sockPath)
+
+            let payload = `{"input":["invoice billing","gardening plants"],"pooling":"mean"}`
+            let byteLen = Encoding.UTF8.GetByteCount(payload)
+            let rawReq = "POST /v1/embeddings HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Authorization: Bearer uds-embed-secret\r\n" +
+                "Content-Type: application/json\r\n" +
+                "Content-Length: $byteLen\r\n" +
+                "Connection: close\r\n\r\n" +
+                payload
+
+            let rawResp = await SendRawUnixHttpAsync(bound, rawReq)
+            Assert.StartsWith("HTTP/1.1 200 OK", rawResp)
+            let splitIdx = rawResp.IndexOf("\r\n\r\n", StringComparison.Ordinal)
+            Assert.True(splitIdx > 0)
+            let jsonBody = rawResp[(splitIdx + 4) ..]
+            using let udsDoc = JsonDocument.Parse(jsonBody)
+            Assert.Equal("list", udsDoc.RootElement.GetProperty("object").GetString())
+            Assert.Equal(2, udsDoc.RootElement.GetProperty("data").GetArrayLength())
+            Assert.Equal(24, udsDoc.RootElement.GetProperty("provenance").GetProperty("dimensions").GetInt32())
+            sockServer.Stop()
+        } finally {
+            try {
+                if Directory.Exists(scratchDir) {
+                    Directory.Delete(scratchDir, true)
+                }
+            } catch (Exception) { }
+        }
+    }
+
+    @Fact
+    public func ServerCliOptions_EmbeddingGguf_ParsesAndEnforcesExplicitConfig() {
+        let absModel = Path.GetFullPath("model.gguf")
+        let absEmbed = Path.GetFullPath("embed.gguf")
+
+        let opts = ServerCliOptions.Parse([]string{"--embedding-gguf", "qwen3:0.6b"})
+        Assert.Equal("qwen3:0.6b", opts.EmbeddingGguf)
+
+        // Missing or empty value throws ArgumentException
+        Assert.Throws[ArgumentException](() -> ServerCliOptions.Parse([]string{"--embedding-gguf"}))
+        Assert.Throws[ArgumentException](() -> ServerCliOptions.Parse([]string{"--embedding-gguf", "  "}))
+
+        // Under --explicit-config, relative path and Ollama tag are rejected for --embedding-gguf
+        Assert.Throws[ArgumentException](
+            () -> ServerCliOptions.Parse(
+                []string{
+                    "--explicit-config",
+                    "--backend",
+                    "deterministic",
+                    "--model",
+                    "det-1",
+                    "--embedding-gguf",
+                    "qwen3:0.6b"
+                }
+            )
+        )
+        Assert.Throws[ArgumentException](
+            () -> ServerCliOptions.Parse(
+                []string{
+                    "--explicit-config",
+                    "--backend",
+                    "deterministic",
+                    "--model",
+                    "det-1",
+                    "--embedding-gguf",
+                    "./relative-embed.gguf"
+                }
+            )
+        )
+
+        // Absolute --embedding-gguf under --explicit-config succeeds and requires GPU unless CPU is chosen
+        let explicitGpu = ServerCliOptions.Parse(
+            []string{
+                "--explicit-config",
+                "--backend",
+                "deterministic",
+                "--model",
+                "det-1",
+                "--embedding-gguf",
+                absEmbed
+            }
+        )
+        Assert.Equal(absEmbed, explicitGpu.EmbeddingGguf)
+        Assert.True(explicitGpu.RequireGpu)
+
+        let explicitCpu = ServerCliOptions.Parse(
+            []string{
+                "--explicit-config",
+                "--backend",
+                "llamacpp",
+                "--model",
+                "local",
+                "--gguf",
+                absModel,
+                "--embedding-gguf",
+                absEmbed,
+                "--llama-backend",
+                "cpu",
+                "--threads",
+                "2"
+            }
+        )
+        Assert.Equal(absEmbed, explicitCpu.EmbeddingGguf)
+        Assert.False(explicitCpu.RequireGpu)
+
+        // --threads is allowed when --embedding-gguf is configured alongside deterministic decision backend
+        explicitGpu.Threads = 2
+        explicitGpu.ValidateForBackend(DeterministicLogitBackend())
+
+        // Help text documents --embedding-gguf
+        Assert.Contains("--embedding-gguf", ServerCliOptions.HelpText())
+    }
+
+    @Fact
+    public func LlamaEmbeddingRunner_BuildEmbeddingContextParams_ConfiguresIsolationAndAttention() {
+        var baseParams LlamaContextParams = default
+        baseParams.n_threads = 8
+        baseParams.n_threads_batch = 8
+
+        let decoderParams = LlamaEmbeddingRunner.BuildEmbeddingContextParams(
+            baseParams,
+            4096U,
+            1024U,
+            LlamaCppInterop.LLAMA_POOLING_TYPE_MEAN,
+            false,
+            nil,
+            nint(0x1234),
+            nint(0x5678),
+            2,
+            4
+        )
+        Assert.Equal(4096U, decoderParams.n_ctx)
+        Assert.Equal(1024U, decoderParams.n_batch)
+        Assert.Equal(1024U, decoderParams.n_ubatch)
+        Assert.Equal(1U, decoderParams.n_seq_max)
+        Assert.Equal(0U, decoderParams.n_outputs_max)
+        Assert.Equal(0U, decoderParams.n_outputs_max_per_seq)
+        Assert.Equal(uint8(1), decoderParams.embeddings)
+        Assert.Equal(uint8(0), decoderParams.swa_full)
+        Assert.Equal(LlamaCppInterop.LLAMA_POOLING_TYPE_MEAN, decoderParams.pooling_type)
+        Assert.Equal(LlamaCppInterop.LLAMA_ATTENTION_TYPE_UNSPECIFIED, decoderParams.attention_type)
+        Assert.Equal(2, decoderParams.n_threads)
+        Assert.Equal(4, decoderParams.n_threads_batch)
+
+        let encoderParams = LlamaEmbeddingRunner.BuildEmbeddingContextParams(
+            baseParams,
+            512U,
+            128U,
+            LlamaCppInterop.LLAMA_POOLING_TYPE_CLS,
+            true,
+            nil,
+            nint(0x1234),
+            nint(0x5678),
+            0,
+            0
+        )
+        Assert.Equal(512U, encoderParams.n_ctx)
+        Assert.Equal(512U, encoderParams.n_batch)
+        Assert.Equal(512U, encoderParams.n_ubatch)
+        Assert.Equal(LlamaCppInterop.LLAMA_ATTENTION_TYPE_NON_CAUSAL, encoderParams.attention_type)
+        Assert.Equal(LlamaCppInterop.LLAMA_POOLING_TYPE_CLS, encoderParams.pooling_type)
+
+        // LlamaEmbedder.TryCreate rejects invalid arguments and non-absolute paths in explicit mode
+        Assert.Null(LlamaEmbedder.TryCreate("qwen3:0.6b", threads: -1))
+        Assert.Null(LlamaEmbedder.TryCreate("qwen3:0.6b", explicitConfiguration: true))
+    }
+}

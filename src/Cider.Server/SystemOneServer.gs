@@ -18,11 +18,16 @@ import System.Threading.Tasks
 public data class RawHttpResponse(StatusCode int32, Headers map[string, string], ResponseBody string)
 
 // Lightweight, Jev-compatible HTTP server exposing POST /v1/systemone, POST /v1/classifier,
-// GET /v1/models, and GET /health over loopback TCP, user-only local sockets (Unix domain socket
-// or Windows named pipe), or direct in-memory invocation.
+// POST /v1/embeddings, GET /v1/models, and GET /health over loopback TCP, user-only local sockets
+// (Unix domain socket or Windows named pipe), or direct in-memory invocation.
 public class SystemOneServer : IDisposable {
     public var Client DecisionClient
     public var ServedModelId string = "jev-1.13.0"
+    // Optional dedicated embedding backend (e.g. LlamaEmbedder from --embedding-gguf).
+    // When nil, POST /v1/embeddings delegates to Client.Backend if it implements IEmbeddingBackend.
+    public var EmbeddingBackend IEmbeddingBackend? = nil
+    // Optional served model identifier reported for /v1/embeddings (defaults to ServedModelId).
+    public var EmbeddingModelId string? = nil
     public var EnforceModelId bool = false
     public var ApiKey string? = nil
     public var MaxInflight int32 = 8
@@ -308,6 +313,13 @@ public class SystemOneServer : IDisposable {
             return HandleDecisionPost(requestBody, headers, cancellationToken, requestTimeout)
         }
 
+        if normPath == "/v1/embeddings" {
+            if normMethod != "POST" {
+                return 405, headers, "{\"error\":\"Method not allowed\"}"
+            }
+            return HandleEmbeddingsPost(requestBody, headers, cancellationToken, requestTimeout)
+        }
+
         return 404, headers, "{\"error\":\"Not found\"}"
     }
 
@@ -348,6 +360,18 @@ public class SystemOneServer : IDisposable {
             ).ConfigureAwait(false)
         }
 
+        if normPath == "/v1/embeddings" {
+            if normMethod != "POST" {
+                return RawHttpResponse(405, headers, "{\"error\":\"Method not allowed\"}")
+            }
+            return await HandleEmbeddingsPostAsync(
+                requestBody,
+                headers,
+                cancellationToken,
+                requestTimeout
+            ).ConfigureAwait(false)
+        }
+
         return RawHttpResponse(404, headers, "{\"error\":\"Not found\"}")
     }
 
@@ -376,6 +400,235 @@ public class SystemOneServer : IDisposable {
             }
         }
         req.Options.Timeout = effective
+    }
+
+    private func ResolveEmbeddingBackend() IEmbeddingBackend? {
+        if let explicitBackend = EmbeddingBackend {
+            return explicitBackend
+        }
+        if Client.Backend is IEmbeddingBackend emb {
+            return emb
+        }
+        return nil
+    }
+
+    private func ResolveEffectiveEmbeddingTimeout(requestTimeout TimeSpan?, bodyTimeout TimeSpan?) TimeSpan? {
+        var effective TimeSpan? = nil
+        if let defTimeout = DefaultRequestTimeout && defTimeout != Timeout.InfiniteTimeSpan {
+            effective = defTimeout
+        }
+        if let reqTimeout = requestTimeout && reqTimeout != Timeout.InfiniteTimeSpan {
+            if let cur = effective {
+                if reqTimeout < cur {
+                    effective = reqTimeout
+                }
+            } else {
+                effective = reqTimeout
+            }
+        }
+        if let bTimeout = bodyTimeout && bTimeout != Timeout.InfiniteTimeSpan {
+            if let cur = effective {
+                if bTimeout < cur {
+                    effective = bTimeout
+                }
+            } else {
+                effective = bTimeout
+            }
+        }
+        return effective
+    }
+
+    private func EffectiveEmbeddingModelId() string {
+        if let embModel = EmbeddingModelId && embModel.Length > 0 {
+            return embModel
+        }
+        return ServedModelId
+    }
+
+    private func HandleEmbeddingsPost(
+        requestBody string,
+        headers map[string, string],
+        cancellationToken CancellationToken,
+        requestTimeout TimeSpan?
+    )(statusCode int32, respHeaders map[string, string], responseBody string) {
+        let effectiveModel = EffectiveEmbeddingModelId()
+        let (parseStatus, parseErrorJson, inputs, embOptions, bodyTimeout) = SystemOneServer.TryParseEmbeddingRequest(
+            requestBody,
+            effectiveModel,
+            EnforceModelId
+        )
+        if parseStatus != 200 || inputs == nil || embOptions == nil {
+            return parseStatus, headers, parseErrorJson
+        }
+
+        guard let embBackend = ResolveEmbeddingBackend() else {
+            return 501,
+            headers,
+            "{\"error\":\"Active backend does not support embeddings\",\"code\":\"not_implemented\"}"
+        }
+
+        let effectiveTimeout = ResolveEffectiveEmbeddingTimeout(requestTimeout, bodyTimeout)
+        if let t = effectiveTimeout && t <= TimeSpan.Zero {
+            return 504, headers, "{\"error\":\"Embedding request deadline exceeded\",\"code\":\"deadline_exceeded\"}"
+        }
+
+        var timeoutCts CancellationTokenSource? = nil
+        var linkedCts CancellationTokenSource? = nil
+        let execToken = if let t = effectiveTimeout {
+            let tCts = CancellationTokenSource(t)
+            let lCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, tCts.Token)
+            timeoutCts = tCts
+            linkedCts = lCts
+            lCts.Token
+        } else {
+            cancellationToken
+        }
+
+        try {
+            let result = embBackend.Embed(inputs, embOptions, execToken)
+            if cancellationToken.IsCancellationRequested {
+                return 499, headers, "{\"error\":\"Embedding request cancelled\",\"code\":\"cancelled\"}"
+            }
+            if let tCts = timeoutCts && tCts.IsCancellationRequested {
+                return 504,
+                headers,
+                "{\"error\":\"Embedding request deadline exceeded\",\"code\":\"deadline_exceeded\"}"
+            }
+            let json = SystemOneServer.FormatEmbeddingResponseJson(result, effectiveModel)
+            return 200, headers, json
+        } catch (ex StateTooLargeException) {
+            return 413, headers, SystemOneServer.FormatStateTooLargeJson(ex)
+        } catch (ex DecisionDeadlineExceededException) {
+            return 504, headers, "{\"error\":" + CanonicalJson.EscapeString(ex.Message) +
+                ",\"code\":\"deadline_exceeded\"}"
+        } catch (OperationCanceledException) {
+            if !cancellationToken.IsCancellationRequested {
+                if let tCts = timeoutCts && tCts.IsCancellationRequested {
+                    return 504,
+                    headers,
+                    "{\"error\":\"Embedding request deadline exceeded\",\"code\":\"deadline_exceeded\"}"
+                }
+            }
+            return 499, headers, "{\"error\":\"Embedding request cancelled\",\"code\":\"cancelled\"}"
+        } catch (ex DecisionValidationException) {
+            let status = if ex.StatusCode >= 400 && ex.StatusCode < 600 {
+                ex.StatusCode
+            } else {
+                422
+            }
+            return status, headers, SystemOneServer.FormatValidationExceptionJson(ex)
+        } catch (ex NotSupportedException) {
+            return 501, headers, "{\"error\":" + CanonicalJson.EscapeString(ex.Message) +
+                ",\"code\":\"not_implemented\"}"
+        } catch (ex Exception) {
+            return 500, headers, "{\"error\":" + CanonicalJson.EscapeString(ex.Message) + "}"
+        } finally {
+            linkedCts?.Dispose()
+            timeoutCts?.Dispose()
+        }
+    }
+
+    private async func HandleEmbeddingsPostAsync(
+        requestBody string,
+        headers map[string, string],
+        cancellationToken CancellationToken,
+        requestTimeout TimeSpan?
+    ) RawHttpResponse {
+        let effectiveModel = EffectiveEmbeddingModelId()
+        let (parseStatus, parseErrorJson, inputs, embOptions, bodyTimeout) = SystemOneServer.TryParseEmbeddingRequest(
+            requestBody,
+            effectiveModel,
+            EnforceModelId
+        )
+        if parseStatus != 200 || inputs == nil || embOptions == nil {
+            return RawHttpResponse(parseStatus, headers, parseErrorJson)
+        }
+
+        guard let embBackend = ResolveEmbeddingBackend() else {
+            return RawHttpResponse(
+                501,
+                headers,
+                "{\"error\":\"Active backend does not support embeddings\",\"code\":\"not_implemented\"}"
+            )
+        }
+
+        let effectiveTimeout = ResolveEffectiveEmbeddingTimeout(requestTimeout, bodyTimeout)
+        if let t = effectiveTimeout && t <= TimeSpan.Zero {
+            return RawHttpResponse(
+                504,
+                headers,
+                "{\"error\":\"Embedding request deadline exceeded\",\"code\":\"deadline_exceeded\"}"
+            )
+        }
+
+        var timeoutCts CancellationTokenSource? = nil
+        var linkedCts CancellationTokenSource? = nil
+        let execToken = if let t = effectiveTimeout {
+            let tCts = CancellationTokenSource(t)
+            let lCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, tCts.Token)
+            timeoutCts = tCts
+            linkedCts = lCts
+            lCts.Token
+        } else {
+            cancellationToken
+        }
+
+        try {
+            let result = await embBackend.EmbedAsync(inputs, embOptions, execToken).ConfigureAwait(false)
+            if cancellationToken.IsCancellationRequested {
+                return RawHttpResponse(
+                    499,
+                    headers,
+                    "{\"error\":\"Embedding request cancelled\",\"code\":\"cancelled\"}"
+                )
+            }
+            if let tCts = timeoutCts && tCts.IsCancellationRequested {
+                return RawHttpResponse(
+                    504,
+                    headers,
+                    "{\"error\":\"Embedding request deadline exceeded\",\"code\":\"deadline_exceeded\"}"
+                )
+            }
+            let json = SystemOneServer.FormatEmbeddingResponseJson(result, effectiveModel)
+            return RawHttpResponse(200, headers, json)
+        } catch (ex StateTooLargeException) {
+            return RawHttpResponse(413, headers, SystemOneServer.FormatStateTooLargeJson(ex))
+        } catch (ex DecisionDeadlineExceededException) {
+            return RawHttpResponse(
+                504,
+                headers,
+                "{\"error\":" + CanonicalJson.EscapeString(ex.Message) + ",\"code\":\"deadline_exceeded\"}"
+            )
+        } catch (OperationCanceledException) {
+            if !cancellationToken.IsCancellationRequested {
+                if let tCts = timeoutCts && tCts.IsCancellationRequested {
+                    return RawHttpResponse(
+                        504,
+                        headers,
+                        "{\"error\":\"Embedding request deadline exceeded\",\"code\":\"deadline_exceeded\"}"
+                    )
+                }
+            }
+            return RawHttpResponse(499, headers, "{\"error\":\"Embedding request cancelled\",\"code\":\"cancelled\"}")
+        } catch (ex DecisionValidationException) {
+            let status = if ex.StatusCode >= 400 && ex.StatusCode < 600 {
+                ex.StatusCode
+            } else {
+                422
+            }
+            return RawHttpResponse(status, headers, SystemOneServer.FormatValidationExceptionJson(ex))
+        } catch (ex NotSupportedException) {
+            return RawHttpResponse(
+                501,
+                headers,
+                "{\"error\":" + CanonicalJson.EscapeString(ex.Message) + ",\"code\":\"not_implemented\"}"
+            )
+        } catch (ex Exception) {
+            return RawHttpResponse(500, headers, "{\"error\":" + CanonicalJson.EscapeString(ex.Message) + "}")
+        } finally {
+            linkedCts?.Dispose()
+            timeoutCts?.Dispose()
+        }
     }
 
     private func HandleDecisionPost(
@@ -2033,6 +2286,269 @@ public class SystemOneServer : IDisposable {
                 return "0"
             }
             return value.ToString("G15", CultureInfo.InvariantCulture)
+        }
+
+        private func FormatJsonFloat32(value float32) string {
+            if Single.IsNaN(value) || Single.IsInfinity(value) || value == 0.0F {
+                return "0"
+            }
+            return value.ToString("G9", CultureInfo.InvariantCulture)
+        }
+
+        // Parses and validates an OpenAI-compatible POST /v1/embeddings JSON request payload.
+        public func TryParseEmbeddingRequest(requestBody string, servedModelId string, enforceModelId bool = false)(
+            statusCode int32,
+            errorJson string,
+            inputs[]?string,
+            options EmbeddingOptions?,
+            timeout TimeSpan?
+        ) {
+            if string.IsNullOrWhiteSpace(requestBody) {
+                return 400, "{\"error\":\"Request body must not be empty\"}", nil, nil, nil
+            }
+
+            try {
+                using let doc = JsonDocument.Parse(requestBody)
+                let root = doc.RootElement
+                if root.ValueKind != JsonValueKind.Object {
+                    return 400, "{\"error\":\"Request body must be a JSON object\"}", nil, nil, nil
+                }
+
+                if root.TryGetProperty("model", out let modelElem) && modelElem.ValueKind != JsonValueKind.Null {
+                    if modelElem.ValueKind != JsonValueKind.String {
+                        return 422,
+                        FormatDetailErrorJson([]string{"body", "model"}, "model must be a string"),
+                        nil,
+                        nil,
+                        nil
+                    }
+                    let reqModel = modelElem.GetString() ?? ""
+                    if enforceModelId && servedModelId.Length > 0 && reqModel != servedModelId {
+                        return 400,
+                        "{\"error\":\"Requested model '$reqModel' does not match served model '$servedModelId'\"}",
+                        nil,
+                        nil,
+                        nil
+                    }
+                }
+
+                if !root.TryGetProperty("input", out let inputElem) {
+                    return 422, FormatDetailErrorJson([]string{"body", "input"}, "input is required"), nil, nil, nil
+                }
+
+                var parsedInputs[]string = []string{}
+                if inputElem.ValueKind == JsonValueKind.String {
+                    let s = inputElem.GetString() ?? ""
+                    if s.Length == 0 {
+                        return 422,
+                        FormatDetailErrorJson([]string{"body", "input"}, "input string must not be empty"),
+                        nil,
+                        nil,
+                        nil
+                    }
+                    parsedInputs = []string{s}
+                } else if inputElem.ValueKind == JsonValueKind.Array {
+                    let list = List[string]()
+                    var idx = 0
+                    for item in inputElem.EnumerateArray() {
+                        if item.ValueKind != JsonValueKind.String {
+                            return 422,
+                            FormatDetailErrorJson(
+                                []string{"body", "input", idx.ToString(CultureInfo.InvariantCulture)},
+                                "input array elements must be non-empty strings"
+                            ),
+                            nil,
+                            nil,
+                            nil
+                        }
+                        let s = item.GetString() ?? ""
+                        if s.Length == 0 {
+                            return 422,
+                            FormatDetailErrorJson(
+                                []string{"body", "input", idx.ToString(CultureInfo.InvariantCulture)},
+                                "input array elements must not be empty"
+                            ),
+                            nil,
+                            nil,
+                            nil
+                        }
+                        list.Add(s)
+                        if list.Count > 2048 {
+                            return 422,
+                            FormatDetailErrorJson(
+                                []string{"body", "input"},
+                                "input array must contain at most 2048 items"
+                            ),
+                            nil,
+                            nil,
+                            nil
+                        }
+                        idx = idx + 1
+                    }
+                    if list.Count == 0 {
+                        return 422,
+                        FormatDetailErrorJson([]string{"body", "input"}, "input array must not be empty"),
+                        nil,
+                        nil,
+                        nil
+                    }
+                    parsedInputs = list.ToArray()
+                } else {
+                    return 422,
+                    FormatDetailErrorJson(
+                        []string{"body", "input"},
+                        "input must be a non-empty string or an array of non-empty strings"
+                    ),
+                    nil,
+                    nil,
+                    nil
+                }
+
+                let opts = EmbeddingOptions()
+                if root.TryGetProperty("pooling", out let poolElem) && poolElem.ValueKind != JsonValueKind.Null {
+                    if poolElem.ValueKind != JsonValueKind.String {
+                        return 422,
+                        FormatDetailErrorJson([]string{"body", "pooling"}, "pooling must be a string"),
+                        nil,
+                        nil,
+                        nil
+                    }
+                    let rawPool = poolElem.GetString() ?? ""
+                    let (okPool, parsedPool) = EmbeddingMath.TryParsePoolingWireName(rawPool)
+                    if !okPool {
+                        return 422,
+                        FormatDetailErrorJson(
+                            []string{"body", "pooling"},
+                            "pooling must be one of: auto, mean, last, cls"
+                        ),
+                        nil,
+                        nil,
+                        nil
+                    }
+                    opts.Pooling = parsedPool
+                }
+
+                if root.TryGetProperty("normalize", out let normElem) && normElem.ValueKind != JsonValueKind.Null {
+                    if normElem.ValueKind != JsonValueKind.True && normElem.ValueKind != JsonValueKind.False {
+                        return 422,
+                        FormatDetailErrorJson([]string{"body", "normalize"}, "normalize must be a boolean"),
+                        nil,
+                        nil,
+                        nil
+                    }
+                    opts.Normalize = normElem.GetBoolean()
+                }
+
+                if root.TryGetProperty("truncate_to_context", out let truncElem) &&
+                    truncElem.ValueKind != JsonValueKind
+                    .Null {
+                    if truncElem.ValueKind != JsonValueKind.True && truncElem.ValueKind != JsonValueKind.False {
+                        return 422,
+                        FormatDetailErrorJson(
+                            []string{"body", "truncate_to_context"},
+                            "truncate_to_context must be a boolean"
+                        ),
+                        nil,
+                        nil,
+                        nil
+                    }
+                    opts.TruncateToContext = truncElem.GetBoolean()
+                } else if root.TryGetProperty("truncate", out let truncAliasElem) &&
+                    truncAliasElem.ValueKind != JsonValueKind
+                    .Null {
+                    if truncAliasElem.ValueKind != JsonValueKind.True &&
+                        truncAliasElem.ValueKind != JsonValueKind
+                        .False {
+                        return 422,
+                        FormatDetailErrorJson([]string{"body", "truncate"}, "truncate must be a boolean"),
+                        nil,
+                        nil,
+                        nil
+                    }
+                    opts.TruncateToContext = truncAliasElem.GetBoolean()
+                }
+
+                var parsedTimeout TimeSpan? = nil
+                if root.TryGetProperty("timeout_ms", out let timeoutElem) &&
+                    timeoutElem.ValueKind != JsonValueKind
+                    .Null {
+                    if timeoutElem.ValueKind != JsonValueKind.Number || !timeoutElem.TryGetInt32(out let timeoutMs) ||
+                        timeoutMs <= 0 {
+                        return 422,
+                        FormatDetailErrorJson([]string{"body", "timeout_ms"}, "timeout_ms must be a positive integer"),
+                        nil,
+                        nil,
+                        nil
+                    }
+                    parsedTimeout = TimeSpan.FromMilliseconds(float64(timeoutMs))
+                }
+
+                return 200, "", parsedInputs, opts, parsedTimeout
+            } catch (JsonException) {
+                return 400, "{\"error\":\"Malformed JSON request body\"}", nil, nil, nil
+            } catch (Exception) {
+                return 400, "{\"error\":\"Invalid request body\"}", nil, nil, nil
+            }
+        }
+
+        // Serializes an EmbeddingBatchResult to the OpenAI-compatible POST /v1/embeddings wire shape
+        // plus Cider's lightweight vector provenance metadata (ADR-0007).
+        public func FormatEmbeddingResponseJson(result EmbeddingBatchResult, servedModelId string = "") string {
+            let modelStr = if servedModelId.Length > 0 {
+                servedModelId
+            } else if result.Provenance.ModelId.Length > 0 {
+                result.Provenance.ModelId
+            } else {
+                "jev-1.13.0"
+            }
+            let provModelId = if result.Provenance.ModelId.Length > 0 {
+                result.Provenance.ModelId
+            } else {
+                modelStr
+            }
+
+            let sb = StringBuilder()
+            sb.Append("{\"object\":\"list\",\"data\":[")
+            for i in 0 ... result.Embeddings.Length {
+                if i > 0 {
+                    sb.Append(',')
+                }
+                sb.Append("{\"object\":\"embedding\",\"index\":")
+                sb.Append(i.ToString(CultureInfo.InvariantCulture))
+                sb.Append(",\"embedding\":[")
+                let vec = result.Embeddings[i]
+                for d in 0 ... vec.Length {
+                    if d > 0 {
+                        sb.Append(',')
+                    }
+                    sb.Append(FormatJsonFloat32(vec[d]))
+                }
+                sb.Append("]}")
+            }
+            sb.Append("],\"model\":")
+            sb.Append(CanonicalJson.EscapeString(modelStr))
+            sb.Append(",\"usage\":{\"prompt_tokens\":")
+            sb.Append(result.PromptTokens.ToString(CultureInfo.InvariantCulture))
+            sb.Append(",\"total_tokens\":")
+            sb.Append(result.PromptTokens.ToString(CultureInfo.InvariantCulture))
+            sb.Append("},\"provenance\":{\"model_id\":")
+            sb.Append(CanonicalJson.EscapeString(provModelId))
+            sb.Append(",\"model_hash\":")
+            sb.Append(CanonicalJson.EscapeString(result.Provenance.ModelHash))
+            sb.Append(",\"pooling\":")
+            sb.Append(CanonicalJson.EscapeString(EmbeddingMath.FormatPoolingWireName(result.Provenance.Pooling)))
+            sb.Append(",\"normalized\":")
+            sb.Append(
+                if result.Provenance.Normalized {
+                    "true"
+                } else {
+                    "false"
+                }
+            )
+            sb.Append(",\"dimensions\":")
+            sb.Append(result.Provenance.Dimensions.ToString(CultureInfo.InvariantCulture))
+            sb.Append("}}")
+            return sb.ToString()
         }
 
         private func CloneOptions(src DecisionOptions?) DecisionOptions {

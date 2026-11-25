@@ -18,8 +18,10 @@ public class LlamaCppBackend : ILogitBackend,
 ITokenCountingBackend,
 IPromptLayoutProvider,
 ILabelTokenValidatingBackend,
+IEmbeddingBackend,
 IDisposable {
     private let contextPool ContextSlotPool[LlamaContextSlot]
+    private let embeddingRunner LlamaEmbeddingRunner
     private let vocabLock ReaderWriterLockSlim = ReaderWriterLockSlim()
     private let prefixStateCacheLock object = Object()
     private let modelPath string
@@ -77,20 +79,16 @@ IDisposable {
     // Registers or clears a native abort_callback poll observer for a specific context slot.
     internal func SetSlotNativeAbortCallbackPoll(slotIndex int32, observer(() -> void)?) {
         let slot = contextPool.GetSlot(slotIndex)
-        let ptr = slot.AbortControl.AbortFlagPtr
-        if ptr == IntPtr.Zero {
-            return
-        }
-        if let cb = observer {
-            LlamaCppBackend.pollObservers[ptr] = cb
-            Volatile.Write(ref LlamaCppBackend.hasNativePollObserver, 1)
-        } else {
-            LlamaCppBackend.pollObservers.TryRemove(ptr, out let _)
-            if LlamaCppBackend.pollObservers.IsEmpty {
-                Volatile.Write(ref LlamaCppBackend.hasNativePollObserver, 0)
-            }
-        }
+        LlamaCppBackend.SetPollObserverForFlagPtr(slot.AbortControl.AbortFlagPtr, observer)
     }
+
+    // Registers or clears a native abort_callback poll observer for the dedicated embedding context.
+    internal func SetEmbeddingAbortCallbackPoll(observer(() -> void)?) {
+        LlamaCppBackend.SetPollObserverForFlagPtr(embeddingRunner.AbortFlagPtr, observer)
+    }
+
+    internal prop EmbeddingNativeAbortCount int32 -> embeddingRunner.NativeAbortCount
+    internal prop HasEmbeddingContextAllocated bool -> embeddingRunner.HasContextAllocated
 
     // Returns the resident prefix token count currently tracked on a specific context slot.
     internal func GetSlotResidentTokenCount(slotIndex int32) int32 ->
@@ -302,6 +300,27 @@ IDisposable {
             }
             actualContextSize = int32(Math.Min(minResolvedCtx, uint32(Int32.MaxValue)))
             contextPool = ContextSlotPool[LlamaContextSlot](slots)
+            let embedAbortControl = SlotAbortControl()
+            try {
+                embeddingRunner = LlamaEmbeddingRunner(
+                    loadedModel,
+                    validPath,
+                    modelOrPath,
+                    placement,
+                    contextSize,
+                    batchSize,
+                    effectiveThreads,
+                    effectiveThreadsBatch,
+                    LlamaCppBackend.abortCallbackPtr,
+                    embedAbortControl,
+                    "LlamaCppBackend",
+                    () -> disposed || contextPool.IsDisposing,
+                    (text, addSpecial, parseSpecial) -> Tokenize(text, addSpecial, parseSpecial)
+                )
+            } catch (Exception) {
+                embedAbortControl.FreeNative()
+                rethrow
+            }
             logRegistration = scopeReg
         } catch (Exception) {
             for s in 0 ... createdContexts.Length {
@@ -338,6 +357,23 @@ IDisposable {
             let cb LlamaAbortCallback = (userData nint) -> LlamaCppBackend.AbortCallbackHandler(userData)
             abortCallbackDelegate = cb
             abortCallbackPtr = Marshal.GetFunctionPointerForDelegate(cb)
+        }
+
+        internal prop AbortCallbackPtr nint -> abortCallbackPtr
+
+        internal func SetPollObserverForFlagPtr(flagPtr nint, observer(() -> void)?) {
+            if flagPtr == IntPtr.Zero {
+                return
+            }
+            if let cb = observer {
+                pollObservers[flagPtr] = cb
+                Volatile.Write(ref hasNativePollObserver, 1)
+            } else {
+                pollObservers.TryRemove(flagPtr, out let _)
+                if pollObservers.IsEmpty {
+                    Volatile.Write(ref hasNativePollObserver, 0)
+                }
+            }
         }
 
         private func AbortCallbackHandler(userData nint) uint8 {
@@ -563,6 +599,8 @@ IDisposable {
 
     public prop ModelPath string -> modelPath
     public prop ModelName string -> modelName
+    public prop ModelHash string -> embeddingRunner.ModelHash
+    public prop EmbeddingDimensions int32 -> embeddingRunner.Dimensions
     public prop VocabSize int32 -> nVocab
     public prop ContextWindowTokens int32 -> actualContextSize
     public prop IsHybridOrRecurrent bool -> isHybridOrRecurrent
@@ -1784,14 +1822,37 @@ IDisposable {
         }
     }
 
+    // Computes text embeddings using a dedicated, lazily allocated llama_context sharing this backend's
+    // loaded llama_model weights. Never touches or clears decision context pool KV/SSM prefix caches (ADR-0007).
+    public func Embed(
+        texts[]string,
+        options EmbeddingOptions? = nil,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) EmbeddingBatchResult {
+        EnsureNotDisposed()
+        return embeddingRunner.Embed(texts, options, cancellationToken)
+    }
+
+    // Asynchronously computes text embeddings using the dedicated isolated embedding context (ADR-0007).
+    public async func EmbedAsync(
+        texts[]string,
+        options EmbeddingOptions? = nil,
+        cancellationToken CancellationToken = default(CancellationToken)
+    ) EmbeddingBatchResult {
+        EnsureNotDisposed()
+        return await embeddingRunner.EmbedAsync(texts, options, cancellationToken).ConfigureAwait(false)
+    }
+
     public func (IDisposable) Dispose() {
         Dispose()
     }
 
     public func Dispose() {
         var regToDispose LlamaLogRegistration? = nil
+        embeddingRunner.SignalAbort()
         contextPool.BeginDisposeAndDrain(
             () -> {
+                embeddingRunner.DrainAndFreeContext()
                 vocabLock.EnterWriteLock()
                 try {
                     if disposed {
@@ -1826,6 +1887,11 @@ IDisposable {
                         }
                         slot.AbortControl.FreeNative()
                     }
+                    let embedFlagPtr = embeddingRunner.AbortFlagPtr
+                    if embedFlagPtr != IntPtr.Zero {
+                        LlamaCppBackend.pollObservers.TryRemove(embedFlagPtr, out let _)
+                    }
+                    embeddingRunner.FreeAbortControl()
                     if LlamaCppBackend.pollObservers.IsEmpty {
                         Volatile.Write(ref LlamaCppBackend.hasNativePollObserver, 0)
                     }

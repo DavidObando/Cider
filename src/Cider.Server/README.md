@@ -71,14 +71,23 @@ banner), `--state-truncation reject|middle|head|tail` (default `reject`), and `-
 
 Explicit-configuration mode: `--explicit-config` disables all ambient environment variables (`CIDER_API_KEY`,
 `CIDER_LLAMA_*`, `GGML_BACKEND_PATH`, `OLLAMA_MODELS`), requires explicit `--backend`, `--model`, and an explicit
-absolute `--gguf` path (for `llamacpp`/`managed`) or `--ollama-url` / `--upstream-url` (for `ollama`/`systemone`),
+absolute `--gguf` path (for `llamacpp`/`managed`, plus absolute `--embedding-gguf` when supplied) or `--ollama-url` / `--upstream-url` (for `ollama`/`systemone`),
 disables silent GPU-to-CPU fallback, and forwards explicit mode to the backend.
+
+Dedicated embeddings model: pass `--embedding-gguf PATH_OR_TAG` to serve `POST /v1/embeddings` from a dedicated
+`LlamaEmbedder` GGUF (respecting `--explicit-config`, GPU/device, and thread options); when omitted, `POST /v1/embeddings`
+delegates to the active backend if it implements `IEmbeddingBackend` (e.g. `llamacpp` or `deterministic`) and returns
+`501` otherwise.
 
 ## Endpoints & Wire Contract
 
 - `POST /v1/systemone` and `POST /v1/classifier`: Evaluates `choice`, `score`, and `noul` questions over a shared `state` or `messages` payload.
   - **Per-request options**: `permutations`, `min_label_mass`, `policy` (`v1`, `state_first_v1`, `tev1`, `decider`), `layout` (`auto`, `chatml`, `llama3`, `gemma`, `phi3`, `mistral`, or any registered custom layout name), `fence_nonce` (`auto`, `none`, or `[A-Za-z0-9_-]{1,64}`), `noul_strategy` (`binary`, `rating_1_to_9`), `choice_temperature`, `score_temperature`, `noul_temperature`, `noul_logit_bias`, `choice_label_biases`, `score_label_biases`, `state_truncation` (`reject`, `middle`/`keep_head_and_tail`, `head`/`keep_head`, `tail`/`keep_tail`), `state_truncation_head_ratio` (`(0, 1)`), `state_truncation_marker`, `max_context_tokens`, `include_raw_logits`, and `timeout_ms`.
   - **Wire answer parity**: All `choice`, `score`, and `noul` answers include `confidence`, `entropy_confidence`, `top_probability`, and `label_mass` (plus `probabilities` / `legend` where applicable and `raw_logits` when `include_raw_logits: true`), preserving Jev 1.13 compatibility while matching the in-process `DecisionClient` `Answer` fields.
+- `POST /v1/embeddings`: OpenAI-compatible text embeddings endpoint (available over both TCP loopback and `--socket` local IPC).
+  - **Request JSON**: `{"model": "...", "input": "text" | ["t1", "t2", ...], "pooling": "auto"|"mean"|"last"|"cls", "normalize": true, "truncate_to_context": false, "timeout_ms": N}`.
+  - **Response JSON**: OpenAI `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[...]}],"model":"...","usage":{"prompt_tokens":N,"total_tokens":N},"provenance":{"model_id":"...","model_hash":"...","pooling":"mean","normalized":true,"dimensions":D}}`.
+  - Enforces Bearer auth (`401`), `--max-inflight` (`529`), body limits & `state_too_large` (`413`), timeouts (`504`), cancellation (`499`), validation errors (`400`/`422`), and returns `501` when the active backend lacks embedding support.
 - `GET /v1/models`: Returns the served model inventory in OpenAI list format.
 - `GET /health`: Health probe returning `{"status":"ok","model":"..."}`.
 - **Diagnostic Headers**: `x-systemone-label-mass`, `x-systemone-branches`, `x-systemone-cached-tokens`, `x-systemone-state-tokens-used`, `x-systemone-state-tokens-dropped`, `x-systemone-state-truncated`, `x-systemone-state-truncation-policy`, and `x-systemone-context-window-tokens` (when bounded).
