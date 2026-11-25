@@ -363,6 +363,35 @@ IDisposable {
             }
         }
 
+        // Resolves the best PromptLayout for a loaded model using strict priority:
+        //   1. Known built-in family matched from tokenizer.chat_template,
+        //   2. Native chat-template probe (e.g. llama_chat_apply_template) for custom/Vicuna/unknown templates,
+        //   3. Architecture fallback (general.architecture) only when neither template check identifies a layout.
+        internal func ResolvePromptLayoutFromModel(
+            tmpl string?,
+            arch string,
+            applyTemplate(string, string, string) -> string?
+        ) PromptLayout? {
+            if let matchedTemplate = PromptLayoutRegistry.DetectFromChatTemplate(tmpl) {
+                return matchedTemplate
+            }
+            if let rawTmpl = tmpl && !string.IsNullOrWhiteSpace(rawTmpl) {
+                let sysSentinel = "__CIDER_LAYOUT_SYS_PROBE__"
+                let usrSentinel = "__CIDER_LAYOUT_USR_PROBE__"
+                if let rendered = applyTemplate(rawTmpl, sysSentinel, usrSentinel) {
+                    let layoutName = if arch.Length > 0 {
+                        "gguf-$arch"
+                    } else {
+                        "gguf-template"
+                    }
+                    if let derived = PromptLayout.FromTemplateSample(layoutName, rendered, sysSentinel, usrSentinel) {
+                        return derived
+                    }
+                }
+            }
+            return PromptLayoutRegistry.DetectFromArchitecture(arch)
+        }
+
         public func IsAvailable() bool -> LlamaCppInterop.IsAvailable()
 
         // Computes per-context CPU thread count when maxConcurrency > 1 so concurrent contexts
@@ -684,24 +713,37 @@ IDisposable {
 
     public func (ILogitBackend) Name() string -> Name()
 
+    private const MaxBoundaryLabelCacheEntries int32 = 4096
+
     private func DetectPromptLayoutFromLoadedModel(tmpl string?, arch string) PromptLayout? {
-        if let matched = PromptLayoutRegistry.DetectFromGgufMetadata(tmpl, arch) {
-            return matched
-        }
-        if let rawTmpl = tmpl && !string.IsNullOrWhiteSpace(rawTmpl) {
-            let sysSentinel = "__CIDER_LAYOUT_SYS_PROBE__"
-            let usrSentinel = "__CIDER_LAYOUT_USR_PROBE__"
-            if let rendered = LlamaCppInterop.TryApplyChatTemplate(rawTmpl, sysSentinel, usrSentinel) {
-                let layoutName = if arch.Length > 0 {
-                    "gguf-$arch"
-                } else {
-                    "gguf-template"
-                }
-                return PromptLayout.FromTemplateSample(layoutName, rendered, sysSentinel, usrSentinel)
-            }
-        }
-        return nil
+        return LlamaCppBackend.ResolvePromptLayoutFromModel(
+            tmpl,
+            arch,
+            (t, s, u) -> LlamaCppInterop.TryApplyChatTemplate(t, s, u)
+        )
     }
+
+    private func IsNativeSpecialOrControlToken(tokenId int32) bool {
+        vocabLock.EnterReadLock()
+        try {
+            if disposed || vocabPtr == IntPtr.Zero || tokenId < 0 || tokenId >= nVocab {
+                return false
+            }
+            return LlamaCppInterop.llama_vocab_is_control(vocabPtr, tokenId) != uint8(0) ||
+                LlamaCppInterop.llama_vocab_is_eog(vocabPtr, tokenId) != uint8(0)
+        } finally {
+            vocabLock.ExitReadLock()
+        }
+    }
+
+    private func CacheBoundaryLabelTokenId(cacheKey string, tokenId int32) {
+        if boundaryLabelTokenCache.Count >= MaxBoundaryLabelCacheEntries {
+            boundaryLabelTokenCache.Clear()
+        }
+        boundaryLabelTokenCache[cacheKey] = tokenId
+    }
+
+    internal prop BoundaryLabelCacheCount int32 -> boundaryLabelTokenCache.Count
 
     // Prevents duplicate BOS emission when llama_tokenize is asked to add special tokens on a prompt
     // that already starts with this vocabulary's explicit BOS token text (e.g. <|begin_of_text|> or <bos>).
@@ -844,15 +886,22 @@ IDisposable {
             modelName,
             prefillDisplay
         )
-        boundaryLabelTokenCache[cacheKey] = resolvedId
+        CacheBoundaryLabelTokenId(cacheKey, resolvedId)
         return resolvedId
     }
 
     // Validates that every candidate label on branch encodes to a single pairwise-distinct vocabulary token
     // at the branch's readout boundary, returning the exact readout token IDs.
-    public func ValidateBranchLabels(branch PlannedQuestionBranch, layoutName string = "")[]int32 {
+    // Uses the bounded compact boundary cache only when BoundaryPrefix is proven token-equivalent to the
+    // trailing tokens of QuestionSuffix (anchored by a native control/EOG token); otherwise validates
+    // directly against the full QuestionSuffix without caching request-specific suffixes.
+    public func ValidateBranchLabels(
+        branch PlannedQuestionBranch,
+        layoutName string = "",
+        preTokenizedSuffix[]?int32 = nil
+    )[]int32 {
         EnsureNotDisposed()
-        let boundaryPrefix = if branch.BoundaryPrefix.Length > 0 {
+        let compactBoundary = if branch.BoundaryPrefix.Length > 0 {
             branch.BoundaryPrefix
         } else {
             branch.AssistantPrefill
@@ -860,7 +909,7 @@ IDisposable {
         let prefillDisplay = if branch.AssistantPrefill.Length > 0 {
             branch.AssistantPrefill
         } else {
-            boundaryPrefix
+            compactBoundary
         }
         let effectiveLayout = if layoutName.Length > 0 {
             layoutName
@@ -868,31 +917,85 @@ IDisposable {
             detectedPromptLayout?.Name ?? ""
         }
 
+        let hasFullSuffix = branch.QuestionSuffix.Length > 0
+        let suffixTokens = if hasFullSuffix {
+            preTokenizedSuffix ?? Tokenize(branch.QuestionSuffix, false, true)
+        } else {
+            []int32{}
+        }
+
+        var useCompactCache = false
+        var activeBoundary = compactBoundary
+        var activeBaseTokens[]?int32 = nil
+
+        if hasFullSuffix {
+            if compactBoundary.Length > 0 && branch.QuestionSuffix.EndsWith(compactBoundary, StringComparison.Ordinal) {
+                let compactTokens = Tokenize(compactBoundary, false, true)
+                if LabelTokenValidator.IsCompactBoundaryProvenEquivalent(
+                    branch.QuestionSuffix,
+                    compactBoundary,
+                    suffixTokens,
+                    compactTokens,
+                    id -> IsNativeSpecialOrControlToken(id)
+                ) {
+                    useCompactCache = true
+                    activeBoundary = compactBoundary
+                    activeBaseTokens = compactTokens
+                } else {
+                    useCompactCache = false
+                    activeBoundary = branch.QuestionSuffix
+                    activeBaseTokens = suffixTokens
+                }
+            } else {
+                useCompactCache = false
+                activeBoundary = branch.QuestionSuffix
+                activeBaseTokens = suffixTokens
+            }
+        } else {
+            useCompactCache = compactBoundary.Length > 0
+            activeBoundary = compactBoundary
+        }
+
         let labelCount = branch.Labels.Length
         let resolvedIds = [labelCount]int32
         let seenTokenToLabel = map[int32, string]{}
-        var cachedBaseTokens[]?int32 = nil
 
         for i in 0 ... labelCount {
             let labelStr = branch.Labels[i].LabelToken
-            let cacheKey = boundaryPrefix + "\u0000" + labelStr
             var tokenId = -1
-            if boundaryLabelTokenCache.TryGetValue(cacheKey, out let cachedId) {
-                tokenId = cachedId
-            } else {
-                let baseTokens = if let existingBase = cachedBaseTokens {
-                    existingBase
+            if useCompactCache {
+                let cacheKey = activeBoundary + "\u0000" + labelStr
+                if boundaryLabelTokenCache.TryGetValue(cacheKey, out let cachedId) {
+                    tokenId = cachedId
                 } else {
-                    let computed = if boundaryPrefix.Length > 0 {
-                        Tokenize(boundaryPrefix, false, true)
+                    let baseTokens = if let existingBase = activeBaseTokens {
+                        existingBase
                     } else {
-                        []int32{}
+                        let computed = if activeBoundary.Length > 0 {
+                            Tokenize(activeBoundary, false, true)
+                        } else {
+                            []int32{}
+                        }
+                        activeBaseTokens = computed
+                        computed
                     }
-                    cachedBaseTokens = computed
-                    computed
+                    tokenId = LabelTokenValidator.ValidateSingleLabelAtBoundary(
+                        activeBoundary,
+                        labelStr,
+                        baseTokens,
+                        text -> Tokenize(text, false, true),
+                        id -> DecodePieceForDiagnostics(id),
+                        nVocab,
+                        effectiveLayout,
+                        modelName,
+                        prefillDisplay
+                    )
+                    CacheBoundaryLabelTokenId(cacheKey, tokenId)
                 }
+            } else {
+                let baseTokens = activeBaseTokens ?? []int32{}
                 tokenId = LabelTokenValidator.ValidateSingleLabelAtBoundary(
-                    boundaryPrefix,
+                    activeBoundary,
                     labelStr,
                     baseTokens,
                     text -> Tokenize(text, false, true),
@@ -902,7 +1005,6 @@ IDisposable {
                     modelName,
                     prefillDisplay
                 )
-                boundaryLabelTokenCache[cacheKey] = tokenId
             }
 
             if seenTokenToLabel.TryGetValue(tokenId, out let existingLabel) {
@@ -1042,9 +1144,9 @@ IDisposable {
         for b in 0 ... branchCount {
             cancellationToken.ThrowIfCancellationRequested()
             let branch = batch.Branches[b]
-            branchLabelTokenIds[b] = ValidateBranchLabels(branch, batch.LayoutName)
             let sTok = Tokenize(branch.QuestionSuffix, false, true)
             branchSuffixTokens[b] = sTok
+            branchLabelTokenIds[b] = ValidateBranchLabels(branch, batch.LayoutName, sTok)
             let total = prefixLen + sTok.Length
             if total > maxTotalTokens {
                 maxTotalTokens = total

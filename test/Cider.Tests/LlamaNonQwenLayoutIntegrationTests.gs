@@ -249,5 +249,27 @@ public class LlamaNonQwenLayoutIntegrationTests {
             )
             output.WriteLine("Choice(60) two-letter label validation rejected cleanly: ${wideEx.Message}")
         }
+
+        // 8. Custom layout without a native special-token separator validates against the full QuestionSuffix
+        //    and bypasses the compact boundary cache (zero unbounded cache growth across distinct questions).
+        let cacheBefore = backend.BoundaryLabelCacheCount
+        let plainLayout = PromptLayout(
+            name: "plain-no-special-sep",
+            supportsSystemRole: false,
+            userPrefix: "USER:\n",
+            userSuffix: "\n",
+            assistantPrefix: "ASSISTANT:\n",
+            controlTokens: []string{"USER:", "ASSISTANT:"}
+        )
+        for idx in 0 ... 3 {
+            let plainReq = DecisionRequest.Create(
+                "non-qwen-test",
+                "Customer asked for invoice refund #$idx.",
+                NamedQuestion("q_$idx", Question.ChoiceFromKeys("Pick team #$idx.", "billing", "tech"))
+            )
+            plainReq.Options.Layout = plainLayout
+            client.ValidateLabels(plainReq)
+        }
+        Assert.Equal(cacheBefore, backend.BoundaryLabelCacheCount)
     }
 }

@@ -334,23 +334,45 @@ public class GgufTokenizer {
         )
     }
 
-    // Validates every candidate label on a PlannedQuestionBranch at the prefill boundary and enforces distinct IDs.
+    // Validates every candidate label on a PlannedQuestionBranch at the readout boundary and enforces distinct IDs.
+    // Uses compact BoundaryPrefix only when proven token-equivalent to the trailing tokens of QuestionSuffix
+    // (anchored by a recognized special token); otherwise validates directly against the full QuestionSuffix.
     public func ValidateBranchLabels(
         branch PlannedQuestionBranch,
         layoutName string = "",
         modelName string = ""
     )[]int32 {
-        let boundaryPrefix = if branch.BoundaryPrefix.Length > 0 {
+        let compactBoundary = if branch.BoundaryPrefix.Length > 0 {
             branch.BoundaryPrefix
         } else {
             branch.AssistantPrefill
+        }
+        var activeBoundary = compactBoundary
+        if branch.QuestionSuffix.Length > 0 {
+            let suffixTokens = Encode(branch.QuestionSuffix, true)
+            if compactBoundary.Length > 0 && branch.QuestionSuffix.EndsWith(compactBoundary, StringComparison.Ordinal) {
+                let compactTokens = Encode(compactBoundary, true)
+                if LabelTokenValidator.IsCompactBoundaryProvenEquivalent(
+                    branch.QuestionSuffix,
+                    compactBoundary,
+                    suffixTokens,
+                    compactTokens,
+                    id -> IsSpecialTokenString(GetTokenById(id))
+                ) {
+                    activeBoundary = compactBoundary
+                } else {
+                    activeBoundary = branch.QuestionSuffix
+                }
+            } else {
+                activeBoundary = branch.QuestionSuffix
+            }
         }
         // Confirm each candidate exists in the vocabulary before boundary tokenization (guards unknown fallback).
         for i in 0 ... branch.Labels.Length {
             let _ = ResolveSingleTokenLabel(branch.Labels[i].LabelToken)
         }
         return LabelTokenValidator.ValidateBranchLabels(
-            boundaryPrefix,
+            activeBoundary,
             branch.Labels,
             text -> Encode(text, true),
             id -> GetTokenById(id),

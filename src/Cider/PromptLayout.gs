@@ -87,7 +87,8 @@ public class PromptLayout {
 
     // Returns the compact readout boundary context immediately preceding the answer label token.
     public func GetReadoutBoundaryPrefix(assistantPrefill string) string {
-        return UserSuffix + AssistantPrefix + assistantPrefill
+        let transition = (UserSuffix + AssistantPrefix).TrimStart()
+        return transition + assistantPrefill
     }
 
     // Returns the assistant prefill string for a given Question and NoulScoringMode.
@@ -264,24 +265,32 @@ public class PromptLayout {
             }
 
             let afterUser = workingSample[(adjUsrIdx + userSentinel.Length) ..]
-            let discoveredControls = CollectControlTokens(
-                workingSample,
-                systemSentinel,
-                userSentinel,
-                bosPrefix,
-                controlTokens
-            )
+            var systemPrefix = ""
+            var systemSuffix = ""
+            var userPrefix = ""
+            let supportsSystem = adjSysIdx >= 0 && adjSysIdx < adjUsrIdx
+            if supportsSystem {
+                systemPrefix = workingSample[.. adjSysIdx]
+                systemSuffix = workingSample[(adjSysIdx + systemSentinel.Length) .. adjUsrIdx]
+            } else {
+                userPrefix = workingSample[.. adjUsrIdx]
+            }
 
-            if adjSysIdx >= 0 && adjSysIdx < adjUsrIdx {
-                let beforeSys = workingSample[.. adjSysIdx]
-                let between = workingSample[(adjSysIdx + systemSentinel.Length) .. adjUsrIdx]
+            let framingSegments = []string{bosPrefix, systemPrefix, systemSuffix, userPrefix, afterUser}
+            let discoveredControls = CollectControlTokens(framingSegments, controlTokens)
+            // Reject automatic derivation when no framing delimiter/control token can be safely derived.
+            if discoveredControls.Length == 0 {
+                return nil
+            }
+
+            if supportsSystem {
                 return PromptLayout(
                     name: name,
                     bosPrefix: bosPrefix,
                     prefixIncludesBos: prefixIncludesBos,
                     supportsSystemRole: true,
-                    systemPrefix: beforeSys,
-                    systemSuffix: between,
+                    systemPrefix: systemPrefix,
+                    systemSuffix: systemSuffix,
                     userPrefix: "",
                     systemUserSeparator: "\n\n",
                     userSuffix: "",
@@ -291,7 +300,6 @@ public class PromptLayout {
             }
 
             // Template did not emit a separate system message block; fold system into the user turn.
-            let beforeUsr = workingSample[.. adjUsrIdx]
             return PromptLayout(
                 name: name,
                 bosPrefix: bosPrefix,
@@ -299,7 +307,7 @@ public class PromptLayout {
                 supportsSystemRole: false,
                 systemPrefix: "",
                 systemSuffix: "",
-                userPrefix: beforeUsr,
+                userPrefix: userPrefix,
                 systemUserSeparator: "\n\n",
                 userSuffix: "",
                 assistantPrefix: afterUser,
@@ -307,19 +315,10 @@ public class PromptLayout {
             )
         }
 
-        private func CollectControlTokens(
-            workingSample string,
-            systemSentinel string,
-            userSentinel string,
-            bosPrefix string,
-            explicitTokens[]?string
-        )[]string {
+        private func CollectControlTokens(framingSegments[]string, explicitTokens[]?string)[]string {
             let list = List[string]()
             let seen = HashSet[string](StringComparer.Ordinal)
 
-            if bosPrefix.Length > 0 && seen.Add(bosPrefix) {
-                list.Add(bosPrefix)
-            }
             if let exp = explicitTokens {
                 for tok in exp {
                     if !string.IsNullOrEmpty(tok) && seen.Add(tok) {
@@ -328,9 +327,7 @@ public class PromptLayout {
                 }
             }
 
-            // Extract angle-bracket and bracket control markers from the non-sentinel framing segments.
-            let stripped = workingSample.Replace(systemSentinel, " ").Replace(userSentinel, " ")
-            let candidateMarkers = []string{
+            let knownMarkers = []string{
                 "<|im_start|>",
                 "<|im_end|>",
                 "<|endoftext|>",
@@ -355,9 +352,23 @@ public class PromptLayout {
                 "<think>",
                 "</think>"
             }
-            for marker in candidateMarkers {
-                if stripped.Contains(marker, StringComparison.Ordinal) && seen.Add(marker) {
-                    list.Add(marker)
+
+            for seg in framingSegments {
+                if string.IsNullOrWhiteSpace(seg) {
+                    continue
+                }
+                for marker in knownMarkers {
+                    if seg.Contains(marker, StringComparison.Ordinal) && seen.Add(marker) {
+                        list.Add(marker)
+                    }
+                }
+                ExtractInlineDelimiterTokens(seg, seen, list)
+                let lines = seg.Split('\n')
+                for rawLine in lines {
+                    let line = rawLine.Trim('\r', ' ', '\t')
+                    if line.Length >= 2 && seen.Add(line) {
+                        list.Add(line)
+                    }
                 }
             }
 
@@ -366,6 +377,48 @@ public class PromptLayout {
                 arr[i] = list[i]
             }
             return arr
+        }
+
+        // Extracts bracketed control/role delimiters (<<...>>, <|...|>, <...>, [...]) embedded inside a framing line.
+        private func ExtractInlineDelimiterTokens(segment string, seen HashSet[string], list List[string]) {
+            let n = segment.Length
+            var i = 0
+            while i < n {
+                let c = segment[i]
+                if c == '<' {
+                    if i + 1 < n && segment[i + 1] == '<' {
+                        let closeIdx = segment.IndexOf(">>", i + 2, StringComparison.Ordinal)
+                        if closeIdx > i + 2 && (closeIdx + 2 - i) <= 64 {
+                            let tok = segment[i .. (closeIdx + 2)]
+                            if !tok.Contains('\n') && !tok.Contains('\r') && seen.Add(tok) {
+                                list.Add(tok)
+                            }
+                            i = closeIdx + 2
+                            continue
+                        }
+                    }
+                    let closeAngle = segment.IndexOf('>', i + 1)
+                    if closeAngle > i + 1 && (closeAngle + 1 - i) <= 64 {
+                        let tok = segment[i .. (closeAngle + 1)]
+                        if !tok.Contains('\n') && !tok.Contains('\r') && seen.Add(tok) {
+                            list.Add(tok)
+                        }
+                        i = closeAngle + 1
+                        continue
+                    }
+                } else if c == '[' {
+                    let closeBracket = segment.IndexOf(']', i + 1)
+                    if closeBracket > i + 1 && (closeBracket + 1 - i) <= 64 {
+                        let tok = segment[i .. (closeBracket + 1)]
+                        if !tok.Contains('\n') && !tok.Contains('\r') && seen.Add(tok) {
+                            list.Add(tok)
+                        }
+                        i = closeBracket + 1
+                        continue
+                    }
+                }
+                i = i + 1
+            }
         }
     }
 }
@@ -473,9 +526,9 @@ public shared class PromptLayoutRegistry {
         throw ArgumentException("Unknown prompt layout '$name'; expected one of: $supported", "name")
     }
 
-    // Detects the best matching built-in PromptLayout from GGUF tokenizer.chat_template and general.architecture.
-    // Returns nil when neither metadata field identifies a known built-in model family.
-    public func DetectFromGgufMetadata(chatTemplate string?, architecture string?) PromptLayout? {
+    // Detects a known built-in PromptLayout strictly from GGUF tokenizer.chat_template markers.
+    // Returns nil when the chat template is absent or does not match a built-in family.
+    public func DetectFromChatTemplate(chatTemplate string?) PromptLayout? {
         if let tmpl = chatTemplate && !string.IsNullOrWhiteSpace(tmpl) {
             if tmpl.Contains("<|start_header_id|>", StringComparison.Ordinal) && tmpl.Contains(
                 "<|eot_id|>",
@@ -511,7 +564,11 @@ public shared class PromptLayoutRegistry {
                 return PromptLayout.ChatML
             }
         }
+        return nil
+    }
 
+    // Detects a known built-in PromptLayout from GGUF general.architecture when no template matched.
+    public func DetectFromArchitecture(architecture string?) PromptLayout? {
         if let rawArch = architecture && !string.IsNullOrWhiteSpace(rawArch) {
             let arch = rawArch.Trim().ToLowerInvariant()
             if arch.StartsWith("qwen", StringComparison.Ordinal) {
@@ -533,8 +590,13 @@ public shared class PromptLayoutRegistry {
                 return PromptLayout.Llama3
             }
         }
-
         return nil
+    }
+
+    // Detects the best matching built-in PromptLayout from GGUF tokenizer.chat_template and general.architecture.
+    // Returns nil when neither metadata field identifies a known built-in model family.
+    public func DetectFromGgufMetadata(chatTemplate string?, architecture string?) PromptLayout? {
+        return DetectFromChatTemplate(chatTemplate) ?? DetectFromArchitecture(architecture)
     }
 
     // Detects a PromptLayout from GGUF metadata, falling back to the supplied default (or PromptLayout.ChatML).

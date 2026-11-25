@@ -7,6 +7,37 @@ import System.Text
 // Validates that candidate answer labels encode to exactly one distinct vocabulary token at
 // the active assistant prefill readout boundary without splitting, merging, or colliding.
 public shared class LabelTokenValidator {
+    // Returns true iff compact boundaryPrefix is proven token-equivalent to the trailing tokens of questionSuffix:
+    // questionSuffix ends with boundaryPrefix, boundaryPrefix starts with a vocabulary special/control token
+    // (which resets BPE/SPM tokenization at that boundary), and suffixTokens ends with the exact boundaryTokens.
+    public func IsCompactBoundaryProvenEquivalent(
+        questionSuffix string,
+        boundaryPrefix string,
+        suffixTokens[]int32,
+        boundaryTokens[]int32,
+        isSpecialToken(int32) -> bool
+    ) bool {
+        if questionSuffix.Length == 0 || boundaryPrefix.Length == 0 || boundaryTokens.Length == 0 {
+            return false
+        }
+        if !questionSuffix.EndsWith(boundaryPrefix, StringComparison.Ordinal) {
+            return false
+        }
+        if !isSpecialToken(boundaryTokens[0]) {
+            return false
+        }
+        if suffixTokens.Length < boundaryTokens.Length {
+            return false
+        }
+        let offset = suffixTokens.Length - boundaryTokens.Length
+        for i in 0 ... boundaryTokens.Length {
+            if suffixTokens[offset + i] != boundaryTokens[i] {
+                return false
+            }
+        }
+        return true
+    }
+
     // Validates a single candidate label at the readout boundary against pre-tokenized baseTokens.
     // Returns the exact vocabulary token ID to read logits from, or throws InvalidLabelTokenException.
     public func ValidateSingleLabelAtBoundary(
