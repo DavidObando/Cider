@@ -188,13 +188,59 @@ internal class BoundFileHasher : IDisposable {
             return BoundFileSnapshot(len, mtimeTicks, fingerprint)
         }
 
-        // On Linux, returns /proc/self/fd/<fd> so llama_model_load_from_file opens the exact same
-        // kernel inode as boundStream with zero TOCTOU window. On other platforms, returns filePath
+        // Returns true when filePath uses llama.cpp's split-GGUF shard naming convention
+        // (`<prefix>-<index>-of-<count>.gguf`, e.g. `model-00001-of-00003.gguf`), where llama.cpp
+        // derives sibling shard paths from the filename string.
+        public func IsSplitGgufPath(filePath string) bool {
+            if string.IsNullOrWhiteSpace(filePath) {
+                return false
+            }
+            let fileName = Path.GetFileName(filePath)
+            if !fileName.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) {
+                return false
+            }
+            let stem = fileName[.. (fileName.Length - 5)]
+            let ofIdx = stem.LastIndexOf("-of-", StringComparison.OrdinalIgnoreCase)
+            if ofIdx <= 1 {
+                return false
+            }
+            let totalPart = stem[(ofIdx + 4) ..]
+            if !IsAsciiDigits(totalPart) {
+                return false
+            }
+            let prefix = stem[.. ofIdx]
+            let dashIdx = prefix.LastIndexOf('-')
+            if dashIdx < 0 || dashIdx >= prefix.Length - 1 {
+                return false
+            }
+            let indexPart = prefix[(dashIdx + 1) ..]
+            return IsAsciiDigits(indexPart)
+        }
+
+        private func IsAsciiDigits(value string) bool {
+            if value.Length == 0 || value.Length > 9 {
+                return false
+            }
+            for i in 0 ... value.Length {
+                let ch = value[i]
+                if ch < '0' || ch > '9' {
+                    return false
+                }
+            }
+            return true
+        }
+
+        // On Linux, returns /proc/self/fd/<fd> for single-file GGUFs so llama_model_load_from_file
+        // opens the exact same kernel inode as boundStream with zero TOCTOU window. Split GGUF files
+        // (`-NNNNN-of-MMMMM.gguf`) keep their real pathname so llama.cpp can discover sibling shards,
         // and the caller verifies file identity immediately after load via VerifyPathMatchesBoundStream.
         public func ResolveNativeLoadPath(stream FileStream, filePath string)(
             loadPath string,
             loadedViaFileDescriptor bool
         ) {
+            if IsSplitGgufPath(filePath) {
+                return filePath, false
+            }
             if OperatingSystem.IsLinux() {
                 try {
                     let fd = stream.SafeFileHandle.DangerousGetHandle().ToInt64()

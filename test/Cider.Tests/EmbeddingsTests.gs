@@ -874,4 +874,45 @@ public class EmbeddingsTests {
             } catch (Exception) { }
         }
     }
+
+    @Fact
+    public func BoundFileHasher_ResolveNativeLoadPath_PreservesSplitGgufPathname() {
+        Assert.True(BoundFileHasher.IsSplitGgufPath("model-00001-of-00003.gguf"))
+        Assert.True(BoundFileHasher.IsSplitGgufPath("/models/Qwen3-32B-Q4_K_M-00001-of-00004.GGUF"))
+        Assert.False(BoundFileHasher.IsSplitGgufPath("model.gguf"))
+        Assert.False(BoundFileHasher.IsSplitGgufPath("sha256-7f4030143c1c477224c5434f8272c662"))
+        Assert.False(BoundFileHasher.IsSplitGgufPath("model-of-00003.gguf"))
+        Assert.False(BoundFileHasher.IsSplitGgufPath("model-00001-of-.gguf"))
+        Assert.False(BoundFileHasher.IsSplitGgufPath("model-00001-of-00003.bin"))
+
+        let scratchDir = MakeShortScratchDir("spl")
+        try {
+            let splitPath = Path.Combine(scratchDir, "model-00001-of-00003.gguf")
+            let singlePath = Path.Combine(scratchDir, "model.gguf")
+            File.WriteAllBytes(splitPath, Encoding.UTF8.GetBytes("split shard 1"))
+            File.WriteAllBytes(singlePath, Encoding.UTF8.GetBytes("single model"))
+
+            using let splitStream = BoundFileHasher.OpenForModelLoad(splitPath)
+            let (splitLoadPath, splitViaFd) = BoundFileHasher.ResolveNativeLoadPath(splitStream, splitPath)
+            Assert.Equal(splitPath, splitLoadPath)
+            Assert.False(splitViaFd)
+            Assert.DoesNotContain("/proc/self/fd/", splitLoadPath)
+
+            using let singleStream = BoundFileHasher.OpenForModelLoad(singlePath)
+            let (singleLoadPath, singleViaFd) = BoundFileHasher.ResolveNativeLoadPath(singleStream, singlePath)
+            if OperatingSystem.IsLinux() && File.Exists("/proc/self/fd/0") {
+                Assert.True(singleViaFd)
+                Assert.StartsWith("/proc/self/fd/", singleLoadPath)
+            } else {
+                Assert.Equal(singlePath, singleLoadPath)
+                Assert.False(singleViaFd)
+            }
+        } finally {
+            try {
+                if Directory.Exists(scratchDir) {
+                    Directory.Delete(scratchDir, true)
+                }
+            } catch (Exception) { }
+        }
+    }
 }
