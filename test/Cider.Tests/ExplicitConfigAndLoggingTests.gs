@@ -5,6 +5,7 @@ import Cider.Native
 import Cider.Server
 import System
 import System.Collections.Generic
+import System.Diagnostics
 import System.IO
 import System.Net
 import System.Net.Http
@@ -559,10 +560,17 @@ public class ExplicitConfigAndLoggingTests {
             Assert.Equal("test warning routed to hook", nativeEntries[4].Message)
             Assert.Equal("", sw.ToString())
 
-            // Throwing user callback is swallowed cleanly so it can never cross the C ABI boundary.
+            // Throwing user callback is swallowed cleanly so it can never cross the C ABI boundary
+            // or terminate the background native log delivery worker.
             let throwingLogger = DelegateCiderLogger((_, _, _) -> throw InvalidOperationException("boom"))
             LlamaRuntime.SetLogger(throwingLogger)
             LlamaLogDispatcher.HandleNativeLog(LlamaCppInterop.GGML_LOG_LEVEL_INFO, "safe line\n")
+            LlamaRuntime.FlushLogs()
+            LlamaRuntime.SetLogger(entryLogger)
+            LlamaLogDispatcher.HandleNativeLog(LlamaCppInterop.GGML_LOG_LEVEL_INFO, "after throw\n")
+            LlamaRuntime.FlushLogs()
+            Assert.Equal(6, nativeEntries.Count)
+            Assert.Equal("after throw", nativeEntries[5].Message)
         } finally {
             LlamaRuntime.SetLogger(prevLogger)
             Console.SetError(prevErr)
@@ -692,6 +700,7 @@ public class ExplicitConfigAndLoggingTests {
                     Assert.True(LlamaCppInterop.IsNativeLogHookInstalled)
                 }
                 LlamaLogDispatcher.HandleNativeLog(LlamaCppInterop.GGML_LOG_LEVEL_INFO, "still hooked\n")
+                LlamaRuntime.FlushLogs()
                 let entries = activeLogger.Snapshot()
                 Assert.True(entries.Length >= 1)
                 Assert.Equal("still hooked", entries[entries.Length - 1].Message)
@@ -938,5 +947,174 @@ public class ExplicitConfigAndLoggingTests {
         Assert.Contains("\"model\":\"configured-explicit-model\"", handler.CapturedRequests[1])
         Assert.DoesNotContain("jev-latest", handler.CapturedRequests[0])
         Assert.DoesNotContain("jev-latest", handler.CapturedRequests[1])
+    }
+
+    @Fact
+    public func LoggerCallback_DisposingActiveOwnerDuringNativeLog_NeverDeadlocksOrFreesMidOp() {
+        let prevLogger = LlamaRuntime.Logger
+        let prevSuppress = LlamaLogDispatcher.GetGlobalSuppressStderr()
+        try {
+            LlamaRuntime.SetLogger(nil)
+            LlamaLogDispatcher.SetGlobalSuppressStderr(false)
+
+            // Simulate an active context owner (like LlamaCppBackend holding a ContextSlotPool permit
+            // or LlamaSession holding syncRoot) whose Dispose() drains that permit and unregisters its
+            // LlamaLogRegistration. Because native logs are delivered on a dedicated background thread,
+            // calling Dispose() from inside the logger callback waits for the active operation to
+            // finish cleanly with zero deadlock and zero mid-operation disposal.
+            using let slotPermit = SemaphoreSlim(1, 1)
+            using let opFinished = ManualResetEventSlim(false)
+            using let disposeCompleted = ManualResetEventSlim(false)
+            var activeDuringDispose = 0
+            var opInFlight = 0
+            var callbackThreadId = -1
+            let callerThreadId = Environment.CurrentManagedThreadId
+            var reg LlamaLogRegistration? = nil
+
+            let disposeOwner() -> void = () -> {
+                slotPermit.Wait()
+                try {
+                    if Volatile.Read(in opInFlight) != 0 {
+                        Interlocked.Exchange(ref activeDuringDispose, 1)
+                    }
+                } finally {
+                    slotPermit.Release()
+                }
+                reg?.Dispose()
+                disposeCompleted.Set()
+            }
+
+            let logger = DelegateCiderLogger(
+                (_, _, _) -> {
+                    Volatile.Write(ref callbackThreadId, Environment.CurrentManagedThreadId)
+                    disposeOwner()
+                }
+            )
+            reg = LlamaLogDispatcher.RegisterScope(logger, true)
+
+            slotPermit.Wait()
+            try {
+                Volatile.Write(ref opInFlight, 1)
+                LlamaLogDispatcher.HandleNativeLog(
+                    LlamaCppInterop.GGML_LOG_LEVEL_INFO,
+                    "native decode log while holding slot\n"
+                )
+                // Hold the slot briefly so the background logger callback definitely enters Dispose()
+                // while this operation is still in flight.
+                Thread.Sleep(30)
+                Volatile.Write(ref opInFlight, 0)
+            } finally {
+                slotPermit.Release()
+                opFinished.Set()
+            }
+
+            Assert.True(disposeCompleted.Wait(TimeSpan.FromSeconds(5)), "Logger-triggered Dispose deadlocked")
+            Assert.Equal(0, Volatile.Read(in activeDuringDispose))
+            Assert.NotEqual(callerThreadId, Volatile.Read(in callbackThreadId))
+            Assert.Equal(0, LlamaLogDispatcher.ScopedRegistrationCount)
+        } finally {
+            LlamaLogDispatcher.SetGlobalSuppressStderr(prevSuppress)
+            LlamaRuntime.SetLogger(prevLogger)
+        }
+    }
+
+    @Fact
+    public func TryCreate_WithRelativeNativeLibraryPathInExplicitMode_ReturnsNilWithoutThrowing() {
+        let tempModelFile = Path.Combine(
+            AppContext.BaseDirectory,
+            "explicit-trycreate-rel-lib-" + Guid.NewGuid().ToString("N") + ".gguf"
+        )
+        File.WriteAllBytes(tempModelFile, []uint8{0x47, 0x47, 0x55, 0x46})
+        let prevLogger = LlamaRuntime.Logger
+        let prevSuppress = LlamaLogDispatcher.GetGlobalSuppressStderr()
+        try {
+            LlamaRuntime.SetLogger(nil)
+            LlamaLogDispatcher.SetGlobalSuppressStderr(false)
+            let beforeCount = LlamaLogDispatcher.ScopedRegistrationCount
+
+            let relOpts = LlamaDeviceOptions.ExplicitCpu(RecordingCiderLogger())
+            relOpts.NativeLibraryPath = "relative/libllama.so"
+
+            Assert.Null(LlamaCppBackend.TryCreate(tempModelFile, device: relOpts))
+            Assert.Equal(beforeCount, LlamaLogDispatcher.ScopedRegistrationCount)
+
+            Assert.Null(LlamaSession.TryCreate(tempModelFile, device: relOpts))
+            Assert.Equal(beforeCount, LlamaLogDispatcher.ScopedRegistrationCount)
+        } finally {
+            LlamaLogDispatcher.SetGlobalSuppressStderr(prevSuppress)
+            LlamaRuntime.SetLogger(prevLogger)
+            if File.Exists(tempModelFile) {
+                File.Delete(tempModelFile)
+            }
+        }
+    }
+
+    @Fact
+    public func ExplicitConfigListDevices_KeepsNativeStderrSuppressionActiveThroughDescribe() {
+        if !TestModel.NativeAvailable() {
+            return
+        }
+
+        // 1. In-process verification: LlamaRuntime.Initialize(explicitConfiguration: true) keeps
+        // suppression and the native log hook active across Describe() and Devices().
+        let prevLogger = LlamaRuntime.Logger
+        let prevSuppress = LlamaLogDispatcher.GetGlobalSuppressStderr()
+        try {
+            LlamaRuntime.SetLogger(nil)
+            LlamaLogDispatcher.SetGlobalSuppressStderr(false)
+
+            LlamaRuntime.Initialize(explicitConfiguration: true)
+            let desc = LlamaRuntime.Describe()
+            let devs = LlamaRuntime.Devices()
+            Assert.Contains("libllama:", desc)
+            Assert.True(devs.Length >= 1)
+            Assert.True(LlamaLogDispatcher.ShouldSuppressStderr)
+            Assert.True(LlamaCppInterop.IsNativeLogHookInstalled)
+        } finally {
+            LlamaLogDispatcher.SetGlobalSuppressStderr(prevSuppress)
+            LlamaRuntime.SetLogger(prevLogger)
+        }
+
+        // 2. Cold child-process verification: cider-server --explicit-config --list-devices writes
+        // ZERO bytes to OS-level stderr even with hostile ambient env vars.
+        let serverDll = typeof(ServerCliOptions).Assembly.Location
+        let psi = ProcessStartInfo()
+        psi.FileName = "dotnet"
+        psi.ArgumentList.Add(serverDll)
+        psi.ArgumentList.Add("--explicit-config")
+        psi.ArgumentList.Add("--list-devices")
+        psi.UseShellExecute = false
+        psi.RedirectStandardOutput = true
+        psi.RedirectStandardError = true
+        psi.Environment["CIDER_LLAMA_BACKEND"] = "nosuchbackend"
+        psi.Environment["CIDER_LLAMA_DEVICE"] = "NoSuchDevice99"
+        psi.Environment["CIDER_LLAMA_LIB"] = "/nonexistent/hostile/libllama.so"
+        psi.Environment["GGML_BACKEND_PATH"] = "/nonexistent/hostile/libggml-fake.so"
+
+        using let proc = Process.Start(psi)
+        Assert.NotNull(proc)
+        let p = proc!!
+        let stdoutTask = p.StandardOutput.ReadToEndAsync()
+        let stderrTask = p.StandardError.ReadToEndAsync()
+        let exited = p.WaitForExit(60000)
+        if !exited {
+            try {
+                p.Kill(true)
+            } catch (Exception) { }
+        }
+        let stdout = stdoutTask.GetAwaiter().GetResult()
+        let stderr = stderrTask.GetAwaiter().GetResult()
+
+        Assert.True(
+            exited,
+            "cider-server --explicit-config --list-devices timed out.\nSTDOUT:\n$stdout\nSTDERR:\n$stderr"
+        )
+        Assert.True(
+            p.ExitCode == 0,
+            "cider-server --explicit-config --list-devices exited ${p.ExitCode}.\nSTDOUT:\n$stdout\nSTDERR:\n$stderr"
+        )
+        Assert.Contains("libllama:", stdout)
+        Assert.Contains("backends:", stdout)
+        Assert.Equal("", stderr)
     }
 }

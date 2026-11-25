@@ -227,9 +227,6 @@ public class LlamaSession : IDecodingEngine, IDisposable {
                 return nil
             }
             let isExplicit = explicitConfiguration || (device?.ExplicitConfiguration ?? false)
-            if !LlamaCppInterop.IsAvailable(isExplicit, device?.NativeLibraryPath) {
-                return nil
-            }
             if isExplicit {
                 if let mr = modelsRoot && mr.Length > 0 {
                     return nil
@@ -452,6 +449,7 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     }
 
     public func Dispose() {
+        var regToDispose LlamaLogRegistration? = nil
         lock syncRoot {
             if disposed {
                 return
@@ -467,8 +465,11 @@ public class LlamaSession : IDecodingEngine, IDisposable {
                 modelPtr = IntPtr.Zero
             }
             memPtr = IntPtr.Zero
-            logRegistration?.Dispose()
+            regToDispose = logRegistration
             logRegistration = nil
         }
+        // Dispose outside syncRoot so draining the background log worker cannot deadlock
+        // if a logger callback concurrently invoked Dispose().
+        regToDispose?.Dispose()
     }
 }

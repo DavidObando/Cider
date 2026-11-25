@@ -470,9 +470,6 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
                 return nil
             }
             let isExplicit = explicitConfiguration || (device?.ExplicitConfiguration ?? false)
-            if !LlamaCppInterop.IsAvailable(isExplicit, device?.NativeLibraryPath) {
-                return nil
-            }
             if isExplicit {
                 if let mr = modelsRoot && mr.Length > 0 {
                     return nil
@@ -1406,6 +1403,7 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
     }
 
     public func Dispose() {
+        var regToDispose LlamaLogRegistration? = nil
         contextPool.BeginDisposeAndDrain(
             () -> {
                 vocabLock.EnterWriteLock()
@@ -1445,12 +1443,15 @@ public class LlamaCppBackend : ILogitBackend, ITokenCountingBackend, IDisposable
                     if LlamaCppBackend.pollObservers.IsEmpty {
                         Volatile.Write(ref LlamaCppBackend.hasNativePollObserver, 0)
                     }
-                    logRegistration?.Dispose()
+                    regToDispose = logRegistration
                     logRegistration = nil
                 } finally {
                     vocabLock.ExitWriteLock()
                 }
             }
         )
+        // Dispose outside barrierLock/vocabLock so draining the background log worker cannot deadlock
+        // if a logger callback concurrently invoked Dispose().
+        regToDispose?.Dispose()
     }
 }

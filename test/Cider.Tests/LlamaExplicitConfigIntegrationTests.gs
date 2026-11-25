@@ -6,6 +6,7 @@ import System
 import System.Collections.Generic
 import System.Diagnostics
 import System.IO
+import System.Threading
 import Xunit
 
 // Model-gated integration tests verifying ExplicitConfiguration and native llama.cpp log hook capture
@@ -111,6 +112,70 @@ public class LlamaExplicitConfigIntegrationTests {
             }
         }
         Assert.True(sessionNativeCount > 0, "Expected non-empty native llama.cpp log entries from LlamaSession load")
+
+        // 4. Logger-triggered Dispose() during real LlamaCppBackend.ScoreBatch and LlamaSession.Evaluate
+        // completes cleanly on the background log delivery thread without deadlocking or freeing active contexts.
+        using let backendDisposeDone = ManualResetEventSlim(false)
+        var disposableBackend LlamaCppBackend? = nil
+        var triggerBackendDispose = 0
+        let backendDisposeLogger = DelegateCiderLogger(
+            (_, _, msg) -> {
+                if msg == "trigger-backend-dispose" && Interlocked.Exchange(ref triggerBackendDispose, 0) == 1 {
+                    disposableBackend?.Dispose()
+                    backendDisposeDone.Set()
+                }
+            }
+        )
+        disposableBackend = LlamaCppBackend(
+            absoluteModelPath,
+            nCtx: 512U,
+            nBatch: 128U,
+            device: LlamaDeviceOptions.ExplicitCpu(backendDisposeLogger)
+        )
+        disposableBackend.OnBranchDecodeStarting = (_, _) -> {
+            Volatile.Write(ref triggerBackendDispose, 1)
+            LlamaLogDispatcher.HandleNativeLog(LlamaCppInterop.GGML_LOG_LEVEL_INFO, "trigger-backend-dispose\n")
+            Thread.Sleep(25)
+        }
+        let disposeClient = DecisionClient(disposableBackend, "explicit-qwen3", true, backendDisposeLogger)
+        try {
+            let _ = disposeClient.Decide(req)
+        } catch (OperationCanceledException) {
+            // Expected if Dispose() aborted the in-flight decode via the slot's abort flag.
+
+        } catch (ObjectDisposedException) { }
+        Assert.True(
+            backendDisposeDone.Wait(TimeSpan.FromSeconds(10)),
+            "Logger-triggered LlamaCppBackend.Dispose() deadlocked during ScoreBatch"
+        )
+
+        using let sessionDisposeDone = ManualResetEventSlim(false)
+        var disposableSession LlamaSession? = nil
+        var triggerSessionDispose = 0
+        let sessionDisposeLogger = DelegateCiderLogger(
+            (_, _, msg) -> {
+                if msg == "trigger-session-dispose" && Interlocked.Exchange(ref triggerSessionDispose, 0) == 1 {
+                    disposableSession?.Dispose()
+                    sessionDisposeDone.Set()
+                }
+            }
+        )
+        disposableSession = LlamaSession(
+            absoluteModelPath,
+            nCtx: 512U,
+            nBatch: 128U,
+            device: LlamaDeviceOptions.ExplicitCpu(sessionDisposeLogger)
+        )
+        let evalTokens = disposableSession.Tokenize("Hello world", false, false)
+        Volatile.Write(ref triggerSessionDispose, 1)
+        LlamaLogDispatcher.HandleNativeLog(LlamaCppInterop.GGML_LOG_LEVEL_INFO, "trigger-session-dispose\n")
+        try {
+            disposableSession.Evaluate(evalTokens)
+        } catch (ObjectDisposedException) { }
+        Assert.True(
+            sessionDisposeDone.Wait(TimeSpan.FromSeconds(10)),
+            "Logger-triggered LlamaSession.Dispose() deadlocked during Evaluate"
+        )
     }
 
     @Fact

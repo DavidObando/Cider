@@ -42,12 +42,24 @@ func Main(args[]string) {
     }
 
     if opts.ListDevices || (opts.SelfTest && opts.BackendKind == "llamacpp") {
-        if !LlamaCppInterop.IsAvailable(opts.ExplicitConfig) {
-            Console.Error.WriteLine("libllama native library is not available on this machine")
-            Environment.ExitCode = 1
-            return
+        if opts.ExplicitConfig {
+            try {
+                // Keeps persistent native stderr suppression active across Describe(), Devices(),
+                // RegisteredBackends(), and BackendLoadErrors().
+                LlamaRuntime.Initialize(explicitConfiguration: true)
+            } catch (Exception) {
+                Console.Error.WriteLine("libllama native library is not available on this machine")
+                Environment.ExitCode = 1
+                return
+            }
+        } else {
+            if !LlamaCppInterop.IsAvailable() {
+                Console.Error.WriteLine("libllama native library is not available on this machine")
+                Environment.ExitCode = 1
+                return
+            }
+            LlamaCppInterop.EnsureBackendInitialized()
         }
-        LlamaCppInterop.EnsureBackendInitialized(opts.ExplicitConfig, nil, nil, opts.ExplicitConfig)
         Console.Write(LlamaRuntime.Describe())
         var cpuDevice = false
         for d in LlamaRuntime.Devices() {

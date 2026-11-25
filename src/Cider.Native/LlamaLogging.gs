@@ -4,6 +4,8 @@ import Cider
 import System
 import System.Collections.Generic
 import System.Text
+import System.Threading
+import System.Threading.Tasks
 
 // Lifetime handle for an instance-scoped native log sink and/or stderr suppression guard.
 internal class LlamaLogRegistration : IDisposable {
@@ -29,23 +31,54 @@ internal class LlamaLogRegistration : IDisposable {
     }
 }
 
+// Queued work item drained by the dedicated native-log background delivery thread.
+internal class NativeLogDeliveryItem {
+    internal let Targets[]?ICiderLogger
+    internal let Entry CiderLogEntry?
+    internal let Fence TaskCompletionSource[bool]?
+
+    private init(targets[]?ICiderLogger, entry CiderLogEntry?, fence TaskCompletionSource[bool]?) {
+        Targets = targets
+        Entry = entry
+        Fence = fence
+    }
+
+    shared {
+        internal func ForLog(targets[]ICiderLogger, entry CiderLogEntry) NativeLogDeliveryItem ->
+        NativeLogDeliveryItem(targets, entry, nil)
+
+        internal func ForFence(fence TaskCompletionSource[bool]) NativeLogDeliveryItem ->
+        NativeLogDeliveryItem(nil, nil, fence)
+    }
+}
+
 // Thread-safe dispatcher bridging native llama.cpp/ggml log callbacks and Cider.Native diagnostics
 // to ICiderLogger sinks while guaranteeing zero stderr output whenever a logger is attached or
 // ExplicitConfiguration is active.
 //
-// Strict lock hierarchy (no cycles): hookReconcileLock -> LlamaCppInterop.syncLock -> stateLock.
-// stateLock is ALWAYS a leaf lock: it is never held while invoking user callbacks or LlamaCppInterop.
+// Native log entries are NEVER delivered synchronously on the calling native llama.cpp thread:
+// HandleNativeLog buffers/enqueues completed lines onto a FIFO queue drained by a dedicated
+// background worker thread. This guarantees user logger callbacks cannot deadlock against
+// LlamaCppInterop.syncLock, hookReconcileLock, LlamaCppBackend slot locks, or LlamaSession.syncRoot,
+// nor free an active native context mid-llama_decode.
+//
+// Strict lock hierarchy (no cycles): hookReconcileLock -> LlamaCppInterop.syncLock -> stateLock -> deliveryLock.
+// No lock is ever held while invoking user logger callbacks or waiting on a flush fence.
 internal shared class LlamaLogDispatcher {
+    private const MaxQueuedEntries int32 = 8192
+
     private let hookReconcileLock object = Object()
     private let stateLock object = Object()
+    private let deliveryLock object = Object()
+    private let deliveryQueue Queue[NativeLogDeliveryItem] = Queue[NativeLogDeliveryItem]()
+    private var workerStarted bool = false
+    private var workerThreadId int32 = -1
     private var globalLogger ICiderLogger? = nil
     private var globalSuppressStderr bool = false
     private var scopedSuppressStderrCount int32 = 0
     private let scopedRegistrations List[LlamaLogRegistration] = List[LlamaLogRegistration]()
     private let contBuffer StringBuilder = StringBuilder(256)
     private var contLevel CiderLogLevel = CiderLogLevel.Info
-    private var deferDeliveryDepth int32 = 0
-    private let deferredQueue List[([]ICiderLogger, CiderLogEntry)] = List[([]ICiderLogger, CiderLogEntry)]()
 
     internal prop ScopedRegistrationCount int32 {
         get {
@@ -191,39 +224,9 @@ internal shared class LlamaLogDispatcher {
         return CiderLogLevel.Info
     }
 
-    // Defers user-logger delivery while LlamaCppInterop.syncLock is held so a re-entrant callback
-    // calling SetLogger/RegisterScope/Dispose can never deadlock against hookReconcileLock.
-    internal func BeginDeferNativeDelivery() {
-        lock stateLock {
-            deferDeliveryDepth = deferDeliveryDepth + 1
-        }
-    }
-
-    // Ends a deferred-delivery region (must be called AFTER releasing LlamaCppInterop.syncLock)
-    // and delivers any buffered native log entries outside all locks.
-    internal func EndDeferNativeDeliveryAndFlush() {
-        var toDeliver[]([]ICiderLogger, CiderLogEntry) = []([]ICiderLogger, CiderLogEntry){}
-        lock stateLock {
-            if deferDeliveryDepth > 0 {
-                deferDeliveryDepth = deferDeliveryDepth - 1
-            }
-            if deferDeliveryDepth == 0 && deferredQueue.Count > 0 {
-                toDeliver = deferredQueue.ToArray()
-                deferredQueue.Clear()
-            }
-        }
-        for item in toDeliver {
-            let (targets, entry) = item
-            for sink in targets {
-                CiderLogger.SafeLog(sink, entry.Level, entry.Category, entry.Message)
-            }
-        }
-    }
-
     // Receives raw text chunks from llama_log_set / ggml_log_set, reassembles GGML_LOG_LEVEL_CONT
-    // continuation chunks into complete lines, and forwards outside all locks without throwing.
-    // When native interop holds syncLock (deferDeliveryDepth > 0), queues completed entries for
-    // delivery immediately after syncLock is released.
+    // continuation chunks into complete lines, and enqueues them for asynchronous delivery on the
+    // dedicated background worker thread without invoking user callbacks on the native call stack.
     public func HandleNativeLog(ggmlLevel int32, text string) {
         if text.Length == 0 {
             return
@@ -255,52 +258,55 @@ internal shared class LlamaLogDispatcher {
                 contLevel = mappedLevel
                 pending = AppendTextAndExtractLinesUnsafe(text, mappedLevel, pending)
             }
-
-            if deferDeliveryDepth > 0 {
-                if let entries = pending {
-                    for entry in entries {
-                        deferredQueue.Add((targets, entry))
-                    }
-                }
-                return
-            }
         }
 
         if let entries = pending {
-            DispatchEntries(targets, entries)
+            EnqueueLogEntries(targets, entries)
         }
     }
 
-    // Flushes any buffered partial line (e.g. a log message emitted without a trailing newline).
+    // Flushes any buffered partial continuation line and waits until the background delivery worker
+    // has finished delivering all previously queued native log entries (no-op wait when called
+    // re-entrantly from the delivery worker thread itself).
     public func FlushNativeLogs() {
         var entry CiderLogEntry? = nil
         var targets[]ICiderLogger = []ICiderLogger{}
 
         lock stateLock {
-            if contBuffer.Length == 0 {
-                return
+            if contBuffer.Length > 0 {
+                let flushed = contBuffer.ToString().TrimEnd('\r', '\n')
+                contBuffer.Clear()
+                if flushed.Length > 0 {
+                    targets = CollectActiveLoggersUnsafe(nil)
+                    if targets.Length > 0 {
+                        entry = CiderLogEntry(contLevel, "llama.cpp", flushed)
+                    }
+                }
             }
-            let flushed = contBuffer.ToString().TrimEnd('\r', '\n')
-            contBuffer.Clear()
-            if flushed.Length == 0 {
-                return
-            }
-            targets = CollectActiveLoggersUnsafe(nil)
-            if targets.Length == 0 {
-                return
-            }
-            let built = CiderLogEntry(contLevel, "llama.cpp", flushed)
-            if deferDeliveryDepth > 0 {
-                deferredQueue.Add((targets, built))
-                return
-            }
-            entry = built
         }
 
         if let e = entry {
-            for sink in targets {
-                CiderLogger.SafeLog(sink, e.Level, e.Category, e.Message)
+            EnqueueSingleLogEntry(targets, e)
+        }
+
+        if Environment.CurrentManagedThreadId == Volatile.Read(in workerThreadId) {
+            return
+        }
+
+        var fence TaskCompletionSource[bool]? = nil
+        lock deliveryLock {
+            if !workerStarted && deliveryQueue.Count == 0 {
+                return
             }
+            EnsureWorkerStartedLocked()
+            let tcs = TaskCompletionSource[bool](TaskCreationOptions.RunContinuationsAsynchronously)
+            deliveryQueue.Enqueue(NativeLogDeliveryItem.ForFence(tcs))
+            Monitor.Pulse(deliveryLock)
+            fence = tcs
+        }
+
+        if let waitFence = fence {
+            waitFence.Task.GetAwaiter().GetResult()
         }
     }
 
@@ -331,6 +337,75 @@ internal shared class LlamaLogDispatcher {
             return true
         }
         return suppressed
+    }
+
+    private func EnqueueLogEntries(targets[]ICiderLogger, entries List[CiderLogEntry]) {
+        if entries.Count == 0 || targets.Length == 0 {
+            return
+        }
+        lock deliveryLock {
+            EnsureWorkerStartedLocked()
+            for entry in entries {
+                EnqueueItemLocked(NativeLogDeliveryItem.ForLog(targets, entry))
+            }
+            Monitor.Pulse(deliveryLock)
+        }
+    }
+
+    private func EnqueueSingleLogEntry(targets[]ICiderLogger, entry CiderLogEntry) {
+        if targets.Length == 0 {
+            return
+        }
+        lock deliveryLock {
+            EnsureWorkerStartedLocked()
+            EnqueueItemLocked(NativeLogDeliveryItem.ForLog(targets, entry))
+            Monitor.Pulse(deliveryLock)
+        }
+    }
+
+    private func EnqueueItemLocked(item NativeLogDeliveryItem) {
+        if deliveryQueue.Count >= MaxQueuedEntries {
+            // Never drop a flush fence; only evict oldest log entry if queue head is a log item.
+            if deliveryQueue.Peek().Fence == nil {
+                deliveryQueue.Dequeue()
+            } else {
+                return
+            }
+        }
+        deliveryQueue.Enqueue(item)
+    }
+
+    private func EnsureWorkerStartedLocked() {
+        if workerStarted {
+            return
+        }
+        workerStarted = true
+        let worker = Thread(() -> LlamaLogDispatcher.DeliveryWorkerLoop())
+        worker.IsBackground = true
+        worker.Name = "Cider.Native.LogDispatcher"
+        worker.Start()
+    }
+
+    private func DeliveryWorkerLoop() {
+        Volatile.Write(ref workerThreadId, Environment.CurrentManagedThreadId)
+        while true {
+            var next NativeLogDeliveryItem? = nil
+            lock deliveryLock {
+                while deliveryQueue.Count == 0 {
+                    Monitor.Wait(deliveryLock)
+                }
+                next = deliveryQueue.Dequeue()
+            }
+            if let work = next {
+                if let fence = work.Fence {
+                    fence.TrySetResult(true)
+                } else if let targets = work.Targets, let entry = work.Entry {
+                    for sink in targets {
+                        CiderLogger.SafeLog(sink, entry.Level, entry.Category, entry.Message)
+                    }
+                }
+            }
+        }
     }
 
     private func AppendTextAndExtractLinesUnsafe(text string, level CiderLogLevel, existing List[CiderLogEntry]?) List[
@@ -411,13 +486,5 @@ internal shared class LlamaLogDispatcher {
             }
         }
         return false
-    }
-
-    private func DispatchEntries(targets[]ICiderLogger, entries List[CiderLogEntry]) {
-        for entry in entries {
-            for sink in targets {
-                CiderLogger.SafeLog(sink, entry.Level, entry.Category, entry.Message)
-            }
-        }
     }
 }
