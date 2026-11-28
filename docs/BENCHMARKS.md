@@ -224,7 +224,7 @@ This compares five ways to embed the same request of 32 short texts on one `Llam
 
 The texts are 8 support, operations and reporting subjects combined with 8 detail clauses, each prefixed with `task: search result | query: ` (29–44 tokens per row). Each mode is warmed up once, then every round runs all modes in a rotating order, and the table reports the median. "Native evals" and "Min cos" come from the timed calls, so they describe the same execution path as the timings: "Native evals" is shown as a range if it changed between rounds (it did not in these runs), and "Min cos" is the lowest cosine similarity, across all timed calls, between a mode's vector and the per-row vector for the same text.
 
-Measured on the issue #50 branch (base `86f9679`), Ubuntu 26.04.1 LTS, Intel Core i7-13800H, NVIDIA GeForce RTX 4060 Laptop GPU (`Vulkan1`), shared host with a load average of 4–12 during the runs (highest during the Qwen3 CPU run). CPU runs use 8 threads.
+Measured on the issue #50 branch (base `86f9679`), Ubuntu 26.04.1 LTS, Intel Core i7-13800H, NVIDIA GeForce RTX 4060 Laptop GPU (`Vulkan1`), shared host with a load average of 4–12 during the runs (highest during the Qwen3 CPU run). CPU runs use 8 threads. The benchmark header prints both the requested options and the placement Cider resolved (`LlamaEmbedder.Placement`); for these models it reports `vulkan on Vulkan1 (NVIDIA GeForce RTX 4060 Laptop GPU), gpu layers all` for the Vulkan runs and `cpu` for the CPU runs, with no fallback.
 
 ```sh
 dotnet run --project bench/Cider.Bench/Cider.Bench.gsproj -c Release --no-build -- --embedding-batch <model.gguf> --llama-backend vulkan --llama-device Vulkan1 --gpu-layers -1 --embedding-rows 32 --embedding-rounds 15

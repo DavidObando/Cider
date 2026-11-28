@@ -112,8 +112,9 @@ public shared class EmbeddingBatchBench {
             totalTokens = totalTokens + n
         }
         Console.WriteLine(
-            "- Model: `${System.IO.Path.GetFileName(modelPath)}`, dims ${embedder.Dimensions}, n_ctx ${embedder.ContextWindowTokens}, backend `${device.Backend}` device `${device.Device ?? "default"}`, gpu layers ${device.GpuLayers}, threads ${embedder.Threads}, multi-sequence ${embedder.SupportsMultiSequenceEvaluation}"
+            "- Model: `${System.IO.Path.GetFileName(modelPath)}`, dims ${embedder.Dimensions}, n_ctx ${embedder.ContextWindowTokens}, requested backend `${device.Backend}` device `${device.Device ?? "default"}` gpu layers ${device.GpuLayers}, threads ${embedder.Threads}, multi-sequence ${embedder.SupportsMultiSequenceEvaluation}"
         )
+        Console.WriteLine("- Placement: ${embedder.Placement.Describe()}")
         Console.WriteLine(
             "- Workload: $rows rows per request, $minTokens..$maxTokens tokens per row ($totalTokens total), $rounds interleaved rounds after one warm-up per mode, median reported"
         )
