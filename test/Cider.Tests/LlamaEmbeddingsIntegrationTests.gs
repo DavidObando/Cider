@@ -705,5 +705,34 @@ public class LlamaEmbeddingsIntegrationTests {
         let rejected = EmbeddingOptions()
         rejected.MaxSequencesPerBatch = EmbeddingOptions.MaxSequencesPerBatchLimit + 1
         Assert.Throws[ArgumentOutOfRangeException](() -> embedder.Embed(texts, rejected))
+
+        // Safe fallback: when the backend rejects a packed batch, the request still succeeds by evaluating rows
+        // one at a time, packing stays disabled for this embedder, and the results match the single-row path.
+        if embedder.SupportsMultiSequenceEvaluation {
+            let singleOpts = opts.Clone()
+            singleOpts.MaxSequencesPerBatch = 1
+            let singleRows = embedder.Embed(texts, singleOpts)
+            embedder.SetSimulatePackedRejection(true)
+            var fallback = EmbeddingBatchResult()
+            try {
+                fallback = embedder.Embed(texts, opts)
+            } finally {
+                embedder.SetSimulatePackedRejection(false)
+            }
+            Assert.False(embedder.SupportsMultiSequenceEvaluation)
+            Assert.Equal(singleRows.NativeEvaluations, fallback.NativeEvaluations)
+            Assert.Equal(singleRows.PromptTokens, fallback.PromptTokens)
+            for i in 0 ... texts.Length {
+                Assert.Equal(singleRows.RowTokens!![i], fallback.RowTokens!![i])
+                if singleRows.RowTokens!![i].EffectiveTokens > 0 {
+                    let cos = EmbeddingMath.CosineSimilarity(singleRows.Embeddings[i], fallback.Embeddings[i])
+                    Assert.True(cos > 0.99999, "Fallback row $i differs from the single-row path: cos=$cos")
+                }
+            }
+            let capacity = embedder.ContextSequenceCapacity
+            let afterFallback = embedder.Embed(texts, opts)
+            Assert.Equal(singleRows.NativeEvaluations, afterFallback.NativeEvaluations)
+            Assert.Equal(capacity, embedder.ContextSequenceCapacity)
+        }
     }
 }

@@ -666,6 +666,7 @@ internal class LlamaEmbeddingRunner {
     private var lastCreatedSeqCapacity uint32 = 1U
     private var contextSeqCapacity int32 = 1
     private var requestEvaluations int32 = 0
+    private var simulatePackedRejection bool = false
 
     public init(
         modelPtr nint,
@@ -734,6 +735,11 @@ internal class LlamaEmbeddingRunner {
     public prop NativeAbortCount int32 -> Volatile.Read(in nativeAbortCount)
     public prop SupportsMultiSequence bool -> Volatile.Read(in supportsMultiSequence)
     public prop ContextSequenceCapacity int32 -> Volatile.Read(in contextSeqCapacity)
+
+    // Test hook: makes packed calls fail as if the backend rejected the multi-sequence batch.
+    internal func SetSimulatePackedRejection(value bool) {
+        Volatile.Write(ref simulatePackedRejection, value)
+    }
 
     public prop ModelHash string {
         get -> fileHasher.GetOrComputeHash(CancellationToken.None)
@@ -1277,12 +1283,16 @@ internal class LlamaEmbeddingRunner {
                 }
             }
 
-            let status = if isEncoderOnly {
+            let status = if Volatile.Read(in simulatePackedRejection) {
+                -1
+            } else if isEncoderOnly {
                 LlamaCppInterop.llama_encode(ctxPtr, nativeBatch)
             } else {
                 LlamaCppInterop.llama_decode(ctxPtr, nativeBatch)
             }
-            requestEvaluations = requestEvaluations + 1
+            if status == 0 {
+                requestEvaluations = requestEvaluations + 1
+            }
             if status != 0 && !cancellationToken.IsCancellationRequested && abortControl.ReadAbortFlag() == 0 {
                 return false
             }
@@ -1903,6 +1913,10 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
 
     internal prop NativeAbortCount int32 -> runner.NativeAbortCount
     internal prop ContextSequenceCapacity int32 -> runner.ContextSequenceCapacity
+
+    internal func SetSimulatePackedRejection(value bool) {
+        runner.SetSimulatePackedRejection(value)
+    }
 
     internal func SetAbortCallbackPollObserver(observer(() -> void)?) {
         LlamaCppBackend.SetPollObserverForFlagPtr(runner.AbortFlagPtr, observer)
