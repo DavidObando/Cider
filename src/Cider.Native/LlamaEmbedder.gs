@@ -1478,8 +1478,8 @@ internal class LlamaEmbeddingRunner {
         }
 
         // Multi-sequence evaluation is used only for models whose memory is a plain attention KV cache or no
-        // memory at all. Recurrent and hybrid models keep per-sequence state slots, and encoder-decoder models
-        // are not supported for embeddings, so they always evaluate one input at a time.
+        // memory at all. Recurrent and hybrid models keep per-sequence state slots, so they always evaluate one
+        // input at a time. Encoder-decoder models are not supported for embeddings at all.
         internal func DetectMultiSequenceSupport(modelPtr nint, hasEncoder bool, hasDecoder bool) bool {
             if modelPtr == IntPtr.Zero || (hasEncoder && hasDecoder) {
                 return false
@@ -1907,8 +1907,9 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
     public prop ThreadsBatch int32 -> effectiveThreadsBatch
 
     // True when this model can evaluate several inputs together (EmbeddingOptions.MaxSequencesPerBatch > 1).
-    // Recurrent, hybrid and encoder-decoder models, and backends that cannot create a multi-sequence context,
-    // report false and evaluate one input per native call.
+    // Recurrent and hybrid models, and backends that cannot create a multi-sequence context, report false and
+    // evaluate one input per native call. Encoder-decoder models also report false, but embedding them is not
+    // supported at all (Embed throws NotSupportedException).
     public prop SupportsMultiSequenceEvaluation bool -> runner.SupportsMultiSequence
 
     internal prop NativeAbortCount int32 -> runner.NativeAbortCount

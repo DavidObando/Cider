@@ -26,7 +26,7 @@ llama.cpp `b12110` can evaluate several independent sequences in one call: each 
    - Truncation and strict-mode (`StateTooLargeException`) checks run for every row before any evaluation. Results are assembled only after every group succeeds, so cancellation, disposal or a native error never publishes partial rows.
    - `LlamaEmbedder.SupportsMultiSequenceEvaluation` reports whether packing is available.
 
-3. **Safe fallback:** Recurrent and hybrid models (`llama_model_is_recurrent`/`llama_model_is_hybrid`), encoder-decoder models, and native runtimes that do not export those two model queries never pack. If `llama_init_from_model` fails with `n_seq_max > 1`, or a packed call returns a non-abort error or no per-sequence pooled output, the runner disables packing for its lifetime and evaluates rows one at a time. `RowTokens` is reported the same way on every path.
+3. **Safe fallback:** Recurrent and hybrid models (`llama_model_is_recurrent`/`llama_model_is_hybrid`), and native runtimes that do not export those two model queries, never pack and evaluate rows one at a time. Encoder-decoder models also report `SupportsMultiSequenceEvaluation = false`, but they are not supported for embeddings on any path: `Embed`/`EmbedAsync` throw `NotSupportedException`, as before this change. If `llama_init_from_model` fails with `n_seq_max > 1`, or a packed call returns a non-abort error or no per-sequence pooled output, the runner disables packing for its lifetime and evaluates rows one at a time. `RowTokens` is reported the same way on every path.
 
 4. **No server wire change:** `POST /v1/embeddings` keeps its request and response shape and the default one-row-per-call evaluation.
 
