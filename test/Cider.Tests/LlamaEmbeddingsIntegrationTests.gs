@@ -319,6 +319,18 @@ public class LlamaEmbeddingsIntegrationTests {
         Assert.Equal(embedder.Dimensions, chunkedRes.Dimensions)
         AssertAllFinite(chunkedRes.Embeddings[0])
         Assert.InRange(Math.Abs(EmbeddingMath.L2Norm(chunkedRes.Embeddings[0]) - 1.0), 0.0, 1e-4)
+        Assert.Equal(medTokCount, chunkedRes.PromptTokens)
+        Assert.Equal(EmbeddingRowTokens(medTokCount, medTokCount), chunkedRes.RowTokens!![0])
+        Assert.True(chunkedRes.NativeEvaluations > 1, "Expected a chunked decode, got ${chunkedRes.NativeEvaluations}")
+
+        // Chunked causal CLS pooling submits every chunk, so the reported effective tokens were all evaluated.
+        let clsOpts = EmbeddingOptions()
+        clsOpts.Pooling = EmbeddingPooling.Cls
+        let clsRes = embedder.Embed([]string{mediumText}, clsOpts)
+        AssertAllFinite(clsRes.Embeddings[0])
+        Assert.Equal(medTokCount, clsRes.PromptTokens)
+        Assert.Equal(EmbeddingRowTokens(medTokCount, medTokCount), clsRes.RowTokens!![0])
+        Assert.Equal(chunkedRes.NativeEvaluations, clsRes.NativeEvaluations)
 
         // > ctxWindow tokens: rejected with StateTooLargeException by default, succeeds with TruncateToContext=true
         let longText = String.Join(" ", Enumerable.Repeat("billing-invoice-refund-entry", ctxWindow))
@@ -329,6 +341,9 @@ public class LlamaEmbeddingsIntegrationTests {
         truncOpts.TruncateToContext = true
         let truncRes = embedder.Embed([]string{longText}, truncOpts)
         Assert.Equal(ctxWindow, truncRes.PromptTokens)
+        Assert.Equal(embedder.CountTokens(longText), truncRes.RowTokens!![0].OriginalTokens)
+        Assert.Equal(ctxWindow, truncRes.RowTokens!![0].EffectiveTokens)
+        Assert.True(truncRes.RowTokens!![0].Truncated)
         AssertAllFinite(truncRes.Embeddings[0])
         Assert.InRange(Math.Abs(EmbeddingMath.L2Norm(truncRes.Embeddings[0]) - 1.0), 0.0, 1e-4)
     }

@@ -124,20 +124,26 @@ public shared class EmbeddingBatchBench {
         let seqs = []int32{1, 1, 4, 8, 16}
         let modeCount = names.Length
         let timings = [modeCount]List[float64]
-        let evaluations = [modeCount]int32
+        // Native evaluation counts are tracked across the timed calls (not just the warm-up) so a mode whose
+        // packing changed mid-run, for example after a backend fallback, is reported as a range.
+        let minEvaluations = [modeCount]int32
+        let maxEvaluations = [modeCount]int32
         let reference = [modeCount]EmbeddingBatchResult
         for m in 0 ... modeCount {
             timings[m] = List[float64]()
-            let (warm, _, evals) = EmbeddingBatchBench.RunMode(embedder, texts, perRow[m], seqs[m])
+            let (warm, _, _) = EmbeddingBatchBench.RunMode(embedder, texts, perRow[m], seqs[m])
             reference[m] = warm
-            evaluations[m] = evals
+            minEvaluations[m] = Int32.MaxValue
+            maxEvaluations[m] = 0
         }
 
         for r in 0 ... rounds {
             for k in 0 ... modeCount {
                 let m = (r + k) % modeCount
-                let (_, elapsed, _) = EmbeddingBatchBench.RunMode(embedder, texts, perRow[m], seqs[m])
+                let (_, elapsed, evals) = EmbeddingBatchBench.RunMode(embedder, texts, perRow[m], seqs[m])
                 timings[m].Add(elapsed)
+                minEvaluations[m] = Math.Min(minEvaluations[m], evals)
+                maxEvaluations[m] = Math.Max(maxEvaluations[m], evals)
             }
         }
 
@@ -146,8 +152,17 @@ public shared class EmbeddingBatchBench {
             "| Mode | Native evals | Median ms/request | Rows/s | Speed vs per-row calls | Min cos vs per-row |"
         )
         Console.WriteLine("|---|---:|---:|---:|---:|---:|")
+        var countsVaried = false
         for m in 0 ... modeCount {
             let med = EmbeddingBatchBench.Median(timings[m])
+            let evalText = if minEvaluations[m] == maxEvaluations[m] {
+                "${minEvaluations[m]}"
+            } else {
+                "${minEvaluations[m]}..${maxEvaluations[m]}"
+            }
+            if minEvaluations[m] != maxEvaluations[m] {
+                countsVaried = true
+            }
             var minCos = 1.0
             for i in 0 ... texts.Length {
                 minCos = Math.Min(
@@ -156,9 +171,15 @@ public shared class EmbeddingBatchBench {
                 )
             }
             Console.WriteLine(
-                "| ${names[m]} | ${evaluations[m]} | ${med.ToString("F1")} | ${(float64(rows) * 1000.0 / med).ToString("F1")} | ${(baseline / med).ToString("F2")}x | ${minCos.ToString("F6")} |"
+                "| ${names[m]} | $evalText | ${med.ToString("F1")} | ${(float64(rows) * 1000.0 / med).ToString("F1")} | ${(baseline / med).ToString("F2")}x | ${minCos.ToString("F6")} |"
             )
         }
         Console.WriteLine()
+        if countsVaried {
+            Console.WriteLine(
+                "WARNING: native evaluation counts changed between timed rounds; medians mix packing levels."
+            )
+            Console.WriteLine()
+        }
     }
 }

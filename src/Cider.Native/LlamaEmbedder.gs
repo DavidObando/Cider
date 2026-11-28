@@ -1172,8 +1172,10 @@ internal class LlamaEmbeddingRunner {
                 } else if !Volatile.Read(in supportsMultiSequence) ||
                     !EvaluatePackedSequences(ctxPtr, group, effectiveTokens, embeddings, cancellationToken) {
                     // Safe fallback: the backend rejected the multi-sequence batch (now or earlier in this request),
-                    // so stop packing for this runner and evaluate this group's rows one at a time.
+                    // so stop packing for this runner and evaluate this group's rows one at a time. Resetting the
+                    // desired capacity keeps later pooling switches from recreating the context on every request.
                     Volatile.Write(ref supportsMultiSequence, false)
+                    desiredSeqCapacity = 1U
                     for row in group {
                         cancellationToken.ThrowIfCancellationRequested()
                         if memPtr != IntPtr.Zero {
@@ -1378,9 +1380,10 @@ internal class LlamaEmbeddingRunner {
                     meanAccum[d] = meanAccum[d] + (float64(chunkScratch[d]) * w)
                 }
             } else if resolvedPooling == EmbeddingPooling.Cls {
+                // The CLS vector comes from the first chunk; the remaining chunks are still evaluated so every
+                // reported effective token was actually submitted, as on the single-batch path.
                 if offset == 0 {
                     CopyPooledEmbedding(ctxPtr, result)
-                    return result
                 }
             } else if isFinalChunk {
                 CopyPooledEmbedding(ctxPtr, result)

@@ -201,7 +201,7 @@ func Main(args[]string) {
         } else if arg == "--embedding-rows" && i + 1 < args.Length {
             embeddingRows = Int32.Parse(args[i + 1])
         } else if arg == "--embedding-rounds" && i + 1 < args.Length {
-            embeddingRounds = Int32.Parse(args[i + 1])
+            embeddingRounds = Math.Max(1, Int32.Parse(args[i + 1]))
         } else if arg == "--threads" && i + 1 < args.Length {
             embeddingThreads = Int32.Parse(args[i + 1])
         } else if arg == "--gpu-layers" && i + 1 < args.Length {
