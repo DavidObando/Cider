@@ -608,6 +608,42 @@ public class LlamaEmbeddingsIntegrationTests {
             }
         }
 
+        // Cancelling while a packed native call is running aborts it without disabling packing, and the next
+        // packed request reproduces the same vectors, row metadata and evaluation count.
+        let packedTexts = []string{texts[0], texts[3], texts[4], texts[5]}
+        let packedBaseline = embedder.Embed(packedTexts, opts)
+        let packingBefore = embedder.SupportsMultiSequenceEvaluation
+        if packingBefore {
+            Assert.Equal(1, packedBaseline.NativeEvaluations)
+        }
+        let abortsBefore = embedder.NativeAbortCount
+        using let inFlight = CancellationTokenSource()
+        var triggered = 0
+        embedder.SetAbortCallbackPollObserver(
+            () -> {
+                if Interlocked.Exchange(ref triggered, 1) == 0 {
+                    inFlight.Cancel()
+                }
+            }
+        )
+        try {
+            await Assert.ThrowsAnyAsync[OperationCanceledException](
+                () -> embedder.EmbedAsync(packedTexts, opts, inFlight.Token)
+            )
+        } finally {
+            embedder.SetAbortCallbackPollObserver(nil)
+        }
+        Assert.Equal(1, triggered)
+        Assert.True(embedder.NativeAbortCount > abortsBefore, "Expected the native call to observe the abort")
+        Assert.Equal(packingBefore, embedder.SupportsMultiSequenceEvaluation)
+        let recovered = embedder.Embed(packedTexts, opts)
+        Assert.Equal(packedBaseline.NativeEvaluations, recovered.NativeEvaluations)
+        for i in 0 ... packedTexts.Length {
+            Assert.Equal(packedBaseline.RowTokens!![i], recovered.RowTokens!![i])
+            let cos = EmbeddingMath.CosineSimilarity(packedBaseline.Embeddings[i], recovered.Embeddings[i])
+            Assert.True(cos > 0.99999, "Packed row $i drifted after in-flight cancellation: cos=$cos")
+        }
+
         // Concurrent packed requests on one embedder serialize safely and return the same vectors.
         let tasks = [4]Task[EmbeddingBatchResult]
         for t in 0 ... tasks.Length {

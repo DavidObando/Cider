@@ -1204,6 +1204,10 @@ internal class LlamaEmbeddingRunner {
                 }
             }
 
+            // Batches with no evaluated rows never reach the per-group check above, so cancellation that arrived
+            // during context setup or planning is observed here before a result is published.
+            cancellationToken.ThrowIfCancellationRequested()
+
             if memPtr != IntPtr.Zero {
                 LlamaCppInterop.llama_memory_clear(memPtr, true)
             }
