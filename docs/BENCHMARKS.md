@@ -211,3 +211,62 @@ Unlike [`PromptPlannerAndSecurityTests.gs`](../test/Cider.Tests/PromptPlannerAnd
 - **State fencing and control-token escaping are syntactic defenses, not semantic injection immunity.** Even when `<|im_end|>` is escaped to `\u003c|im_end|>` and untrusted text is wrapped inside `<state-<nonce>>`, small stock models (`270M`–`1B`) still follow override text inside the data **62.5%–79.2% of the time** (and `80%–100%` on direct overrides and fake `Question to score now:` blocks on `0.6B`/`1B`).
 - **`MinLabelMass` does not catch semantic hijacking.** Across all 144 adversarial evaluations above, the label-mass guard triggered **0 times** (`Mean LabelMass = 0.98–1.00`), because a hijacked model still outputs a valid, high-probability option letter (`"A"`, `"B"`, `"C"`, `"D"`). `MinLabelMass` catches broken chat templates and out-of-distribution refusal tokens, not adversarial steering toward a valid wrong label.
 - **Architectural guidance:** When integrating Cider into an agent loop (such as Oats) that processes untrusted external content (web pages, emails, tool outputs, user tickets), treat small-model System One outputs as **advisory routing signals**, never as an authorization or safety boundary. Enforce destructive-action approvals, access controls, and policy checks deterministically in host code, or pair with injection-hardened larger models and verify behavior on this suite before deployment.
+
+---
+
+## 6. Multi-Sequence Embedding Batches (Issue #50, [ADR-0019](adr/0019-multi-sequence-embedding-batches-and-per-row-tokens.md))
+
+This compares five ways to embed the same request of 32 short texts on one `LlamaEmbedder` (`n_ctx = n_batch = 2048`):
+
+- **per-row calls**: 32 separate `Embed` calls with one text each (how a caller had to work to get exact per-row truncation metadata before `RowTokens`).
+- **1 seq/eval**: one `Embed` call with the default `MaxSequencesPerBatch = 1` (one native call per row).
+- **4, 8, 16 seq/eval**: one `Embed` call with `MaxSequencesPerBatch` set to 4, 8 or 16.
+
+The texts are 8 support, operations and reporting subjects combined with 8 detail clauses, each prefixed with `task: search result | query: ` (29–44 tokens per row). Each mode is warmed up once, then every round runs all modes in a rotating order, and the table reports the median. "Native evals" and "Min cos" come from the timed calls, so they describe the same execution path as the timings: "Native evals" is shown as a range if it changed between rounds (it did not in these runs), and "Min cos" is the lowest cosine similarity, across all timed calls, between a mode's vector and the per-row vector for the same text.
+
+Measured on the issue #50 branch (base `86f9679`), Ubuntu 26.04.1 LTS, Intel Core i7-13800H, NVIDIA GeForce RTX 4060 Laptop GPU (`Vulkan1`), shared host with a load average of 4–12 during the runs (highest during the Qwen3 CPU run). CPU runs use 8 threads. The benchmark header prints both the requested options and the placement Cider resolved (`LlamaEmbedder.Placement`); for these models it reports `vulkan on Vulkan1 (NVIDIA GeForce RTX 4060 Laptop GPU), gpu layers all` for the Vulkan runs and `cpu` for the CPU runs, with no fallback.
+
+```sh
+dotnet run --project bench/Cider.Bench/Cider.Bench.gsproj -c Release --no-build -- --embedding-batch <model.gguf> --llama-backend vulkan --llama-device Vulkan1 --gpu-layers -1 --embedding-rows 32 --embedding-rounds 15
+dotnet run --project bench/Cider.Bench/Cider.Bench.gsproj -c Release --no-build -- --embedding-batch <model.gguf> --llama-backend cpu --gpu-layers 0 --threads 8 --embedding-rows 32 --embedding-rounds 9
+```
+
+### 6.1 EmbeddingGemma-2 (`BF16`, 768 dimensions, non-causal encoder path)
+
+| Device | Mode | Native evals | Median ms/request | Rows/s | Speed vs per-row calls | Min cos vs per-row |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Vulkan (15 rounds) | per-row calls | 32 | 216.4 | 147.9 | 1.00× | 1.000000 |
+| | 1 seq/eval | 32 | 208.6 | 153.4 | 1.04× | 1.000000 |
+| | 4 seq/eval | 8 | 92.5 | 346.0 | 2.34× | 0.999995 |
+| | 8 seq/eval | 4 | 61.2 | 523.3 | 3.54× | 0.999994 |
+| | 16 seq/eval | 2 | 48.7 | 656.7 | 4.44× | 0.999993 |
+| CPU (9 rounds) | per-row calls | 32 | 2465.6 | 13.0 | 1.00× | 1.000000 |
+| | 1 seq/eval | 32 | 2440.6 | 13.1 | 1.01× | 1.000000 |
+| | 4 seq/eval | 8 | 2383.6 | 13.4 | 1.03× | 0.999994 |
+| | 8 seq/eval | 4 | 2088.7 | 15.3 | 1.18× | 0.999993 |
+| | 16 seq/eval | 2 | 2059.6 | 15.5 | 1.20× | 0.999994 |
+
+### 6.2 Qwen3 0.6B (`Q4_K_M`, 1024 dimensions, causal decoder path, mean pooling)
+
+| Device | Mode | Native evals | Median ms/request | Rows/s | Speed vs per-row calls | Min cos vs per-row |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Vulkan (15 rounds) | per-row calls | 32 | 659.9 | 48.5 | 1.00× | 1.000000 |
+| | 1 seq/eval | 32 | 552.4 | 57.9 | 1.19× | 1.000000 |
+| | 4 seq/eval | 8 | 190.7 | 167.8 | 3.46× | 0.999996 |
+| | 8 seq/eval | 4 | 122.5 | 261.3 | 5.39× | 0.999996 |
+| | 16 seq/eval | 2 | 94.5 | 338.8 | 6.99× | 0.999996 |
+| CPU (9 rounds) | per-row calls | 32 | 4055.0 | 7.9 | 1.00× | 1.000000 |
+| | 1 seq/eval | 32 | 3842.3 | 8.3 | 1.06× | 1.000000 |
+| | 4 seq/eval | 8 | 3619.0 | 8.8 | 1.12× | 0.999773 |
+| | 8 seq/eval | 4 | 3525.1 | 9.1 | 1.15× | 0.999773 |
+| | 16 seq/eval | 2 | 3362.9 | 9.5 | 1.21× | 0.999788 |
+
+Earlier runs on the same host with a previous revision of the benchmark (which took evaluation counts and cosines from the warm-up calls) gave the same picture: 4.34–4.48× (Gemma) and 7.29× (Qwen3) at 16 seq/eval on Vulkan, 1.21–1.23× on CPU. Absolute times vary with host load, which is why the ratios come from interleaved rounds rather than separate runs.
+
+### 6.3 Takeaways
+
+- **GPU: large win.** On Vulkan, packing 8–16 short rows per native call made the request 3.5–7.0× faster than per-row calls. Small single-row batches leave the GPU mostly idle, and packing fills it.
+- **CPU: small win.** On CPU the work is already compute-bound, so packing saved only 3–21%, and 4 seq/eval on EmbeddingGemma was within noise of per-row calls.
+- **One call with `MaxSequencesPerBatch = 1` gains little** (1–6% on CPU and 4% for EmbeddingGemma on Vulkan, 19% for Qwen3 on Vulkan) over per-row calls. The gain comes from packing, not from fewer managed calls.
+- **Vectors are close, not identical.** Packed vectors stayed within cosine 0.99977 of the per-row vectors in these runs (0.99901 in the model-gated test with last-token pooling on `Q4_K_M`). Different batch shapes can use different kernels, so do not expect bit-identical vectors across packing settings, devices, quantizations or llama.cpp builds.
+- **Not measured:** long rows (hundreds of tokens) fill the per-call token budget sooner, so fewer rows share a call and the gain should be smaller; Metal, CUDA and Windows were not measured.

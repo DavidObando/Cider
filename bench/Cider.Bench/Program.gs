@@ -158,6 +158,9 @@ func PrintBenchUsage() {
     Console.WriteLine(
         "  --decoding <model.gguf>        Run token generation, grammar, and snapshot/rollback benchmarks"
     )
+    Console.WriteLine(
+        "  --embedding-batch <model.gguf> Compare per-row vs multi-sequence embedding throughput (--embedding-rows, --embedding-rounds)"
+    )
     Console.WriteLine("  --skip-live | --micro-only     Run only core pipeline + SelectiveLmHead microbenchmarks")
     Console.WriteLine("  --native | --all-models        Include additional live backends in default mode")
 }
@@ -181,6 +184,10 @@ func Main(args[]string) {
     var forceNative = false
     var runAllModels = false
     var decodingModel = ""
+    var embeddingBatchModel = ""
+    var embeddingRows = 32
+    var embeddingRounds = 15
+    var embeddingThreads = 0
     var decodingGpuLayers = 0
     var decodingBackend = "auto"
     var decodingDevice string? = nil
@@ -189,6 +196,14 @@ func Main(args[]string) {
         let arg = args[i]
         if arg == "--decoding" && i + 1 < args.Length {
             decodingModel = args[i + 1]
+        } else if arg == "--embedding-batch" && i + 1 < args.Length {
+            embeddingBatchModel = args[i + 1]
+        } else if arg == "--embedding-rows" && i + 1 < args.Length {
+            embeddingRows = Int32.Parse(args[i + 1])
+        } else if arg == "--embedding-rounds" && i + 1 < args.Length {
+            embeddingRounds = Math.Max(1, Int32.Parse(args[i + 1]))
+        } else if arg == "--threads" && i + 1 < args.Length {
+            embeddingThreads = Int32.Parse(args[i + 1])
         } else if arg == "--gpu-layers" && i + 1 < args.Length {
             decodingGpuLayers = Int32.Parse(args[i + 1])
         } else if arg == "--llama-backend" && i + 1 < args.Length {
@@ -202,6 +217,15 @@ func Main(args[]string) {
         } else if arg == "--all-models" {
             runAllModels = true
         }
+    }
+
+    if embeddingBatchModel.Length > 0 {
+        let device = LlamaDeviceOptions()
+        device.Backend = decodingBackend
+        device.Device = decodingDevice
+        device.GpuLayers = decodingGpuLayers
+        EmbeddingBatchBench.Run(embeddingBatchModel, device, embeddingRows, embeddingRounds, embeddingThreads)
+        return
     }
 
     if decodingModel.Length > 0 {

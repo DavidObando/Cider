@@ -270,6 +270,152 @@ public class EmbeddingsTests {
     }
 
     @Fact
+    public async func DeterministicLogitBackend_Embed_ReportsOrderedPerRowTokens() {
+        let backend = DeterministicLogitBackend()
+        backend.EmbeddingDimensions = 16
+        backend.ContextWindowTokens = 4
+        let prefix = "query: "
+        let texts = []string{prefix + "one two three four five six", "", prefix + "a", "wxyz"}
+
+        let opts = EmbeddingOptions()
+        opts.TruncateToContext = true
+        opts.MaxSequencesPerBatch = 4
+        let res = backend.Embed(texts, opts)
+        let resAsync = await backend.EmbedAsync(texts, opts)
+
+        guard let rows = res.RowTokens else {
+            throw Xunit.Sdk.XunitException("Expected per-row token metadata")
+        }
+        Assert.Equal(texts.Length, rows.Length)
+        var effectiveSum = 0
+        for i in 0 ... texts.Length {
+            let original = backend.CountTokens(texts[i], opts.AddSpecialTokens, false)
+            Assert.Equal(original, rows[i].OriginalTokens)
+            Assert.Equal(Math.Min(original, 4), rows[i].EffectiveTokens)
+            Assert.Equal(original > 4, rows[i].Truncated)
+            Assert.Equal(rows[i], resAsync.RowTokens!![i])
+            effectiveSum = effectiveSum + rows[i].EffectiveTokens
+        }
+        Assert.True(rows[0].Truncated)
+        Assert.Equal(0, rows[1].OriginalTokens)
+        Assert.False(rows[3].Truncated)
+        Assert.Equal(effectiveSum, res.PromptTokens)
+        Assert.Equal(0, res.NativeEvaluations)
+
+        // MaxSequencesPerBatch only changes how work is scheduled; vectors and counts match the default.
+        let defaults = EmbeddingOptions()
+        defaults.TruncateToContext = true
+        let baseline = backend.Embed(texts, defaults)
+        for i in 0 ... texts.Length {
+            Assert.Equal(baseline.RowTokens!![i], rows[i])
+            Assert.Equal(baseline.Embeddings[i], res.Embeddings[i])
+        }
+
+        // Strict mode rejects the over-long row whatever the batch setting; the empty batch reports no rows.
+        let strict = EmbeddingOptions()
+        strict.MaxSequencesPerBatch = 4
+        Assert.Throws[StateTooLargeException](() -> backend.Embed(texts, strict))
+        Assert.Empty(backend.Embed([]string{}, opts).RowTokens!!)
+
+        for invalid in[]int32{0, -1, EmbeddingOptions.MaxSequencesPerBatchLimit + 1} {
+            let bad = EmbeddingOptions()
+            bad.MaxSequencesPerBatch = invalid
+            Assert.Throws[ArgumentOutOfRangeException](() -> backend.Embed(texts, bad))
+            await Assert.ThrowsAsync[ArgumentOutOfRangeException](() -> backend.EmbedAsync(texts, bad))
+        }
+
+        Assert.Equal(4, opts.Clone().MaxSequencesPerBatch)
+        Assert.Equal(1, EmbeddingOptions().MaxSequencesPerBatch)
+        Assert.False(EmbeddingRowTokens(3, 3).Truncated)
+        Assert.True(EmbeddingRowTokens(5, 3).Truncated)
+    }
+
+    @Fact
+    public func LlamaEmbeddingRunner_PlanSequenceGroups_KeepsOrderAndRespectsLimits() {
+        let lengths = []int32{10, 0, 20, 300, 30, 40, 50, 5, 0}
+
+        let packed = LlamaEmbeddingRunner.PlanSequenceGroups(lengths, 3, 100)
+        Assert.Equal(4, packed.Length)
+        Assert.Equal([]int32{0, 2}, packed[0])
+        Assert.Equal([]int32{3}, packed[1])
+        Assert.Equal([]int32{4, 5}, packed[2])
+        Assert.Equal([]int32{6, 7}, packed[3])
+
+        // A row exactly at the token budget fits; the sequence limit closes groups independently of tokens.
+        let bySeq = LlamaEmbeddingRunner.PlanSequenceGroups([]int32{1, 1, 1, 1, 1}, 2, 100)
+        Assert.Equal(3, bySeq.Length)
+        Assert.Equal([]int32{4}, bySeq[2])
+        let atBudget = LlamaEmbeddingRunner.PlanSequenceGroups([]int32{50, 50, 1}, 8, 100)
+        Assert.Equal(2, atBudget.Length)
+        Assert.Equal([]int32{0, 1}, atBudget[0])
+
+        let single = LlamaEmbeddingRunner.PlanSequenceGroups(lengths, 1, 100)
+        Assert.Equal(7, single.Length)
+        for group in single {
+            Assert.Single(group)
+        }
+        Assert.Empty(LlamaEmbeddingRunner.PlanSequenceGroups([]int32{0, 0}, 8, 100))
+        Assert.Empty(LlamaEmbeddingRunner.PlanSequenceGroups([]int32{}, 8, 100))
+    }
+
+    @Fact
+    public func LlamaEmbeddingRunner_BuildEmbeddingContextParams_MultiSequenceUsesUnifiedKv() {
+        var baseParams LlamaContextParams = default
+        let multi = LlamaEmbeddingRunner.BuildEmbeddingContextParams(
+            baseParams,
+            2048U,
+            512U,
+            LlamaCppInterop.LLAMA_POOLING_TYPE_MEAN,
+            false,
+            nil,
+            nint(0x1234),
+            nint(0x5678),
+            0,
+            0,
+            false,
+            8U
+        )
+        Assert.Equal(8U, multi.n_seq_max)
+        Assert.Equal(uint8(1), multi.kv_unified)
+        Assert.Equal(2048U, multi.n_ctx)
+
+        let single = LlamaEmbeddingRunner.BuildEmbeddingContextParams(
+            baseParams,
+            2048U,
+            512U,
+            LlamaCppInterop.LLAMA_POOLING_TYPE_MEAN,
+            false,
+            nil,
+            nint(0x1234),
+            nint(0x5678),
+            0,
+            0
+        )
+        Assert.Equal(1U, single.n_seq_max)
+        Assert.Equal(uint8(0), single.kv_unified)
+
+        // llama.cpp asserts n_seq_max <= n_batch (its default output budget), so capacity is capped by the batch.
+        let capped = LlamaEmbeddingRunner.BuildEmbeddingContextParams(
+            baseParams,
+            256U,
+            32U,
+            LlamaCppInterop.LLAMA_POOLING_TYPE_MEAN,
+            false,
+            nil,
+            nint(0x1234),
+            nint(0x5678),
+            0,
+            0,
+            false,
+            64U
+        )
+        Assert.Equal(32U, capped.n_batch)
+        Assert.Equal(32U, capped.n_seq_max)
+
+        Assert.False(LlamaEmbeddingRunner.DetectMultiSequenceSupport(IntPtr.Zero, false, true))
+    }
+
+    @Fact
     public async func SystemOneServer_EmbeddingsEndpoint_OpenAiShapeProvenanceOptionsAndErrors() {
         let backend = DeterministicLogitBackend()
         backend.EmbeddingDimensions = 32
