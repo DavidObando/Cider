@@ -14,6 +14,55 @@ dotnet add package Cider.Native
 
 - **`LlamaCppBackend`**: Direct `@DllImport("llama")` P/Invoke backend with GPU offload (Metal on Apple silicon, Vulkan on Linux and Windows x64, CUDA when you supply it; see [GPU backends](#gpu-backends)) and CPU execution. Loads GGUF weights **once** and supports a configurable pool of `N` independent single-sequence `llama_context` slots (`maxConcurrency`, default `1`) with prefix-affinity checkout, explicit per-context thread control (`threads` / `threadsBatch`, matching llama.cpp `n_threads` / `n_threads_batch`, with automatic pool-budgeted defaults when `0`), and effective native thread reporting via `Threads`, `ThreadsBatch`, `Placement.Describe()`, and `DescribeDiagnostics()`. Implements `IModelIdentityProvider` (`GetModelHash` / `GetModelHashAsync`) reusing its bound-handle SHA-256 `BoundModelFiles` / `BoundFileHasher` identity (including multi-shard split GGUFs, without allocating the embedding context) so `CalibrationWorkflow` and `DecisionClient.LoadCalibration` verify exact loaded weights fail-closed (ADR-0018). Automatically detects the model family's `PromptLayout` (`chatml`, `llama3`, `gemma`, `phi3`, `mistral`, or `llama_chat_apply_template` probe) from GGUF `tokenizer.chat_template` / `general.architecture` (`DetectedPromptLayout`), prevents duplicate BOS tokens on BOS-prefixed layouts, validates all candidate labels as single distinct tokens at the readout prefill boundary before decode (`InvalidLabelTokenException`), evaluates the shared `System + State` prefix once on `seq_id = 0`, reuses/branches prefix KV and recurrent SSM states both within and across consecutive requests (`llama_memory_seq_rm` LCP truncation for pure-attention models and bounded LRU `PrefixStateCache` snapshots via `llama_state_seq_get/set_data_ext` for hybrid/recurrent models), implements `ITokenCountingBackend` (`ContextWindowTokens` + exact `llama_tokenize` counting) with pre-decode `StateTooLargeException` guards, implements `IEmbeddingBackend` (`Embed` / `EmbedAsync`) via a **dedicated lazily allocated `llama_context`** sharing the loaded model weights so embedding passes never disturb decision KV/SSM prefix caches (ADR-0007 / ADR-0017), and wires per-slot native `abort_callback` flags with cancellable semaphore queuing so cancelling or timing out one decision or embedding call aborts cleanly without disturbing concurrent siblings.
 - **`LlamaEmbedder`**: Standalone `IEmbeddingBackend` & `ITokenCountingBackend` for dedicated contrastive/encoder embedding GGUFs (e.g., `Qwen3-Embedding-0.6B`, `EmbeddingGemma-2`, BERT/Nomic) or causal GGUFs, supporting `Auto` (model-native pooling or `Mean` fallback), `Mean`, `Last`, and `Cls` pooling, encoder-only (`llama_encode`) and decoder (`llama_decode`) models, L2 normalization, SHA-256 `ModelHash` provenance, `LlamaDeviceOptions`, `ExplicitConfiguration`, `ICiderLogger`, and native abort cancellation. Every result reports ordered per-row original/effective token counts (`RowTokens`). Setting `EmbeddingOptions.MaxSequencesPerBatch` above `1` evaluates several independent rows in one native call (`SupportsMultiSequenceEvaluation`), with a per-row fallback for recurrent and hybrid models or backends that reject it (ADR-0019). Encoder-decoder models are not supported for embeddings.
+
+### Independent packed-token capacity
+
+For EmbeddingGemma-2 (`general.architecture = gemma-embedding2`), use the new constructor overload:
+
+```gsharp
+using let embedder = LlamaEmbedder(
+    "/absolute/path/model.gguf",
+    LlamaEmbeddingCapacityOptions(){TotalTokens = 8192U},
+    nCtx: 2048U,
+    device: LlamaDeviceOptions.ExplicitCpu()
+)
+let result = embedder.Embed(texts, EmbeddingOptions(){MaxSequencesPerBatch = 8})
+```
+
+`nCtx` remains the **per-input** limit; `TotalTokens` allocates independent aggregate native context,
+batch and microbatch storage. Eight 900-token rows can fit one 8192-token evaluation instead of four
+2048-token evaluations, without changing original/effective token counts or truncating at 8192.
+`TotalTokens = 0` (default) preserves the old allocation; packing still defaults to one sequence.
+Nonzero capacity must be between resolved `nCtx` and `MaxTotalTokens` (16384); invalid values throw
+before loading native code. The existing constructor's binary signature remains available.
+
+Expanded capacity is deliberately limited to the audited `gemma-embedding2` graph with absent/`none`
+RoPE scaling. Unknown architectures, scaling modes, recurrent/hybrid models or missing capability
+queries retain legacy allocation (`unsupported-model`). This does not resize decision contexts or
+change calibration/model loading settings. Failed expanded allocations retry legacy capacity
+(`allocation-fallback`); if legacy allocation also fails, construction/evaluation throws. Native
+process-level OOM cannot be recovered by managed fallback. Larger allocations increase KV and graph
+memory (attention scratch can grow quadratically); the token cap is not a byte-memory guarantee.
+
+`embedder.Capacity` and `result.Capacity` report requested input/total tokens, effective per-input
+ceiling, actual native context/batch/microbatch sizes, packed-token budget, sequence capacity,
+packing availability, model architecture and expansion status. The result snapshot describes that
+request; the embedder snapshot may change after a pooling switch, sequence-capacity growth or fallback.
+Before lazy allocation its status starts with `not-allocated:`. Native padding can exceed requested
+allocation; planning always uses actual native limits and the per-input ceiling separately.
+For compatibility, zero-capacity legacy construction retains its existing native-rounded per-input
+window; nonzero capacity explicitly bounds the per-input ceiling by requested `nCtx`.
+Bind the **result capacity**, `Provenance`, request options, Cider package version and runtime/device
+identity in a reader identity; do not use aggregate context as per-input context or presume the
+bundled llama.cpp version identifies a user-supplied native library. Other backends can report nil capacity.
+
+Noncausal rows and packed groups always fit a single microbatch, with independent sequence IDs and
+positions starting at zero; they are never split across bidirectional-attention graphs. Backend
+rejection disables multi-sequence evaluation and retains exact row accounting. Throughput depends
+on tokens per row, actual budget, model, kernels and hardware: fewer native calls is not a universal
+speedup guarantee. The model-gated `LlamaEmbedder_ExpandedCapacity_LongRowsScaleAtFixedInputLimit`
+test uses `CIDER_TEST_EMBEDDING_MODEL` and optionally `CIDER_TEST_EMBEDDING_DEVICE` (default `cpu`,
+e.g. `Vulkan1`), checks long-row scaling and parity and prints warmed interleaved measurements.
 - **`SelectiveLmHead`**: Projects the final normalized hidden state $h_{\text{last}} \in \mathbb{R}^d$ **only** against the $K \le 255$ permitted option token rows (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`) rather than all `151,936` vocabulary rows (~`38,000×` output-head speedup).
 - **`GgufFile` & `GgufTokenizer`**: Zero-dependency memory-mapped GGUF v2/v3 parser (with `GetChatTemplate()` / `DetectPromptLayout()`) and byte-level BPE tokenizer with multi-family special-token support (`chatml`, `llama3`, `gemma`, `phi3`, `mistral`) and readout-boundary single-token label validation.
 - **`Qwen3ManagedBackend`**: Pure managed G# GGUF execution backend powered by `SelectiveLmHead`.

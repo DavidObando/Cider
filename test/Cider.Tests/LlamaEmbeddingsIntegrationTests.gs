@@ -4,6 +4,7 @@ import Cider
 import Cider.Native
 import Cider.Server
 import System
+import System.Diagnostics
 import System.IO
 import System.Linq
 import System.Text.Json
@@ -523,6 +524,198 @@ public class LlamaEmbeddingsIntegrationTests {
 
     // Issue #50: one request with MaxSequencesPerBatch > 1 returns ordered per-row token metadata, evaluates
     // several rows per native call, and stays numerically close to the one-row-per-call path.
+    @Fact
+    public async func LlamaEmbedder_ExpandedCapacity_LongRowsScaleAtFixedInputLimit() {
+        let path = Environment.GetEnvironmentVariable("CIDER_TEST_EMBEDDING_MODEL")
+        if path == nil || !File.Exists(path) || !LlamaCppInterop.IsAvailable() {
+            output.WriteLine("Skipping expanded-capacity test: CIDER_TEST_EMBEDDING_MODEL unavailable.")
+            return
+        }
+        let deviceName = Environment.GetEnvironmentVariable("CIDER_TEST_EMBEDDING_DEVICE") ?? "cpu"
+        let device = if deviceName == "cpu" {
+            LlamaDeviceOptions.ExplicitCpu()
+        } else {
+            LlamaDeviceOptions.ExplicitGpu(deviceName)
+        }
+        {
+            using let capabilityProbe = LlamaEmbedder(
+                path,
+                LlamaEmbeddingCapacityOptions(){TotalTokens = 4096U},
+                nCtx: 2048U,
+                device: device,
+                threads: 4,
+                threadsBatch: 4
+            )
+            // Encoder-only runners allocate lazily. An empty request resolves allocation without evaluating rows.
+            let probe = capabilityProbe.Embed([]string{})
+            Assert.Equal(0, probe.NativeEvaluations)
+            if probe.Capacity!!.ExpansionStatus == "unsupported-model" {
+                let fallback = capabilityProbe.Embed(
+                    []string{"refund the duplicate invoice", "plant tomatoes"},
+                    EmbeddingOptions(){MaxSequencesPerBatch = 8}
+                )
+                Assert.Equal("unsupported-model", fallback.Capacity!!.ExpansionStatus)
+                Assert.Equal(2048, fallback.Capacity!!.NativeContextTokens)
+                Assert.Equal(2048, fallback.Capacity!!.PerInputTokens)
+                Assert.Equal(4096, fallback.Capacity!!.RequestedTotalTokens)
+                Assert.Equal(2, fallback.RowTokens!!.Length)
+                output.WriteLine(
+                    "Expansion workload skipped after verifying unsupported-model fallback: ${fallback.Capacity}"
+                )
+                return
+            }
+        }
+        using let baseline = LlamaEmbedder(path, nCtx: 2048U, device: device, threads: 4, threadsBatch: 4)
+        let texts = [8]string
+        let topics = []string{
+            "Refund a duplicate invoice charge to the customer.",
+            "Plant tomato seedlings in spring after the last frost.",
+            "Jupiter and Saturn orbit the sun beyond the asteroid belt.",
+            "Restart the router and update firmware to restore networking.",
+            "Quarterly revenue grew with sales in the northern region.",
+            "Bake bread with yeast and flour until the crust is golden.",
+            "Review the legal contract before signing the rental agreement.",
+            "An orchestra plays symphonies with violins and woodwinds."
+        }
+        for i in 0 ... texts.Length {
+            texts[i] = TextWithTokenCount(baseline, String.Join(" ", Enumerable.Repeat(topics[i], 40)), 900, true)
+        }
+        let packed = EmbeddingOptions(){MaxSequencesPerBatch = 8}
+        let independent = baseline.Embed(texts)
+        let legacy = baseline.Embed(texts, packed)
+        Assert.Equal(8, independent.NativeEvaluations)
+        Assert.Equal(4, legacy.NativeEvaluations)
+        Assert.Equal(2048, legacy.Capacity!!.PerInputTokens)
+        for total in[]uint32{4096U, 8192U} {
+            using let expanded = LlamaEmbedder(
+                path,
+                LlamaEmbeddingCapacityOptions(){TotalTokens = total},
+                nCtx: 2048U,
+                device: device,
+                threads: 4,
+                threadsBatch: 4
+            )
+            Assert.Equal(2048, expanded.ContextWindowTokens)
+            let warm = expanded.Embed(texts, packed)
+            Assert.Equal("enabled", warm.Capacity!!.ExpansionStatus)
+            Assert.Equal(int32(total), warm.Capacity!!.PackedTokenBudget)
+            Assert.Equal(2048, warm.Capacity!!.PerInputTokens)
+            Assert.Equal(total == 4096U ? 2 : 1, warm.NativeEvaluations)
+            Assert.Equal(independent.Provenance, warm.Provenance)
+            Assert.Equal(independent.RowTokens!!, warm.RowTokens!!)
+            let defaultRows = expanded.Embed([]string{texts[0], texts[1]})
+            Assert.Equal(2, defaultRows.NativeEvaluations)
+            Assert.Equal(warm.RowTokens!![0], defaultRows.RowTokens!![0])
+            let neighborsA = expanded.Embed([]string{texts[0], texts[1]}, packed)
+            let neighborsB = expanded.Embed([]string{texts[7], texts[1]}, packed)
+            let isolation = EmbeddingMath.CosineSimilarity(neighborsA.Embeddings[1], neighborsB.Embeddings[1])
+            Assert.True(isolation > 0.995, "Row changed with its neighbor: cosine=$isolation")
+            var minCos = 1.0
+            for i in 0 ... texts.Length {
+                minCos = Math.Min(minCos, EmbeddingMath.CosineSimilarity(independent.Embeddings[i], warm.Embeddings[i]))
+            }
+            // Shape-dependent accumulation differs; 0.995 is the existing CPU/quantization parity tolerance.
+            Assert.True(minCos > 0.995, "Expanded vs independent min cosine=$minCos")
+            var legacyMs = 0.0
+            var expandedMs = 0.0
+            baseline.Embed(texts, packed)
+            for round in 0 ... 2 {
+                for index in 0 ... 2 {
+                    let useExpanded = (round + index) % 2 == 0
+                    let timer = Stopwatch.StartNew()
+                    let measured = if useExpanded {
+                        expanded.Embed(texts, packed)
+                    } else {
+                        baseline.Embed(texts, packed)
+                    }
+                    timer.Stop()
+                    Assert.Equal(useExpanded ? warm.NativeEvaluations : 4, measured.NativeEvaluations)
+                    if useExpanded {
+                        expandedMs = expandedMs + timer.Elapsed.TotalMilliseconds
+                    } else {
+                        legacyMs = legacyMs + timer.Elapsed.TotalMilliseconds
+                    }
+                }
+            }
+            output.WriteLine(
+                "capacity requestedDevice=$deviceName resolvedPlacement=${expanded.Placement.Describe()} perInput=2048 rowTokens=900 rows=8 total=$total calls=${warm.NativeEvaluations} minCos=$minCos isolation=$isolation warmedInterleaved legacyMs=$legacyMs expandedMs=$expandedMs speedup=${legacyMs / expandedMs}"
+            )
+            if total == 8192U {
+                let atLimit = TextWithTokenCount(expanded, "boundary ", 2048, true)
+                let over = TextWithTokenCount(expanded, "overflow ", 2049, true)
+                Assert.Throws[StateTooLargeException](() -> expanded.Embed([]string{texts[0], over}, packed))
+                let truncating = packed.Clone()
+                truncating.TruncateToContext = true
+                truncating.AddSpecialTokens = false
+                let mixed = []string{"", texts[0], atLimit, over}
+                let a = baseline.Embed(mixed, truncating)
+                let b = expanded.Embed(mixed, truncating)
+                Assert.Equal(a.RowTokens!!, b.RowTokens!!)
+                Assert.Equal(0, b.RowTokens!![0].EffectiveTokens)
+                Assert.Equal(2048, expanded.ContextWindowTokens)
+                // With specials enabled the exact boundary and overflow retain the original input accounting.
+                let boundary = expanded.Embed([]string{atLimit, over}, packed.Clone(){TruncateToContext = true})
+                Assert.Equal(EmbeddingRowTokens(2048, 2048), boundary.RowTokens!![0])
+                Assert.Equal(EmbeddingRowTokens(2049, 2048), boundary.RowTokens!![1])
+                for i in 1 ... mixed.Length {
+                    Assert.True(EmbeddingMath.CosineSimilarity(a.Embeddings[i], b.Embeddings[i]) > 0.995)
+                }
+                let reversed = expanded.Embed(texts.Reverse().ToArray(), packed)
+                for i in 0 ... texts.Length {
+                    let orderCos = EmbeddingMath.CosineSimilarity(warm.Embeddings[i], reversed.Embeddings[7 - i])
+                    Assert.True(orderCos > 0.995, "Reordered row $i cosine=$orderCos")
+                }
+                using let cancelled = CancellationTokenSource()
+                cancelled.Cancel()
+                await Assert.ThrowsAnyAsync[OperationCanceledException](
+                    () -> expanded.EmbedAsync(texts, packed, cancelled.Token)
+                )
+                using let inFlight = CancellationTokenSource()
+                var triggered = 0
+                expanded.SetAbortCallbackPollObserver(
+                    () -> {
+                        if Interlocked.Exchange(ref triggered, 1) == 0 {
+                            inFlight.Cancel()
+                        }
+                    }
+                )
+                try {
+                    await Assert.ThrowsAnyAsync[OperationCanceledException](
+                        () -> expanded.EmbedAsync(texts, packed, inFlight.Token)
+                    )
+                } finally {
+                    expanded.SetAbortCallbackPollObserver(nil)
+                }
+                Assert.Equal(1, triggered)
+                let recovery = expanded.Embed(texts, packed)
+                Assert.Equal(warm.NativeEvaluations, recovery.NativeEvaluations)
+                Assert.Equal(warm.RowTokens!!, recovery.RowTokens!!)
+                for i in 0 ... texts.Length {
+                    Assert.True(EmbeddingMath.CosineSimilarity(warm.Embeddings[i], recovery.Embeddings[i]) > 0.99999)
+                }
+                expanded.SetSimulatePackedRejection(true)
+                let fallback = expanded.Embed(texts, packed)
+                expanded.SetSimulatePackedRejection(false)
+                Assert.False(fallback.Capacity!!.SupportsMultiSequence)
+                Assert.Equal(8, fallback.NativeEvaluations)
+                Assert.Equal(warm.RowTokens!!, fallback.RowTokens!!)
+                for i in 0 ... texts.Length {
+                    Assert.True(EmbeddingMath.CosineSimilarity(warm.Embeddings[i], fallback.Embeddings[i]) > 0.995)
+                }
+                expanded.SetSimulateExpandedAllocationFailure(true)
+                let alternatePooling = warm.Provenance.Pooling == EmbeddingPooling.Last ?
+                EmbeddingPooling.Mean : EmbeddingPooling.Last
+                let allocationFallback = expanded.Embed(texts, packed.Clone(){Pooling = alternatePooling})
+                expanded.SetSimulateExpandedAllocationFailure(false)
+                Assert.Equal("allocation-fallback", allocationFallback.Capacity!!.ExpansionStatus)
+                Assert.Equal(2048, allocationFallback.Capacity!!.NativeContextTokens)
+                Assert.Equal(2048, allocationFallback.Capacity!!.PerInputTokens)
+                Assert.Equal(8192, allocationFallback.Capacity!!.RequestedTotalTokens)
+                Assert.Equal(warm.RowTokens!!, allocationFallback.RowTokens!!)
+            }
+        }
+    }
+
     @Fact
     public async func LlamaEmbedder_MultiSequenceBatch_MatchesSingleRowPathWithPerRowTokens() {
         let modelPaths = ResolveMultiSequenceModelPaths()
