@@ -546,7 +546,10 @@ public class LlamaEmbeddingsIntegrationTests {
                 threads: 4,
                 threadsBatch: 4
             )
-            if capabilityProbe.Capacity.ExpansionStatus == "unsupported-model" {
+            // Encoder-only runners allocate lazily. An empty request resolves allocation without evaluating rows.
+            let probe = capabilityProbe.Embed([]string{})
+            Assert.Equal(0, probe.NativeEvaluations)
+            if probe.Capacity!!.ExpansionStatus == "unsupported-model" {
                 let fallback = capabilityProbe.Embed(
                     []string{"refund the duplicate invoice", "plant tomatoes"},
                     EmbeddingOptions(){MaxSequencesPerBatch = 8}
