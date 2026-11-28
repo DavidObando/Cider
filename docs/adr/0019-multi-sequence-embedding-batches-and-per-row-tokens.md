@@ -23,6 +23,18 @@ llama.cpp `b12110` can evaluate several independent sequences in one call: each 
    - New `EmbeddingOptions.MaxSequencesPerBatch` (default `1`, range `1..EmbeddingOptions.MaxSequencesPerBatchLimit` = `64`, otherwise `ArgumentOutOfRangeException`). The default keeps the previous one-row-per-call behavior.
    - When a request asks for more than one sequence and has at least two non-empty rows, the runner recreates its isolated embedding context (lazily, and only to grow) with `n_seq_max = MaxSequencesPerBatch` and `kv_unified = 1`, so every sequence can use the full context window. The capacity is capped by the context's `n_batch`: llama.cpp reserves one output per sequence and aborts the process with `GGML_ASSERT(n_outputs_max <= cparams.n_outputs_max)` when `n_seq_max` exceeds its output budget, which defaults to `n_batch`. The cap is remembered so later requests do not recreate the context.
    - Rows are grouped in input order. A group holds at most `MaxSequencesPerBatch` rows whose total length fits `min(n_ctx, n_batch, n_ubatch)`, so the whole group runs in one micro-batch and every row is pooled from one graph evaluation. Each row uses its own sequence id and positions starting at `0`, and the memory is cleared before every group. Rows longer than that budget use the existing single-row path (including chunked causal evaluation).
+   - Follow-up for Cider #52 / DavidObando/Hyperplane#48: standalone `LlamaEmbedder` accepts allocation-time
+     `LlamaEmbeddingCapacityOptions.TotalTokens` independently of per-input `nCtx`. The audited
+     `gemma-embedding2` graph in llama.cpp b12110 uses model-declared RoPE parameters and row-local positions;
+     unified KV storage can therefore grow without extending any row's attention/position range.
+     Expanded allocations set native context, batch and microbatch to the total budget, capped at 16384
+     tokens. Other architectures/scaling modes fall back rather than assuming context-dependent graphs
+     preserve representations. Failed expanded allocations retry legacy capacity. Per-row planning
+     uses the original input limit separately from the actual aggregate packing budget.
+     `EmbeddingBatchResult.Capacity` and `LlamaEmbedder.Capacity` expose requested/effective native
+     allocation and fallback status separately from unchanged vector provenance. See the
+     [native API guide](../../src/Cider.Native/README.md#independent-packed-token-capacity) for identity,
+     memory and external-runtime caveats.
    - Truncation and strict-mode (`StateTooLargeException`) checks run for every row before any evaluation. Results are assembled only after every group succeeds, so cancellation, disposal or a native error never publishes partial rows.
    - `LlamaEmbedder.SupportsMultiSequenceEvaluation` reports whether packing is available.
 

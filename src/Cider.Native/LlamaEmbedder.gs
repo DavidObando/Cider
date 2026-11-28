@@ -638,6 +638,10 @@ internal class LlamaEmbeddingRunner {
     private let placement LlamaPlacement
     private let requestedContextSize uint32
     private let requestedBatchSize uint32
+    private let requestedTotalTokens uint32
+    private let modelArchitecture string
+    private var allocationContextSize uint32
+    private var expansionStatus string = "default"
     private let threads int32
     private let threadsBatch int32
     private let abortCallbackPtr nint
@@ -667,6 +671,7 @@ internal class LlamaEmbeddingRunner {
     private var contextSeqCapacity int32 = 1
     private var requestEvaluations int32 = 0
     private var simulatePackedRejection bool = false
+    private var simulateExpandedAllocationFailure bool = false
 
     public init(
         modelPtr nint,
@@ -682,7 +687,8 @@ internal class LlamaEmbeddingRunner {
         ownerTypeName string,
         isDisposing() -> bool,
         tokenizeFn(string, bool, bool) -> []int32,
-        initialCtxPtr nint = default(nint)
+        initialCtxPtr nint = default(nint),
+        totalTokens uint32 = 0U
     ) {
         this.modelPtr = modelPtr
         this.fileHasher = fileHasher
@@ -703,6 +709,10 @@ internal class LlamaEmbeddingRunner {
         } else {
             reqBatch
         }
+        LlamaEmbeddingRunner.ValidateTotalTokens(requestedContextSize, totalTokens)
+        requestedTotalTokens = totalTokens
+        modelArchitecture = LlamaCppInterop.ReadModelMetaString(modelPtr, "general.architecture") ?? ""
+        allocationContextSize = requestedContextSize
         this.threads = threads
         this.threadsBatch = threadsBatch
         this.abortCallbackPtr = abortCallbackPtr
@@ -717,6 +727,18 @@ internal class LlamaEmbeddingRunner {
         isEncoderOnly = hasEncoder && !hasDecoder
         isNonCausalAttention = isEncoderOnly
         supportsMultiSequence = LlamaEmbeddingRunner.DetectMultiSequenceSupport(modelPtr, hasEncoder, hasDecoder)
+        if totalTokens > 0U {
+            let scaling = LlamaCppInterop.ReadModelMetaString(modelPtr, "$modelArchitecture.rope.scaling.type") ??
+                "none"
+            if supportsMultiSequence &&
+                SupportsExpandedCapacity(modelArchitecture, scaling) &&
+                HasExpandedCapacityQueries() {
+                allocationContextSize = totalTokens
+                expansionStatus = "enabled"
+            } else {
+                expansionStatus = "unsupported-model"
+            }
+        }
         actualCtx = int32(Math.Min(requestedContextSize, uint32(Int32.MaxValue)))
         actualBatch = int32(Math.Min(requestedBatchSize, uint32(Int32.MaxValue)))
         actualUbatch = actualBatch
@@ -730,7 +752,48 @@ internal class LlamaEmbeddingRunner {
     public prop IsEncoderOnly bool -> isEncoderOnly
     public prop IsNonCausalAttention bool -> isNonCausalAttention
     public prop HasContextAllocated bool -> embedCtxPtr != IntPtr.Zero
-    public prop ContextWindowTokens int32 -> actualCtx
+    public prop ContextWindowTokens int32 -> if requestedTotalTokens == 0U {
+        actualCtx
+    } else {
+        Math.Min(int32(Math.Min(requestedContextSize, uint32(Int32.MaxValue))), actualCtx)
+    }
+    public prop Capacity EmbeddingCapacity {
+        get {
+            embedSemaphore.Wait()
+            try {
+                return CaptureCapacity()
+            } finally {
+                embedSemaphore.Release()
+            }
+        }
+    }
+
+    private func CaptureCapacity() EmbeddingCapacity {
+        let (perInput, _, _) = ResolveSequenceEvaluationPlan(
+            isEncoderOnly,
+            !isNonCausalAttention,
+            ContextWindowTokens,
+            actualBatch,
+            actualUbatch
+        )
+        return EmbeddingCapacity(
+            int32(Math.Min(requestedContextSize, uint32(Int32.MaxValue))),
+            int32(requestedTotalTokens),
+            perInput,
+            actualCtx,
+            actualBatch,
+            actualUbatch,
+            Math.Max(1, Math.Min(actualCtx, Math.Min(actualBatch, actualUbatch))),
+            contextSeqCapacity,
+            supportsMultiSequence,
+            if embedCtxPtr == IntPtr.Zero {
+                "not-allocated:$expansionStatus"
+            } else {
+                expansionStatus
+            },
+            modelArchitecture
+        )
+    }
     public prop AbortFlagPtr nint -> abortControl.AbortFlagPtr
     public prop NativeAbortCount int32 -> Volatile.Read(in nativeAbortCount)
     public prop SupportsMultiSequence bool -> Volatile.Read(in supportsMultiSequence)
@@ -739,6 +802,10 @@ internal class LlamaEmbeddingRunner {
     // Test hook: makes packed calls fail as if the backend rejected the multi-sequence batch.
     internal func SetSimulatePackedRejection(value bool) {
         Volatile.Write(ref simulatePackedRejection, value)
+    }
+
+    internal func SetSimulateExpandedAllocationFailure(value bool) {
+        Volatile.Write(ref simulateExpandedAllocationFailure, value)
     }
 
     public prop ModelHash string {
@@ -890,8 +957,11 @@ internal class LlamaEmbeddingRunner {
         // llama_get_causal_attn == false. Ensure their ubatch covers the full context window so
         // inputs are never split across chunks that break bidirectional attention.
         if isNonCausalAttention &&
-            (actualBatch < actualCtx || actualUbatch < actualCtx) &&
-            requestedBatchSize < requestedContextSize {
+            (
+            actualBatch < int32(allocationContextSize) ||
+                actualUbatch < int32(allocationContextSize) ||
+                actualCtx < int32(allocationContextSize)
+        ) {
             FreeCurrentContext()
             let fullCtx = CreateEmbeddingContext(pooling)
             activePooling = pooling
@@ -997,7 +1067,7 @@ internal class LlamaEmbeddingRunner {
         }
         var cParams = LlamaEmbeddingRunner.BuildEmbeddingContextParams(
             baseParams,
-            requestedContextSize,
+            allocationContextSize,
             requestedBatchSize,
             nativePoolingType,
             isEncoderOnly,
@@ -1006,7 +1076,7 @@ internal class LlamaEmbeddingRunner {
             abortControl.AbortFlagPtr,
             threads,
             threadsBatch,
-            isNonCausalAttention,
+            isNonCausalAttention || allocationContextSize > requestedContextSize,
             seqCapacity
         )
         // The context cannot hold more sequences than its batch size (see BuildEmbeddingContextParams), so later
@@ -1016,7 +1086,19 @@ internal class LlamaEmbeddingRunner {
             seqCapacity = cParams.n_seq_max
             desiredSeqCapacity = cParams.n_seq_max
         }
-        var ctx = LlamaCppInterop.llama_init_from_model(modelPtr, cParams)
+        var ctx = if allocationContextSize > requestedContextSize && Volatile.Read(
+            in simulateExpandedAllocationFailure
+        ) {
+            IntPtr.Zero
+        } else {
+            LlamaCppInterop.llama_init_from_model(modelPtr, cParams)
+        }
+        if ctx == IntPtr.Zero && allocationContextSize > requestedContextSize {
+            // An expanded allocation is optional. Retry legacy capacity without changing the input limit.
+            allocationContextSize = requestedContextSize
+            expansionStatus = "allocation-fallback"
+            return CreateEmbeddingContextNative(nativePoolingType)
+        }
         if ctx == IntPtr.Zero && seqCapacity > 1U {
             // Safe fallback: when llama.cpp cannot create a multi-sequence context for this model or backend,
             // disable multi-sequence evaluation for this runner and evaluate inputs one at a time.
@@ -1108,7 +1190,7 @@ internal class LlamaEmbeddingRunner {
         let (maxSeqTokens, allowChunking, maxChunk) = LlamaEmbeddingRunner.ResolveSequenceEvaluationPlan(
             isEncoderOnly,
             !isNonCausalAttention,
-            actualCtx,
+            ContextWindowTokens,
             actualBatch,
             actualUbatch
         )
@@ -1160,6 +1242,9 @@ internal class LlamaEmbeddingRunner {
             var totalPromptTokens = 0
 
             for i in 0 ... count {
+                if totalPromptTokens > Int32.MaxValue - effectiveLengths[i] {
+                    throw ArgumentOutOfRangeException("texts", "Total effective tokens exceed Int32.MaxValue.")
+                }
                 totalPromptTokens = totalPromptTokens + effectiveLengths[i]
                 if effectiveLengths[i] == 0 {
                     embeddings[i] = [dimensions]float32
@@ -1232,6 +1317,7 @@ internal class LlamaEmbeddingRunner {
             res.Provenance = EmbeddingProvenance(modelId, modelHash, resolvedPooling, opts.Normalize, dimensions)
             res.RowTokens = rowTokens
             res.NativeEvaluations = requestEvaluations
+            res.Capacity = CaptureCapacity()
             return res
         } finally {
             abortControl.EndRequest(reg)
@@ -1456,6 +1542,41 @@ internal class LlamaEmbeddingRunner {
     }
 
     shared {
+        internal func ValidateTotalTokens(contextSize uint32, totalTokens uint32) {
+            if totalTokens != 0U &&
+                (totalTokens < contextSize || totalTokens > LlamaEmbeddingCapacityOptions.MaxTotalTokens) {
+                throw ArgumentOutOfRangeException(
+                    "capacity",
+                    totalTokens,
+                    "TotalTokens must be zero or between resolved nCtx and ${LlamaEmbeddingCapacityOptions.MaxTotalTokens}."
+                )
+            }
+        }
+
+        // Deliberately narrow: this graph uses row positions and model-declared RoPE, not aggregate n_ctx.
+        // Unknown architectures/scaling modes keep their original allocation until separately audited.
+        internal func SupportsExpandedCapacity(architecture string, ropeScaling string) bool ->
+        architecture == "gemma-embedding2" && ropeScaling == "none"
+
+        private func HasExpandedCapacityQueries() bool {
+            let handle = LlamaCppInterop.TryLoadLlamaLibrary()
+            if handle == IntPtr.Zero {
+                return false
+            }
+            for name in[]string{
+                "llama_n_ctx",
+                "llama_n_batch",
+                "llama_n_ubatch",
+                "llama_n_seq_max",
+                "llama_get_causal_attn"
+            } {
+                if !NativeLibrary.TryGetExport(handle, name, out let address) || address == IntPtr.Zero {
+                    return false
+                }
+            }
+            return true
+        }
+
         internal func ToNativePoolingType(pooling EmbeddingPooling) int32 -> switch pooling {
             case EmbeddingPooling.Auto: LlamaCppInterop.LLAMA_POOLING_TYPE_UNSPECIFIED
             case EmbeddingPooling.Mean: LlamaCppInterop.LLAMA_POOLING_TYPE_MEAN
@@ -1528,7 +1649,7 @@ internal class LlamaEmbeddingRunner {
                     groups.Add([]int32{i})
                     continue
                 }
-                if current.Count > 0 && (current.Count >= seqLimit || currentTokens + rowLength > tokenBudget) {
+                if current.Count > 0 && (current.Count >= seqLimit || rowLength > tokenBudget - currentTokens) {
                     groups.Add(current.ToArray())
                     current.Clear()
                     currentTokens = 0
@@ -1648,7 +1769,7 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
     private var disposed int32 = 0
     private var logRegistration LlamaLogRegistration? = nil
 
-    public init(
+    public convenience init(
         modelOrPath string,
         nGpuLayers int32 = -1,
         nCtx uint32 = 2048U,
@@ -1660,6 +1781,46 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
         explicitConfiguration bool = false,
         logger ICiderLogger? = nil
     ) {
+        init(
+            modelOrPath,
+            LlamaEmbeddingCapacityOptions(),
+            nGpuLayers,
+            nCtx,
+            nBatch,
+            modelsRoot,
+            device,
+            threads,
+            threadsBatch,
+            explicitConfiguration,
+            logger
+        )
+    }
+
+    // Separate overload retains the original constructor's binary signature. The options are captured at
+    // construction; they do not resize a loaded decision/calibration model or change per-input nCtx.
+    public init(
+        modelOrPath string,
+        capacity LlamaEmbeddingCapacityOptions,
+        nGpuLayers int32 = -1,
+        nCtx uint32 = 2048U,
+        nBatch uint32 = 2048U,
+        modelsRoot string? = nil,
+        device LlamaDeviceOptions? = nil,
+        threads int32 = 0,
+        threadsBatch int32 = 0,
+        explicitConfiguration bool = false,
+        logger ICiderLogger? = nil
+    ) {
+        ArgumentNullException.ThrowIfNull(capacity)
+        let totalTokens = capacity.TotalTokens
+        LlamaEmbeddingRunner.ValidateTotalTokens(
+            if nCtx > 0U {
+                nCtx
+            } else {
+                2048U
+            },
+            totalTokens
+        )
         if threads < 0 {
             throw ArgumentOutOfRangeException("threads", threads, "threads must be >= 0")
         }
@@ -1823,7 +1984,8 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
                 "LlamaEmbedder",
                 () -> Volatile.Read(in disposed) != 0,
                 (text, addSpecial, parseSpecial) -> Tokenize(text, addSpecial, parseSpecial),
-                ctxForRunner
+                ctxForRunner,
+                totalTokens
             )
             logRegistration = scopeReg
         } catch (Exception) {
@@ -1900,6 +2062,7 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
     public prop ModelHash string -> runner.ModelHash
     public prop Dimensions int32 -> runner.Dimensions
     public prop ContextWindowTokens int32 -> runner.ContextWindowTokens
+    public prop Capacity EmbeddingCapacity -> runner.Capacity
     public prop IsEncoderOnly bool -> runner.IsEncoderOnly
     public prop Placement LlamaPlacement -> placement
     public prop NGpuLayers int32 -> gpuLayers
@@ -1919,12 +2082,16 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
         runner.SetSimulatePackedRejection(value)
     }
 
+    internal func SetSimulateExpandedAllocationFailure(value bool) {
+        runner.SetSimulateExpandedAllocationFailure(value)
+    }
+
     internal func SetAbortCallbackPollObserver(observer(() -> void)?) {
         LlamaCppBackend.SetPollObserverForFlagPtr(runner.AbortFlagPtr, observer)
     }
 
     public func DescribeDiagnostics() string ->
-    "${placement.Describe()} (embeddings, dims: $Dimensions, n_ctx: $ContextWindowTokens)"
+    "${placement.Describe()} (embeddings, dims: $Dimensions, per-input: $ContextWindowTokens, capacity: $Capacity)"
 
     public func Tokenize(text string, addSpecial bool = true, parseSpecial bool = false)[]int32 {
         vocabLock.EnterReadLock()

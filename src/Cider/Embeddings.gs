@@ -67,6 +67,22 @@ public data class EmbeddingProvenance(
     Dimensions int32
 )
 
+// Actual allocation and planning snapshot. Nil on backends that do not report it. NativeContextTokens is
+// aggregate storage, NOT the per-row context limit. Bind this alongside vector provenance in reader identity.
+public data class EmbeddingCapacity(
+    RequestedInputTokens int32,
+    RequestedTotalTokens int32,
+    PerInputTokens int32,
+    NativeContextTokens int32,
+    NativeBatchTokens int32,
+    NativeMicroBatchTokens int32,
+    PackedTokenBudget int32,
+    SequenceCapacity int32,
+    SupportsMultiSequence bool,
+    ExpansionStatus string,
+    ModelArchitecture string
+)
+
 // Result of embedding a batch of texts in input order.
 public class EmbeddingBatchResult {
     public var Embeddings[][]float32 = [][]float32{}
@@ -81,6 +97,7 @@ public class EmbeddingBatchResult {
     // this batch, or 0 when the backend does not report it. Rows divided by this value gives the effective
     // rows per native evaluation.
     public var NativeEvaluations int32 = 0
+    public var Capacity EmbeddingCapacity? = nil
 }
 
 // Vector math and wire-format helpers for embeddings (zero allocations where possible, NativeAOT-safe).

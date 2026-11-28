@@ -262,6 +262,18 @@ if (embRows.Length != 3 || !embRows[0].Truncated || embRows[0].EffectiveTokens !
 }
 Console.WriteLine($"embeddings.row_tokens={string.Join(",", embRows.Select(r => $"{r.OriginalTokens}/{r.EffectiveTokens}"))}");
 
+// New allocation overload must validate before native loading, including in a packed NativeAOT consumer.
+try
+{
+    using var invalidCapacity = new LlamaEmbedder(
+        "not-a-model.gguf", new LlamaEmbeddingCapacityOptions { TotalTokens = uint.MaxValue }, nCtx: 2048);
+    throw new InvalidOperationException("Invalid aggregate capacity was accepted.");
+}
+catch (ArgumentOutOfRangeException ex) when (ex.ParamName == "capacity")
+{
+    Console.WriteLine("embeddings.capacity_validation=ok");
+}
+
 // 2. Cider.Native: SelectiveLmHead + synthetic GGUF v3 parser
 float[] hidden = [1.0f, -0.5f, 2.0f, 0.25f];
 float[] normWeight = [1.0f, 1.0f, 1.0f, 1.0f];

@@ -6,6 +6,7 @@ import Cider.Server
 import System
 import System.Collections.Generic
 import System.IO
+import System.Linq
 import System.Net
 import System.Net.Http
 import System.Net.Sockets
@@ -821,6 +822,70 @@ public class EmbeddingsTests {
         Assert.Contains("--embedding-gguf", ServerCliOptions.HelpText())
         Assert.Contains("--embedding-model", ServerCliOptions.HelpText())
         Assert.Contains("--embedding-context-size", ServerCliOptions.HelpText())
+    }
+
+    @Fact
+    public func LlamaEmbeddingRunner_ExpandedCapacity_ValidatesAndPreservesPerInputLimit() {
+        LlamaEmbeddingRunner.ValidateTotalTokens(2048U, 0U)
+        LlamaEmbeddingRunner.ValidateTotalTokens(2048U, 8192U)
+        LlamaEmbeddingRunner.ValidateTotalTokens(2048U, LlamaEmbeddingCapacityOptions.MaxTotalTokens)
+        for invalid in[]uint32{1U, 2047U, LlamaEmbeddingCapacityOptions.MaxTotalTokens + 1U, UInt32.MaxValue} {
+            Assert.Throws[ArgumentOutOfRangeException](
+                () -> LlamaEmbedder("missing.gguf", LlamaEmbeddingCapacityOptions(){TotalTokens = invalid})
+            )
+        }
+        Assert.True(LlamaEmbeddingRunner.SupportsExpandedCapacity("gemma-embedding2", "none"))
+        Assert.False(LlamaEmbeddingRunner.SupportsExpandedCapacity("gemma-embedding2", "longrope"))
+        Assert.False(LlamaEmbeddingRunner.SupportsExpandedCapacity("unknown", "none"))
+        let expanded = LlamaEmbeddingRunner.BuildEmbeddingContextParams(
+            default,
+            8192U,
+            2048U,
+            LlamaCppInterop.LLAMA_POOLING_TYPE_MEAN,
+            false,
+            nil,
+            IntPtr.Zero,
+            IntPtr.Zero,
+            0,
+            0,
+            true,
+            64U
+        )
+        Assert.Equal(8192U, expanded.n_ctx)
+        Assert.Equal(8192U, expanded.n_batch)
+        Assert.Equal(8192U, expanded.n_ubatch)
+        Assert.Equal(64U, expanded.n_seq_max)
+        Assert.Equal(uint8(1), expanded.kv_unified)
+        let (limit, chunking, _) = LlamaEmbeddingRunner.ResolveSequenceEvaluationPlan(
+            false,
+            false,
+            2048,
+            int32(expanded.n_batch),
+            int32(expanded.n_ubatch)
+        )
+        Assert.Equal(2048, limit)
+        Assert.False(chunking)
+        let capped = LlamaEmbeddingRunner.BuildEmbeddingContextParams(
+            default,
+            2U,
+            2U,
+            LlamaCppInterop.LLAMA_POOLING_TYPE_MEAN,
+            false,
+            nil,
+            IntPtr.Zero,
+            IntPtr.Zero,
+            0,
+            0,
+            true,
+            64U
+        )
+        Assert.Equal(2U, capped.n_seq_max)
+        let overflow = LlamaEmbeddingRunner.PlanSequenceGroups([]int32{Int32.MaxValue - 1, 2}, 8, Int32.MaxValue)
+        Assert.Equal(2, overflow.Length)
+        let rows = Enumerable.Repeat(900, 8).ToArray()
+        Assert.Equal(4, LlamaEmbeddingRunner.PlanSequenceGroups(rows, 8, 2048).Length)
+        Assert.Equal(2, LlamaEmbeddingRunner.PlanSequenceGroups(rows, 8, 4096).Length)
+        Assert.Single(LlamaEmbeddingRunner.PlanSequenceGroups(rows, 8, 8192))
     }
 
     @Fact
