@@ -69,6 +69,20 @@ public class LlamaEmbeddingsIntegrationTests {
                 Assert.True(Single.IsFinite(v), "Expected finite float32 embedding value, got $v")
             }
         }
+
+        // Appends " the" (one token per word in the tested tokenizers) until the text has exactly target tokens.
+        private func TextWithTokenCount(embedder LlamaEmbedder, prefix string, target int32, addSpecial bool) string {
+            var text = prefix
+            var count = embedder.CountTokens(text, addSpecial, false)
+            while count < target {
+                text = text + String.Concat(Enumerable.Repeat(" the", target - count))
+                count = embedder.CountTokens(text, addSpecial, false)
+            }
+            if count != target {
+                throw Xunit.Sdk.XunitException("Could not build a text of exactly $target tokens (got $count)")
+            }
+            return text
+        }
     }
 
     @Fact
@@ -639,6 +653,51 @@ public class LlamaEmbeddingsIntegrationTests {
         let strict = EmbeddingOptions()
         strict.MaxSequencesPerBatch = 8
         Assert.Throws[StateTooLargeException](() -> embedder.Embed(texts, strict))
+
+        // Exact context boundary: rows of maxTokens - 1 and maxTokens are kept whole (strict mode accepts them), and a
+        // row of maxTokens + 1 is rejected in strict mode or cut to maxTokens, with the same metadata on both paths.
+        let underLimit = LlamaEmbeddingsIntegrationTests.TextWithTokenCount(
+            embedder,
+            prefix,
+            maxTokens - 1,
+            strict.AddSpecialTokens
+        )
+        let atLimit = LlamaEmbeddingsIntegrationTests.TextWithTokenCount(
+            embedder,
+            prefix,
+            maxTokens,
+            strict.AddSpecialTokens
+        )
+        let overLimit = LlamaEmbeddingsIntegrationTests.TextWithTokenCount(
+            embedder,
+            prefix,
+            maxTokens + 1,
+            strict.AddSpecialTokens
+        )
+        let strictBoundary = embedder.Embed([]string{texts[0], texts[3], underLimit, atLimit}, strict)
+        Assert.Equal(EmbeddingRowTokens(maxTokens - 1, maxTokens - 1), strictBoundary.RowTokens!![2])
+        Assert.Equal(EmbeddingRowTokens(maxTokens, maxTokens), strictBoundary.RowTokens!![3])
+        Assert.Throws[StateTooLargeException](() -> embedder.Embed([]string{texts[0], overLimit}, strict))
+        let boundaryTexts = []string{texts[0], texts[3], texts[4], atLimit, underLimit, overLimit, texts[5]}
+        let boundarySingle = opts.Clone()
+        boundarySingle.MaxSequencesPerBatch = 1
+        let boundaryA = embedder.Embed(boundaryTexts, boundarySingle)
+        let boundaryB = embedder.Embed(boundaryTexts, opts)
+        Assert.Equal(boundaryA.RowTokens!!, boundaryB.RowTokens!!)
+        Assert.Equal(boundaryA.PromptTokens, boundaryB.PromptTokens)
+        Assert.Equal(EmbeddingRowTokens(maxTokens, maxTokens), boundaryB.RowTokens!![3])
+        Assert.Equal(EmbeddingRowTokens(maxTokens - 1, maxTokens - 1), boundaryB.RowTokens!![4])
+        Assert.Equal(EmbeddingRowTokens(maxTokens + 1, maxTokens), boundaryB.RowTokens!![5])
+        Assert.True(boundaryB.RowTokens!![5].Truncated)
+        Assert.False(boundaryB.RowTokens!![3].Truncated)
+        for i in 0 ... boundaryTexts.Length {
+            AssertAllFinite(boundaryB.Embeddings[i])
+            let cos = EmbeddingMath.CosineSimilarity(boundaryA.Embeddings[i], boundaryB.Embeddings[i])
+            Assert.True(cos > 0.995, "Boundary row $i drifted between single-row and packed paths: cos=$cos")
+        }
+        if embedder.SupportsMultiSequenceEvaluation {
+            Assert.True(boundaryB.NativeEvaluations < boundaryA.NativeEvaluations)
+        }
 
         // A cancelled request publishes nothing and the next packed request still succeeds.
         using let cts = CancellationTokenSource()
