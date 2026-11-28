@@ -16,7 +16,7 @@ llama.cpp `b12110` can evaluate several independent sequences in one call: each 
 1. **Per-row token metadata (additive, `Cider.NET`):**
    - New `EmbeddingRowTokens(OriginalTokens, EffectiveTokens)` with `Truncated = EffectiveTokens < OriginalTokens`.
    - `EmbeddingBatchResult.RowTokens` is an ordered array with one entry per input. `nil` means the backend did not report per-row counts (third-party `IEmbeddingBackend` implementations keep working unchanged). `LlamaEmbedder`, `LlamaCppBackend` and `DeterministicLogitBackend` always fill it.
-   - Counts come from the exact token sequence the backend evaluates: the literal input string (including any prefix the caller prepended), tokenized with `EmbeddingOptions.AddSpecialTokens` and without special-token parsing. `PromptTokens` stays the sum of `EffectiveTokens`. An empty string reports whatever the tokenizer produces for it (zero, or just the BOS token on models that add one); rows with zero tokens get a zero vector.
+   - Counts come from the exact token sequence the backend evaluates: the literal input string (including any prefix the caller prepended), tokenized with `EmbeddingOptions.AddSpecialTokens` and without special-token parsing. `PromptTokens` stays the sum of `EffectiveTokens`. An empty string reports whatever the tokenizer produces for it (zero, or just the BOS token on models that add one). In the llama.cpp backends (`LlamaEmbedder` and `LlamaCppBackend`, which share the embedding runner), rows with zero tokens are not evaluated and get a zero vector; `DeterministicLogitBackend` keeps its existing deterministic vector for empty input.
    - `EmbeddingBatchResult.NativeEvaluations` reports how many `llama_decode`/`llama_encode` calls served the request (`0` means not reported).
 
 2. **Opt-in multi-sequence evaluation (`Cider.Native`):**
@@ -26,7 +26,7 @@ llama.cpp `b12110` can evaluate several independent sequences in one call: each 
    - Truncation and strict-mode (`StateTooLargeException`) checks run for every row before any evaluation. Results are assembled only after every group succeeds, so cancellation, disposal or a native error never publishes partial rows.
    - `LlamaEmbedder.SupportsMultiSequenceEvaluation` reports whether packing is available.
 
-3. **Safe fallback:** Recurrent and hybrid models (`llama_model_is_recurrent`/`llama_model_is_hybrid`) and encoder-decoder models never pack. If `llama_init_from_model` fails with `n_seq_max > 1`, or a packed call returns a non-abort error or no per-sequence pooled output, the runner disables packing for its lifetime and evaluates rows one at a time. `RowTokens` is reported the same way on every path.
+3. **Safe fallback:** Recurrent and hybrid models (`llama_model_is_recurrent`/`llama_model_is_hybrid`), encoder-decoder models, and native runtimes that do not export those two model queries never pack. If `llama_init_from_model` fails with `n_seq_max > 1`, or a packed call returns a non-abort error or no per-sequence pooled output, the runner disables packing for its lifetime and evaluates rows one at a time. `RowTokens` is reported the same way on every path.
 
 4. **No server wire change:** `POST /v1/embeddings` keeps its request and response shape and the default one-row-per-call evaluation.
 
