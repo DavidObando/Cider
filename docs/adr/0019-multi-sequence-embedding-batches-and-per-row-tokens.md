@@ -21,12 +21,12 @@ llama.cpp `b12110` can evaluate several independent sequences in one call: each 
 
 2. **Opt-in multi-sequence evaluation (`Cider.Native`):**
    - New `EmbeddingOptions.MaxSequencesPerBatch` (default `1`, range `1..EmbeddingOptions.MaxSequencesPerBatchLimit` = `64`, otherwise `ArgumentOutOfRangeException`). The default keeps the previous one-row-per-call behavior.
-   - When a request asks for more than one sequence and has at least two non-empty rows, the runner recreates its isolated embedding context (lazily, and only to grow) with `n_seq_max = MaxSequencesPerBatch` and `kv_unified = 1`, so every sequence can use the full context window.
+   - When a request asks for more than one sequence and has at least two non-empty rows, the runner recreates its isolated embedding context (lazily, and only to grow) with `n_seq_max = MaxSequencesPerBatch` and `kv_unified = 1`, so every sequence can use the full context window. The capacity is capped by the context's `n_batch`: llama.cpp reserves one output per sequence and aborts the process with `GGML_ASSERT(n_outputs_max <= cparams.n_outputs_max)` when `n_seq_max` exceeds its output budget, which defaults to `n_batch`. The cap is remembered so later requests do not recreate the context.
    - Rows are grouped in input order. A group holds at most `MaxSequencesPerBatch` rows whose total length fits `min(n_ctx, n_batch, n_ubatch)`, so the whole group runs in one micro-batch and every row is pooled from one graph evaluation. Each row uses its own sequence id and positions starting at `0`, and the memory is cleared before every group. Rows longer than that budget use the existing single-row path (including chunked causal evaluation).
    - Truncation and strict-mode (`StateTooLargeException`) checks run for every row before any evaluation. Results are assembled only after every group succeeds, so cancellation, disposal or a native error never publishes partial rows.
    - `LlamaEmbedder.SupportsMultiSequenceEvaluation` reports whether packing is available.
 
-3. **Safe fallback:** Recurrent and hybrid models (`llama_model_is_recurrent`/`llama_model_is_hybrid`) and encoder-decoder models never pack. If `llama_init_from_model` fails with `n_seq_max > 1`, or a packed call returns a non-abort error, the runner disables packing for its lifetime and evaluates rows one at a time. `RowTokens` is reported the same way on every path.
+3. **Safe fallback:** Recurrent and hybrid models (`llama_model_is_recurrent`/`llama_model_is_hybrid`) and encoder-decoder models never pack. If `llama_init_from_model` fails with `n_seq_max > 1`, or a packed call returns a non-abort error or no per-sequence pooled output, the runner disables packing for its lifetime and evaluates rows one at a time. `RowTokens` is reported the same way on every path.
 
 4. **No server wire change:** `POST /v1/embeddings` keeps its request and response shape and the default one-row-per-call evaluation.
 
@@ -35,7 +35,7 @@ llama.cpp `b12110` can evaluate several independent sequences in one call: each 
 Positive:
 
 - One request returns ordered, exact per-row truncation metadata, so callers no longer need one `Embed` call per row.
-- Measured on an RTX 4060 Laptop GPU (Vulkan), 32 short rows run 2.4× to 7.3× faster at 4 to 16 sequences per call; CPU gains are smaller (1.14× to 1.23×). See [`docs/BENCHMARKS.md`](../BENCHMARKS.md) §6.
+- Measured on an RTX 4060 Laptop GPU (Vulkan), 32 short rows run 2.3× to 7.0× faster at 4 to 16 sequences per call; CPU gains are smaller (1.03× to 1.21×). See [`docs/BENCHMARKS.md`](../BENCHMARKS.md) §6.
 - A packed row does not depend on its neighbors: changing the other rows in the call leaves its vector unchanged on CPU (cosine > 0.99999 in the model-gated test).
 
 Negative:

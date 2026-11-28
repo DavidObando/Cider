@@ -349,6 +349,49 @@ public class LlamaEmbeddingsIntegrationTests {
     }
 
     @Fact
+    public func LlamaEmbedder_MultiSequenceCapacity_IsCappedByBatchSize() {
+        guard let modelPath = ResolveModelPath() else {
+            return
+        }
+
+        // llama.cpp reserves one output per sequence and asserts that n_seq_max fits the output budget (n_batch),
+        // so a sequence limit above n_batch must be capped instead of aborting the process.
+        using let embedder = LlamaEmbedder(
+            modelPath,
+            nGpuLayers: 0,
+            nCtx: 256U,
+            nBatch: 32U,
+            device: LlamaDeviceOptions.ExplicitCpu(),
+            explicitConfiguration: true
+        )
+        let texts = []string{
+            "refund invoice",
+            "reset the router",
+            "plant tomatoes",
+            "largest planet",
+            "quarterly report"
+        }
+        let opts = EmbeddingOptions()
+        opts.MaxSequencesPerBatch = EmbeddingOptions.MaxSequencesPerBatchLimit
+        let first = embedder.Embed(texts, opts)
+        let capacity = embedder.ContextSequenceCapacity
+        if embedder.SupportsMultiSequenceEvaluation {
+            Assert.InRange(capacity, 2, 32)
+            Assert.True(first.NativeEvaluations < texts.Length)
+        }
+        let second = embedder.Embed(texts, opts)
+        Assert.Equal(capacity, embedder.ContextSequenceCapacity)
+        Assert.Equal(first.NativeEvaluations, second.NativeEvaluations)
+        for i in 0 ... texts.Length {
+            Assert.Equal(
+                EmbeddingRowTokens(embedder.CountTokens(texts[i]), embedder.CountTokens(texts[i])),
+                second.RowTokens!![i]
+            )
+            Assert.True(EmbeddingMath.CosineSimilarity(first.Embeddings[i], second.Embeddings[i]) > 0.99999)
+        }
+    }
+
+    @Fact
     public async func LlamaCppBackend_EmbedAsync_CancellationAbortsCleanlyAndRecovers() {
         guard let modelPath = ResolveModelPath() else {
             return

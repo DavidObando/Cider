@@ -124,26 +124,38 @@ public shared class EmbeddingBatchBench {
         let seqs = []int32{1, 1, 4, 8, 16}
         let modeCount = names.Length
         let timings = [modeCount]List[float64]
-        // Native evaluation counts are tracked across the timed calls (not just the warm-up) so a mode whose
-        // packing changed mid-run, for example after a backend fallback, is reported as a range.
+        // Native evaluation counts and cosine similarity are taken from the timed calls (not the warm-up) so they
+        // describe the same execution path as the timings. A mode whose packing changed mid-run, for example after
+        // a backend fallback, is reported as a range. Cosines compare against the per-row warm-up vectors; the
+        // per-row path evaluates one input per call and never packs.
         let minEvaluations = [modeCount]int32
         let maxEvaluations = [modeCount]int32
-        let reference = [modeCount]EmbeddingBatchResult
+        let minCosines = [modeCount]float64
+        var perRowReference = EmbeddingBatchResult()
         for m in 0 ... modeCount {
             timings[m] = List[float64]()
             let (warm, _, _) = EmbeddingBatchBench.RunMode(embedder, texts, perRow[m], seqs[m])
-            reference[m] = warm
+            if m == 0 {
+                perRowReference = warm
+            }
             minEvaluations[m] = Int32.MaxValue
             maxEvaluations[m] = 0
+            minCosines[m] = 1.0
         }
 
         for r in 0 ... rounds {
             for k in 0 ... modeCount {
                 let m = (r + k) % modeCount
-                let (_, elapsed, evals) = EmbeddingBatchBench.RunMode(embedder, texts, perRow[m], seqs[m])
+                let (timed, elapsed, evals) = EmbeddingBatchBench.RunMode(embedder, texts, perRow[m], seqs[m])
                 timings[m].Add(elapsed)
                 minEvaluations[m] = Math.Min(minEvaluations[m], evals)
                 maxEvaluations[m] = Math.Max(maxEvaluations[m], evals)
+                for i in 0 ... texts.Length {
+                    minCosines[m] = Math.Min(
+                        minCosines[m],
+                        EmbeddingMath.CosineSimilarity(perRowReference.Embeddings[i], timed.Embeddings[i])
+                    )
+                }
             }
         }
 
@@ -163,13 +175,7 @@ public shared class EmbeddingBatchBench {
             if minEvaluations[m] != maxEvaluations[m] {
                 countsVaried = true
             }
-            var minCos = 1.0
-            for i in 0 ... texts.Length {
-                minCos = Math.Min(
-                    minCos,
-                    EmbeddingMath.CosineSimilarity(reference[0].Embeddings[i], reference[m].Embeddings[i])
-                )
-            }
+            let minCos = minCosines[m]
             Console.WriteLine(
                 "| ${names[m]} | $evalText | ${med.ToString("F1")} | ${(float64(rows) * 1000.0 / med).ToString("F1")} | ${(baseline / med).ToString("F2")}x | ${minCos.ToString("F6")} |"
             )

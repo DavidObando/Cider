@@ -662,6 +662,7 @@ internal class LlamaEmbeddingRunner {
     private var nativeAbortCount int32 = 0
     private var supportsMultiSequence bool
     private var desiredSeqCapacity uint32 = 1U
+    private var seqCapacityCeiling uint32 = uint32(EmbeddingOptions.MaxSequencesPerBatchLimit)
     private var lastCreatedSeqCapacity uint32 = 1U
     private var contextSeqCapacity int32 = 1
     private var requestEvaluations int32 = 0
@@ -1002,6 +1003,13 @@ internal class LlamaEmbeddingRunner {
             isNonCausalAttention,
             seqCapacity
         )
+        // The context cannot hold more sequences than its batch size (see BuildEmbeddingContextParams), so later
+        // requests never ask for more and the context is not recreated on every call.
+        seqCapacityCeiling = Math.Max(1U, Math.Min(uint32(EmbeddingOptions.MaxSequencesPerBatchLimit), cParams.n_batch))
+        if seqCapacity > cParams.n_seq_max {
+            seqCapacity = cParams.n_seq_max
+            desiredSeqCapacity = cParams.n_seq_max
+        }
         var ctx = LlamaCppInterop.llama_init_from_model(modelPtr, cParams)
         if ctx == IntPtr.Zero && seqCapacity > 1U {
             // Safe fallback: when llama.cpp cannot create a multi-sequence context for this model or backend,
@@ -1083,11 +1091,9 @@ internal class LlamaEmbeddingRunner {
             }
         }
         let requestedSeqs = opts.MaxSequencesPerBatch
-        if supportsMultiSequence &&
-            requestedSeqs > 1 &&
-            nonEmptyRows > 1 &&
-            uint32(requestedSeqs) > desiredSeqCapacity {
-            desiredSeqCapacity = uint32(requestedSeqs)
+        let wantedSeqs = Math.Min(uint32(Math.Max(1, requestedSeqs)), seqCapacityCeiling)
+        if supportsMultiSequence && nonEmptyRows > 1 && wantedSeqs > desiredSeqCapacity {
+            desiredSeqCapacity = wantedSeqs
         }
 
         let resolvedPooling = EnsureContextForPooling(opts.Pooling)
@@ -1571,9 +1577,12 @@ internal class LlamaEmbeddingRunner {
             cParams.n_batch = effectiveBatch
             cParams.n_ubatch = effectiveBatch
             // A multi-sequence context uses one unified KV stream so every packed sequence can use the full
-            // context window; sequence ids in the attention mask keep the sequences isolated.
-            if seqCapacity > 1U {
-                cParams.n_seq_max = seqCapacity
+            // context window; sequence ids in the attention mask keep the sequences isolated. llama.cpp reserves
+            // one output per sequence and asserts (aborting the process) unless n_seq_max fits the output budget,
+            // which defaults to n_batch, so the capacity is capped by the batch size.
+            let capacity = Math.Min(seqCapacity, effectiveBatch)
+            if capacity > 1U {
+                cParams.n_seq_max = capacity
                 cParams.kv_unified = uint8(1)
             } else {
                 cParams.n_seq_max = 1U

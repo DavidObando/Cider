@@ -394,6 +394,24 @@ public class EmbeddingsTests {
         Assert.Equal(1U, single.n_seq_max)
         Assert.Equal(uint8(0), single.kv_unified)
 
+        // llama.cpp asserts n_seq_max <= n_batch (its default output budget), so capacity is capped by the batch.
+        let capped = LlamaEmbeddingRunner.BuildEmbeddingContextParams(
+            baseParams,
+            256U,
+            32U,
+            LlamaCppInterop.LLAMA_POOLING_TYPE_MEAN,
+            false,
+            nil,
+            nint(0x1234),
+            nint(0x5678),
+            0,
+            0,
+            false,
+            64U
+        )
+        Assert.Equal(32U, capped.n_batch)
+        Assert.Equal(32U, capped.n_seq_max)
+
         Assert.False(LlamaEmbeddingRunner.DetectMultiSequenceSupport(IntPtr.Zero, false, true))
     }
 
