@@ -449,17 +449,26 @@ IModelIdentityProvider {
         } else {
             opts.Pooling
         }
+        if opts.MaxSequencesPerBatch < 1 || opts.MaxSequencesPerBatch > EmbeddingOptions.MaxSequencesPerBatchLimit {
+            throw ArgumentOutOfRangeException(
+                "options",
+                opts.MaxSequencesPerBatch,
+                "MaxSequencesPerBatch must be between 1 and ${EmbeddingOptions.MaxSequencesPerBatchLimit}."
+            )
+        }
         let modelHash = GetModelHash(cancellationToken)
 
         let count = texts.Length
         let embeddings = [count][]float32
+        let rowTokens = [count]EmbeddingRowTokens
         var totalPromptTokens = 0
 
         for i in 0 ... count {
             cancellationToken.ThrowIfCancellationRequested()
             let text = texts[i] ?? ""
             var effectiveText = text
-            var tokenCount = CountTokens(text, opts.AddSpecialTokens, false)
+            let originalCount = CountTokens(text, opts.AddSpecialTokens, false)
+            var tokenCount = originalCount
             if contextWindowTokens > 0 && tokenCount > contextWindowTokens {
                 if !opts.TruncateToContext {
                     throw StateTooLargeException(
@@ -477,6 +486,7 @@ IModelIdentityProvider {
                 }
             }
             totalPromptTokens = totalPromptTokens + tokenCount
+            rowTokens[i] = EmbeddingRowTokens(originalCount, tokenCount)
             let vec = DeterministicLogitBackend.ComputeDeterministicEmbedding(effectiveText, dims, resolvedPooling)
             if opts.Normalize {
                 EmbeddingMath.L2NormalizeInPlace(vec)
@@ -489,6 +499,7 @@ IModelIdentityProvider {
         res.Dimensions = dims
         res.PromptTokens = totalPromptTokens
         res.Provenance = EmbeddingProvenance(ModelVersion, modelHash, resolvedPooling, opts.Normalize, dims)
+        res.RowTokens = rowTokens
         return res
     }
 

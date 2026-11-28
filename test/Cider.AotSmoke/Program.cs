@@ -248,6 +248,20 @@ if (embSync.Dimensions != 64 || embSync.Embeddings.Length != 3 || embAsync.Embed
 }
 Console.WriteLine($"embeddings.dims={embSync.Dimensions} pooling={embSync.Provenance.Pooling} norm={embNorm.ToString("F6", culture)} sim_rel={embSimRelated.ToString("F6", culture)} sim_unrel={embSimUnrelated.ToString("F6", culture)}");
 
+// Per-row token metadata (issue #50): ordered original/effective counts with truncation.
+var savedContextWindow = backend.ContextWindowTokens;
+backend.ContextWindowTokens = 4;
+var rowOpts = new EmbeddingOptions { TruncateToContext = true, MaxSequencesPerBatch = 4 };
+var rowRes = backend.Embed(["one two three four five six", "", "wxyz"], rowOpts);
+backend.ContextWindowTokens = savedContextWindow;
+var embRows = rowRes.RowTokens ?? throw new InvalidOperationException("RowTokens missing.");
+if (embRows.Length != 3 || !embRows[0].Truncated || embRows[0].EffectiveTokens != 4 || embRows[1].OriginalTokens != 0 ||
+    embRows[2].Truncated || embRows.Sum(r => r.EffectiveTokens) != rowRes.PromptTokens)
+{
+    throw new InvalidOperationException("Embedding per-row token smoke check failed.");
+}
+Console.WriteLine($"embeddings.row_tokens={string.Join(",", embRows.Select(r => $"{r.OriginalTokens}/{r.EffectiveTokens}"))}");
+
 // 2. Cider.Native: SelectiveLmHead + synthetic GGUF v3 parser
 float[] hidden = [1.0f, -0.5f, 2.0f, 0.25f];
 float[] normWeight = [1.0f, 1.0f, 1.0f, 1.0f];
@@ -352,6 +366,18 @@ if (!string.IsNullOrWhiteSpace(ggufPath))
 
     var nativeEmb = llamaBackend.Embed(["duplicate invoice charge refund", "gardening soil tomatoes"]);
     Console.WriteLine($"gguf_embeddings.dims={nativeEmb.Dimensions} pooling={nativeEmb.Provenance.Pooling} hash_len={nativeEmb.Provenance.ModelHash.Length}");
+    var packedEmb = llamaBackend.Embed(
+        ["duplicate invoice charge refund", "gardening soil tomatoes"],
+        new EmbeddingOptions { MaxSequencesPerBatch = 2 });
+    var packedRows = packedEmb.RowTokens ?? throw new InvalidOperationException("Native RowTokens missing.");
+    var packedMinCos = Math.Min(
+        EmbeddingMath.CosineSimilarity(nativeEmb.Embeddings[0], packedEmb.Embeddings[0]),
+        EmbeddingMath.CosineSimilarity(nativeEmb.Embeddings[1], packedEmb.Embeddings[1]));
+    if (packedRows.Length != 2 || packedRows.Sum(r => r.EffectiveTokens) != packedEmb.PromptTokens || packedMinCos < 0.995)
+    {
+        throw new InvalidOperationException("Native packed embedding smoke check failed.");
+    }
+    Console.WriteLine($"gguf_embeddings.packed_evaluations={packedEmb.NativeEvaluations} row_tokens={string.Join(",", packedRows.Select(r => $"{r.OriginalTokens}/{r.EffectiveTokens}"))}");
 }
 
 return 0;

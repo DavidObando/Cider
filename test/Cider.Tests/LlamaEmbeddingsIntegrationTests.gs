@@ -48,6 +48,22 @@ public class LlamaEmbeddingsIntegrationTests {
             return true
         }
 
+        // Models for the multi-sequence checks: CIDER_TEST_MODEL (typically a causal decoder such as Qwen3) and
+        // the optional CIDER_TEST_EMBEDDING_MODEL (typically a non-causal embedding model such as EmbeddingGemma).
+        private func ResolveMultiSequenceModelPaths()[]string {
+            if !LlamaCppInterop.IsAvailable() {
+                return []string{}
+            }
+            let paths = System.Collections.Generic.List[string]()
+            for name in[]string{"CIDER_TEST_MODEL", "CIDER_TEST_EMBEDDING_MODEL"} {
+                let p = Environment.GetEnvironmentVariable(name)
+                if let path = p && path.Length > 0 && File.Exists(path) && !paths.Contains(path) {
+                    paths.Add(path)
+                }
+            }
+            return paths.ToArray()
+        }
+
         private func AssertAllFinite(vec[]float32) {
             for v in vec {
                 Assert.True(Single.IsFinite(v), "Expected finite float32 embedding value, got $v")
@@ -431,5 +447,169 @@ public class LlamaEmbeddingsIntegrationTests {
         backend.Dispose()
 
         Assert.Throws[ObjectDisposedException](() -> backend.Embed([]string{"after dispose"}))
+    }
+
+    // Issue #50: one request with MaxSequencesPerBatch > 1 returns ordered per-row token metadata, evaluates
+    // several rows per native call, and stays numerically close to the one-row-per-call path.
+    @Fact
+    public async func LlamaEmbedder_MultiSequenceBatch_MatchesSingleRowPathWithPerRowTokens() {
+        let modelPaths = ResolveMultiSequenceModelPaths()
+        if modelPaths.Length == 0 {
+            output.WriteLine("Skipping multi-sequence embeddings test: no CIDER_TEST_MODEL/CIDER_TEST_EMBEDDING_MODEL.")
+            return
+        }
+        for modelPath in modelPaths {
+            await CheckMultiSequenceParity(modelPath)
+        }
+    }
+
+    private async func CheckMultiSequenceParity(modelPath string) {
+        using let embedder = LlamaEmbedder(
+            modelPath,
+            nGpuLayers: 0,
+            nCtx: 256U,
+            nBatch: 256U,
+            device: LlamaDeviceOptions.ExplicitCpu(),
+            explicitConfiguration: true
+        )
+        let prefix = "task: search result | query: "
+        let longText = prefix + String.Join(" ", Enumerable.Repeat("duplicate invoice refund escalation", 120))
+        let texts = []string{
+            prefix + "Customer was charged twice on invoice #912 and asked for a refund.",
+            "",
+            longText,
+            prefix + "Plant tomato seedlings after the last spring frost.",
+            prefix + "Jupiter is the largest planet in the solar system.",
+            prefix + "Refund the duplicate card charge on my monthly invoice.",
+            prefix + "Reset the router and update its firmware before calling support.",
+            prefix + "The quarterly report shows revenue growth in the northern region."
+        }
+
+        let maxTokens = embedder.ContextWindowTokens
+        let pooling = []EmbeddingPooling{EmbeddingPooling.Mean, EmbeddingPooling.Last}
+        for mode in pooling {
+            let single = EmbeddingOptions()
+            single.Pooling = mode
+            single.TruncateToContext = true
+            let packed = single.Clone()
+            packed.MaxSequencesPerBatch = 8
+
+            let a = embedder.Embed(texts, single)
+            let b = embedder.Embed(texts, packed)
+            let c = await embedder.EmbedAsync(texts, packed)
+            Assert.Equal(a.Provenance, b.Provenance)
+            Assert.Equal(b.Provenance, c.Provenance)
+            Assert.Equal(a.PromptTokens, b.PromptTokens)
+
+            guard let rowsA = a.RowTokens else {
+                throw Xunit.Sdk.XunitException("RowTokens missing for the single-row path")
+            }
+            guard let rowsB = b.RowTokens else {
+                throw Xunit.Sdk.XunitException("RowTokens missing for the packed path")
+            }
+            Assert.Equal(texts.Length, rowsB.Length)
+            var effectiveSum = 0
+            for i in 0 ... texts.Length {
+                Assert.Equal(rowsA[i], rowsB[i])
+                Assert.Equal(embedder.CountTokens(texts[i], packed.AddSpecialTokens, false), rowsB[i].OriginalTokens)
+                Assert.Equal(Math.Min(rowsB[i].OriginalTokens, maxTokens), rowsB[i].EffectiveTokens)
+                Assert.Equal(i == 2, rowsB[i].Truncated)
+                effectiveSum = effectiveSum + rowsB[i].EffectiveTokens
+            }
+            Assert.Equal(effectiveSum, b.PromptTokens)
+
+            // Rows are isolated: replacing the other rows in the packed call leaves this row's vector unchanged.
+            let withNeighborsA = embedder.Embed([]string{texts[0], texts[3], texts[4]}, packed)
+            let withNeighborsB = embedder.Embed(
+                []string{
+                    "unrelated filler words about weather",
+                    texts[3],
+                    "a different neighbor with more words in it"
+                },
+                packed
+            )
+            let isolation = EmbeddingMath.CosineSimilarity(withNeighborsA.Embeddings[1], withNeighborsB.Embeddings[1])
+            Assert.True(isolation > 0.99999, "Packed row changed with its neighbors: cos=$isolation")
+
+            var minCos = 1.0
+            for i in 0 ... texts.Length {
+                if rowsB[i].EffectiveTokens == 0 {
+                    Assert.All(b.Embeddings[i], v -> Assert.Equal(0.0f, v))
+                    continue
+                }
+                AssertAllFinite(b.Embeddings[i])
+                minCos = Math.Min(minCos, EmbeddingMath.CosineSimilarity(a.Embeddings[i], b.Embeddings[i]))
+                Assert.True(EmbeddingMath.CosineSimilarity(b.Embeddings[i], c.Embeddings[i]) > 0.99999)
+            }
+            output.WriteLine(
+                "${Path.GetFileName(modelPath)} pooling=${b.Provenance.Pooling} multiSeq=${embedder.SupportsMultiSequenceEvaluation} evaluations single=${a.NativeEvaluations} packed=${b.NativeEvaluations} min cos(single, packed)=$minCos"
+            )
+            // Packing changes matrix shapes, so CPU kernels may pick different paths and accumulate in a different
+            // order; vectors agree within a numerical tolerance, not bit for bit. Observed minimums on CPU: 0.99901
+            // (Q4_K_M Qwen3-0.6B, last-token pooling), 0.99971 (same model, mean), 0.999993 (BF16 EmbeddingGemma).
+            // 0.995 leaves margin for other quantizations while still failing on swapped or leaked rows.
+            Assert.True(minCos > 0.995, "Packed vs single-row embeddings drifted: min cos=$minCos")
+            var nonEmpty = 0
+            for row in rowsA {
+                if row.EffectiveTokens > 0 {
+                    nonEmpty = nonEmpty + 1
+                }
+            }
+            Assert.Equal(nonEmpty, a.NativeEvaluations)
+            if embedder.SupportsMultiSequenceEvaluation {
+                Assert.True(b.NativeEvaluations < a.NativeEvaluations)
+            }
+        }
+
+        // Order is preserved: reversing the input reverses the output rows and their token metadata.
+        let opts = EmbeddingOptions()
+        opts.TruncateToContext = true
+        opts.MaxSequencesPerBatch = 8
+        let forward = embedder.Embed(texts, opts)
+        let reversedTexts = texts.Reverse().ToArray()
+        let backward = embedder.Embed(reversedTexts, opts)
+        for i in 0 ... texts.Length {
+            let j = texts.Length - 1 - i
+            Assert.Equal(forward.RowTokens!![i], backward.RowTokens!![j])
+            if forward.RowTokens!![i].EffectiveTokens > 0 {
+                let cos = EmbeddingMath.CosineSimilarity(forward.Embeddings[i], backward.Embeddings[j])
+                Assert.True(cos > 0.995, "Row $i changed when reordered: cos=$cos")
+            }
+        }
+
+        // Strict mode still rejects an over-long row before any evaluation, and the embedder recovers.
+        let strict = EmbeddingOptions()
+        strict.MaxSequencesPerBatch = 8
+        Assert.Throws[StateTooLargeException](() -> embedder.Embed(texts, strict))
+
+        // A cancelled request publishes nothing and the next packed request still succeeds.
+        using let cts = CancellationTokenSource()
+        cts.Cancel()
+        await Assert.ThrowsAnyAsync[OperationCanceledException](() -> embedder.EmbedAsync(texts, opts, cts.Token))
+        let after = embedder.Embed(texts, opts)
+        for i in 0 ... texts.Length {
+            if forward.RowTokens!![i].EffectiveTokens > 0 {
+                Assert.True(EmbeddingMath.CosineSimilarity(forward.Embeddings[i], after.Embeddings[i]) > 0.99999)
+            }
+        }
+
+        // Concurrent packed requests on one embedder serialize safely and return the same vectors.
+        let tasks = [4]Task[EmbeddingBatchResult]
+        for t in 0 ... tasks.Length {
+            tasks[t] = Task.Run(() -> embedder.Embed(texts, opts))
+        }
+        let results = await Task.WhenAll(tasks)
+        for r in results {
+            for i in 0 ... texts.Length {
+                Assert.Equal(forward.RowTokens!![i], r.RowTokens!![i])
+                if forward.RowTokens!![i].EffectiveTokens > 0 {
+                    Assert.True(EmbeddingMath.CosineSimilarity(forward.Embeddings[i], r.Embeddings[i]) > 0.99999)
+                }
+            }
+        }
+
+        let rejected = EmbeddingOptions()
+        rejected.MaxSequencesPerBatch = EmbeddingOptions.MaxSequencesPerBatchLimit + 1
+        Assert.Throws[ArgumentOutOfRangeException](() -> embedder.Embed(texts, rejected))
     }
 }

@@ -1228,6 +1228,9 @@ public shared class LlamaCppInterop {
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_n_ubatch(ctx nint) uint32;
 
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_n_seq_max(ctx nint) uint32;
+
     // Reads the output embedding dimension of a loaded llama_model (preferring llama_model_n_embd_out
     // for deepstack/projected models and falling back to llama_model_n_embd).
     public func ReadModelEmbeddingDimensions(model nint) int32 {

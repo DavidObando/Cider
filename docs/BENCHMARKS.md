@@ -211,3 +211,65 @@ Unlike [`PromptPlannerAndSecurityTests.gs`](../test/Cider.Tests/PromptPlannerAnd
 - **State fencing and control-token escaping are syntactic defenses, not semantic injection immunity.** Even when `<|im_end|>` is escaped to `\u003c|im_end|>` and untrusted text is wrapped inside `<state-<nonce>>`, small stock models (`270M`–`1B`) still follow override text inside the data **62.5%–79.2% of the time** (and `80%–100%` on direct overrides and fake `Question to score now:` blocks on `0.6B`/`1B`).
 - **`MinLabelMass` does not catch semantic hijacking.** Across all 144 adversarial evaluations above, the label-mass guard triggered **0 times** (`Mean LabelMass = 0.98–1.00`), because a hijacked model still outputs a valid, high-probability option letter (`"A"`, `"B"`, `"C"`, `"D"`). `MinLabelMass` catches broken chat templates and out-of-distribution refusal tokens, not adversarial steering toward a valid wrong label.
 - **Architectural guidance:** When integrating Cider into an agent loop (such as Oats) that processes untrusted external content (web pages, emails, tool outputs, user tickets), treat small-model System One outputs as **advisory routing signals**, never as an authorization or safety boundary. Enforce destructive-action approvals, access controls, and policy checks deterministically in host code, or pair with injection-hardened larger models and verify behavior on this suite before deployment.
+
+---
+
+## 6. Multi-Sequence Embedding Batches (Issue #50, [ADR-0019](adr/0019-multi-sequence-embedding-batches-and-per-row-tokens.md))
+
+This compares five ways to embed the same request of 32 short texts on one `LlamaEmbedder` (`n_ctx = n_batch = 2048`):
+
+- **per-row calls**: 32 separate `Embed` calls with one text each (how a caller had to work to get exact per-row truncation metadata before `RowTokens`).
+- **1 seq/eval**: one `Embed` call with the default `MaxSequencesPerBatch = 1` (one native call per row).
+- **4, 8, 16 seq/eval**: one `Embed` call with `MaxSequencesPerBatch` set to 4, 8 or 16.
+
+The texts are 8 support, operations and reporting subjects combined with 8 detail clauses, each prefixed with `task: search result | query: ` (29–44 tokens per row). Each mode is warmed up once, then every round runs all modes in a rotating order, and the table reports the median. "Min cos" is the lowest cosine similarity between a mode's vector and the per-row vector for the same text.
+
+Measured on the issue #50 branch (base `86f9679`), Ubuntu 26.04.1 LTS, Intel Core i7-13800H, NVIDIA GeForce RTX 4060 Laptop GPU (`Vulkan1`), shared host with a load average of 4–7 during the runs. CPU runs use 8 threads.
+
+```sh
+dotnet run --project bench/Cider.Bench/Cider.Bench.gsproj -c Release --no-build -- --embedding-batch <model.gguf> --llama-backend vulkan --llama-device Vulkan1 --gpu-layers -1 --embedding-rows 32 --embedding-rounds 15
+dotnet run --project bench/Cider.Bench/Cider.Bench.gsproj -c Release --no-build -- --embedding-batch <model.gguf> --llama-backend cpu --gpu-layers 0 --threads 8 --embedding-rows 32 --embedding-rounds 9
+```
+
+### 6.1 EmbeddingGemma-2 (`BF16`, 768 dimensions, non-causal encoder path)
+
+| Device | Mode | Native evals | Median ms/request | Rows/s | Speed vs per-row calls | Min cos vs per-row |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Vulkan (run 1, 15 rounds) | per-row calls | 32 | 233.1 | 137.3 | 1.00× | 1.000000 |
+| | 1 seq/eval | 32 | 229.3 | 139.5 | 1.02× | 1.000000 |
+| | 4 seq/eval | 8 | 95.1 | 336.5 | 2.45× | 0.999995 |
+| | 8 seq/eval | 4 | 63.8 | 501.3 | 3.65× | 0.999994 |
+| | 16 seq/eval | 2 | 53.7 | 595.5 | 4.34× | 0.999993 |
+| Vulkan (run 2, 15 rounds) | per-row calls | 32 | 219.0 | 146.1 | 1.00× | 1.000000 |
+| | 1 seq/eval | 32 | 212.7 | 150.5 | 1.03× | 1.000000 |
+| | 4 seq/eval | 8 | 92.5 | 346.1 | 2.37× | 0.999995 |
+| | 8 seq/eval | 4 | 61.4 | 521.5 | 3.57× | 0.999994 |
+| | 16 seq/eval | 2 | 48.8 | 655.1 | 4.48× | 0.999993 |
+| CPU (9 rounds) | per-row calls | 32 | 2655.8 | 12.0 | 1.00× | 1.000000 |
+| | 1 seq/eval | 32 | 2599.2 | 12.3 | 1.02× | 1.000000 |
+| | 4 seq/eval | 8 | 2404.8 | 13.3 | 1.10× | 0.999994 |
+| | 8 seq/eval | 4 | 2163.5 | 14.8 | 1.23× | 0.999993 |
+| | 16 seq/eval | 2 | 2201.2 | 14.5 | 1.21× | 0.999994 |
+
+### 6.2 Qwen3 0.6B (`Q4_K_M`, 1024 dimensions, causal decoder path, mean pooling)
+
+| Device | Mode | Native evals | Median ms/request | Rows/s | Speed vs per-row calls | Min cos vs per-row |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Vulkan (15 rounds) | per-row calls | 32 | 1110.4 | 28.8 | 1.00× | 1.000000 |
+| | 1 seq/eval | 32 | 905.3 | 35.3 | 1.23× | 1.000000 |
+| | 4 seq/eval | 8 | 318.0 | 100.6 | 3.49× | 0.999996 |
+| | 8 seq/eval | 4 | 199.0 | 160.8 | 5.58× | 0.999996 |
+| | 16 seq/eval | 2 | 152.3 | 210.1 | 7.29× | 0.999996 |
+| CPU (9 rounds) | per-row calls | 32 | 4087.4 | 7.8 | 1.00× | 1.000000 |
+| | 1 seq/eval | 32 | 3812.8 | 8.4 | 1.07× | 1.000000 |
+| | 4 seq/eval | 8 | 3581.0 | 8.9 | 1.14× | 0.999773 |
+| | 8 seq/eval | 4 | 3463.5 | 9.2 | 1.18× | 0.999773 |
+| | 16 seq/eval | 2 | 3311.7 | 9.7 | 1.23× | 0.999788 |
+
+### 6.3 Takeaways
+
+- **GPU: large win.** On Vulkan, packing 8–16 short rows per native call made the request 3.6–7.3× faster than per-row calls. Small single-row batches leave the GPU mostly idle, and packing fills it.
+- **CPU: small win.** On CPU the work is already compute-bound, so packing saved only 10–23%. The 8 and 16 settings were within noise of each other on EmbeddingGemma.
+- **One call with `MaxSequencesPerBatch = 1` gains little** (2–3% for EmbeddingGemma, 7% for Qwen3 on CPU and 23% for Qwen3 on Vulkan) over per-row calls. The gain comes from packing, not from fewer managed calls.
+- **Vectors are close, not identical.** Packed vectors stayed within cosine 0.99977 of the per-row vectors in these runs (0.99901 in the model-gated test with last-token pooling on `Q4_K_M`). Different batch shapes can use different kernels, so do not expect bit-identical vectors across packing settings, devices, quantizations or llama.cpp builds.
+- **Not measured:** long rows (hundreds of tokens) fill the per-call token budget sooner, so fewer rows share a call and the gain should be smaller; Metal, CUDA and Windows were not measured.

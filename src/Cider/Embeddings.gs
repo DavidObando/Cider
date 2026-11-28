@@ -27,6 +27,16 @@ public class EmbeddingOptions {
     public var TruncateToContext bool = false
     // Whether to add model special tokens (e.g. BOS/CLS/SEP) during tokenization (default true).
     public var AddSpecialTokens bool = true
+    // Maximum number of independent inputs a backend may evaluate together in one native call (default 1:
+    // every input is evaluated alone). Values above 1 opt into isolated multi-sequence evaluation where the
+    // backend supports it; other backends and models evaluate inputs one at a time. Must be between 1 and
+    // MaxSequencesPerBatchLimit.
+    public var MaxSequencesPerBatch int32 = 1
+
+    shared {
+        // Upper bound accepted for MaxSequencesPerBatch.
+        public const MaxSequencesPerBatchLimit int32 = 64
+    }
 
     public func Clone() EmbeddingOptions {
         let copy = EmbeddingOptions()
@@ -34,8 +44,17 @@ public class EmbeddingOptions {
         copy.Normalize = Normalize
         copy.TruncateToContext = TruncateToContext
         copy.AddSpecialTokens = AddSpecialTokens
+        copy.MaxSequencesPerBatch = MaxSequencesPerBatch
         return copy
     }
+}
+
+// Token accounting for one embedded input. OriginalTokens is the length of the literal tokenization of the
+// complete input string (including any prefix the caller prepended) with the request's special-token
+// settings. EffectiveTokens is the number of those tokens actually evaluated, which is smaller only when
+// TruncateToContext shortened the input.
+public data class EmbeddingRowTokens(OriginalTokens int32, EffectiveTokens int32) {
+    public prop Truncated bool -> EffectiveTokens < OriginalTokens
 }
 
 // Lightweight vector provenance returned alongside every embedding batch (ADR-0007) so callers
@@ -52,8 +71,16 @@ public data class EmbeddingProvenance(
 public class EmbeddingBatchResult {
     public var Embeddings[][]float32 = [][]float32{}
     public var Dimensions int32 = 0
+    // Total effective (evaluated) tokens across all rows.
     public var PromptTokens int32 = 0
     public var Provenance EmbeddingProvenance = EmbeddingProvenance("", "", EmbeddingPooling.Mean, true, 0)
+    // Per-row token accounting in the same order as Embeddings, or nil when the backend does not report it.
+    // A nil value means unknown; it never means "not truncated".
+    public var RowTokens[]?EmbeddingRowTokens = nil
+    // Number of native model evaluations (for example llama_decode or llama_encode calls) that produced
+    // this batch, or 0 when the backend does not report it. Rows divided by this value gives the effective
+    // rows per native evaluation.
+    public var NativeEvaluations int32 = 0
 }
 
 // Vector math and wire-format helpers for embeddings (zero allocations where possible, NativeAOT-safe).

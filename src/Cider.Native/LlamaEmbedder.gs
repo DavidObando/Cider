@@ -3,6 +3,7 @@ package Cider.Native
 import Cider
 import System
 import System.Buffers.Binary
+import System.Collections.Generic
 import System.Globalization
 import System.IO
 import System.Runtime.InteropServices
@@ -659,6 +660,11 @@ internal class LlamaEmbeddingRunner {
     private var isNonCausalAttention bool = false
     private var runnerDisposed int32 = 0
     private var nativeAbortCount int32 = 0
+    private var supportsMultiSequence bool
+    private var desiredSeqCapacity uint32 = 1U
+    private var lastCreatedSeqCapacity uint32 = 1U
+    private var contextSeqCapacity int32 = 1
+    private var requestEvaluations int32 = 0
 
     public init(
         modelPtr nint,
@@ -708,6 +714,7 @@ internal class LlamaEmbeddingRunner {
         hasDecoder = LlamaCppInterop.llama_model_has_decoder(modelPtr) != uint8(0)
         isEncoderOnly = hasEncoder && !hasDecoder
         isNonCausalAttention = isEncoderOnly
+        supportsMultiSequence = LlamaEmbeddingRunner.DetectMultiSequenceSupport(modelPtr, hasEncoder, hasDecoder)
         actualCtx = int32(Math.Min(requestedContextSize, uint32(Int32.MaxValue)))
         actualBatch = int32(Math.Min(requestedBatchSize, uint32(Int32.MaxValue)))
         actualUbatch = actualBatch
@@ -724,6 +731,8 @@ internal class LlamaEmbeddingRunner {
     public prop ContextWindowTokens int32 -> actualCtx
     public prop AbortFlagPtr nint -> abortControl.AbortFlagPtr
     public prop NativeAbortCount int32 -> Volatile.Read(in nativeAbortCount)
+    public prop SupportsMultiSequence bool -> Volatile.Read(in supportsMultiSequence)
+    public prop ContextSequenceCapacity int32 -> Volatile.Read(in contextSeqCapacity)
 
     public prop ModelHash string {
         get -> fileHasher.GetOrComputeHash(CancellationToken.None)
@@ -751,6 +760,7 @@ internal class LlamaEmbeddingRunner {
         }
 
         let opts = options ?? EmbeddingOptions()
+        LlamaEmbeddingRunner.ValidateMaxSequencesPerBatch(opts)
         // Resolve the bound GGUF SHA-256 digest BEFORE acquiring embedSemaphore so multi-GB
         // hashing honors cancellationToken/timeouts and never blocks disposal or sibling calls.
         let modelHash = fileHasher.GetOrComputeHash(cancellationToken)
@@ -779,6 +789,7 @@ internal class LlamaEmbeddingRunner {
         }
 
         let opts = options ?? EmbeddingOptions()
+        LlamaEmbeddingRunner.ValidateMaxSequencesPerBatch(opts)
         let modelHash = await fileHasher.GetOrComputeHashAsync(cancellationToken).ConfigureAwait(false)
         let tokenized = TokenizeAllInputs(texts, opts, cancellationToken)
 
@@ -911,6 +922,17 @@ internal class LlamaEmbeddingRunner {
         } catch (EntryPointNotFoundException) { }
         actualBatch = int32(Math.Min(nBatch, uint32(Int32.MaxValue)))
         actualUbatch = int32(Math.Min(nUbatch, uint32(Int32.MaxValue)))
+        var seqMax = lastCreatedSeqCapacity
+        try {
+            let ns = LlamaCppInterop.llama_n_seq_max(ctx)
+            if ns > 0U {
+                seqMax = ns
+            }
+        } catch (EntryPointNotFoundException) { }
+        Volatile.Write(
+            ref contextSeqCapacity,
+            int32(Math.Min(seqMax, uint32(EmbeddingOptions.MaxSequencesPerBatchLimit)))
+        )
     }
 
     private func EnsureContextForPooling(requested EmbeddingPooling) EmbeddingPooling {
@@ -941,7 +963,7 @@ internal class LlamaEmbeddingRunner {
             target = requested
         }
 
-        if embedCtxPtr != IntPtr.Zero {
+        if embedCtxPtr != IntPtr.Zero && contextSeqCapacity >= int32(desiredSeqCapacity) {
             if let cur = activePooling && cur == target {
                 return target
             }
@@ -961,6 +983,11 @@ internal class LlamaEmbeddingRunner {
     private func CreateEmbeddingContextNative(nativePoolingType int32) nint {
         EnsureNotDisposed()
         let baseParams = LlamaCppInterop.llama_context_default_params()
+        var seqCapacity = if supportsMultiSequence {
+            desiredSeqCapacity
+        } else {
+            1U
+        }
         var cParams = LlamaEmbeddingRunner.BuildEmbeddingContextParams(
             baseParams,
             requestedContextSize,
@@ -972,9 +999,33 @@ internal class LlamaEmbeddingRunner {
             abortControl.AbortFlagPtr,
             threads,
             threadsBatch,
-            isNonCausalAttention
+            isNonCausalAttention,
+            seqCapacity
         )
-        let ctx = LlamaCppInterop.llama_init_from_model(modelPtr, cParams)
+        var ctx = LlamaCppInterop.llama_init_from_model(modelPtr, cParams)
+        if ctx == IntPtr.Zero && seqCapacity > 1U {
+            // Safe fallback: when llama.cpp cannot create a multi-sequence context for this model or backend,
+            // disable multi-sequence evaluation for this runner and evaluate inputs one at a time.
+            Volatile.Write(ref supportsMultiSequence, false)
+            desiredSeqCapacity = 1U
+            seqCapacity = 1U
+            cParams = LlamaEmbeddingRunner.BuildEmbeddingContextParams(
+                baseParams,
+                requestedContextSize,
+                requestedBatchSize,
+                nativePoolingType,
+                isEncoderOnly,
+                placement,
+                abortCallbackPtr,
+                abortControl.AbortFlagPtr,
+                threads,
+                threadsBatch,
+                isNonCausalAttention,
+                seqCapacity
+            )
+            ctx = LlamaCppInterop.llama_init_from_model(modelPtr, cParams)
+        }
+        lastCreatedSeqCapacity = seqCapacity
         if ctx == IntPtr.Zero {
             throw InvalidOperationException(
                 "llama_init_from_model failed while creating dedicated embedding context (pooling_type=$nativePoolingType, n_ctx=${cParams.n_ctx})."
@@ -1024,6 +1075,21 @@ internal class LlamaEmbeddingRunner {
         EnsureNotDisposed()
         cancellationToken.ThrowIfCancellationRequested()
 
+        let count = tokenized.Length
+        var nonEmptyRows = 0
+        for i in 0 ... count {
+            if tokenized[i].Length > 0 {
+                nonEmptyRows = nonEmptyRows + 1
+            }
+        }
+        let requestedSeqs = opts.MaxSequencesPerBatch
+        if supportsMultiSequence &&
+            requestedSeqs > 1 &&
+            nonEmptyRows > 1 &&
+            uint32(requestedSeqs) > desiredSeqCapacity {
+            desiredSeqCapacity = uint32(requestedSeqs)
+        }
+
         let resolvedPooling = EnsureContextForPooling(opts.Pooling)
         let ctxPtr = embedCtxPtr
         let memPtr = embedMemPtr
@@ -1035,8 +1101,9 @@ internal class LlamaEmbeddingRunner {
             actualUbatch
         )
 
-        let count = tokenized.Length
         let effectiveTokens = [count][]int32
+        let rowTokens = [count]EmbeddingRowTokens
+        let effectiveLengths = [count]int32
         for i in 0 ... count {
             let toks = tokenized[i]
             if toks.Length > maxSeqTokens {
@@ -1055,43 +1122,84 @@ internal class LlamaEmbeddingRunner {
             } else {
                 effectiveTokens[i] = toks
             }
+            effectiveLengths[i] = effectiveTokens[i].Length
+            rowTokens[i] = EmbeddingRowTokens(toks.Length, effectiveTokens[i].Length)
         }
+
+        // Independent rows are packed into one native call only when the whole packed batch fits in a single
+        // micro-batch, so every sequence is pooled from one graph evaluation with its own attention mask.
+        let seqsPerEvaluation = if Volatile.Read(in supportsMultiSequence) {
+            Math.Max(1, Math.Min(requestedSeqs, contextSeqCapacity))
+        } else {
+            1
+        }
+        let packBudget = Math.Max(1, Math.Min(actualCtx, Math.Min(actualBatch, actualUbatch)))
+        let groups = LlamaEmbeddingRunner.PlanSequenceGroups(effectiveLengths, seqsPerEvaluation, packBudget)
 
         let (_, reg) = abortControl.BeginRequest(
             cancellationToken,
             () -> Volatile.Read(in runnerDisposed) != 0 || isDisposing()
         )
         var needsCleanup = false
+        requestEvaluations = 0
         try {
             let embeddings = [count][]float32
             let chunkScratch = [dimensions]float32
             var totalPromptTokens = 0
 
             for i in 0 ... count {
-                cancellationToken.ThrowIfCancellationRequested()
-                let toks = effectiveTokens[i]
-                totalPromptTokens = totalPromptTokens + toks.Length
-
-                if toks.Length == 0 {
+                totalPromptTokens = totalPromptTokens + effectiveLengths[i]
+                if effectiveLengths[i] == 0 {
                     embeddings[i] = [dimensions]float32
-                    continue
                 }
+            }
 
+            for group in groups {
+                cancellationToken.ThrowIfCancellationRequested()
                 needsCleanup = true
                 if memPtr != IntPtr.Zero {
                     LlamaCppInterop.llama_memory_clear(memPtr, true)
                 }
 
-                let vec = if !allowChunking || toks.Length <= maxChunk {
-                    EvaluateSingleBatch(ctxPtr, toks, cancellationToken)
-                } else {
-                    EvaluateChunkedDecoder(ctxPtr, toks, maxChunk, resolvedPooling, chunkScratch, cancellationToken)
+                if group.Length == 1 {
+                    let row = group[0]
+                    let toks = effectiveTokens[row]
+                    embeddings[row] = if !allowChunking || toks.Length <= maxChunk {
+                        EvaluateSingleBatch(ctxPtr, toks, cancellationToken)
+                    } else {
+                        EvaluateChunkedDecoder(ctxPtr, toks, maxChunk, resolvedPooling, chunkScratch, cancellationToken)
+                    }
+                } else if !Volatile.Read(in supportsMultiSequence) ||
+                    !EvaluatePackedSequences(ctxPtr, group, effectiveTokens, embeddings, cancellationToken) {
+                    // Safe fallback: the backend rejected the multi-sequence batch (now or earlier in this request),
+                    // so stop packing for this runner and evaluate this group's rows one at a time.
+                    Volatile.Write(ref supportsMultiSequence, false)
+                    for row in group {
+                        cancellationToken.ThrowIfCancellationRequested()
+                        if memPtr != IntPtr.Zero {
+                            LlamaCppInterop.llama_memory_clear(memPtr, true)
+                        }
+                        let toks = effectiveTokens[row]
+                        embeddings[row] = if !allowChunking || toks.Length <= maxChunk {
+                            EvaluateSingleBatch(ctxPtr, toks, cancellationToken)
+                        } else {
+                            EvaluateChunkedDecoder(
+                                ctxPtr,
+                                toks,
+                                maxChunk,
+                                resolvedPooling,
+                                chunkScratch,
+                                cancellationToken
+                            )
+                        }
+                    }
                 }
 
                 if opts.Normalize {
-                    EmbeddingMath.L2NormalizeInPlace(vec)
+                    for row in group {
+                        EmbeddingMath.L2NormalizeInPlace(embeddings[row])
+                    }
                 }
-                embeddings[i] = vec
             }
 
             if memPtr != IntPtr.Zero {
@@ -1104,6 +1212,8 @@ internal class LlamaEmbeddingRunner {
             res.Dimensions = dimensions
             res.PromptTokens = totalPromptTokens
             res.Provenance = EmbeddingProvenance(modelId, modelHash, resolvedPooling, opts.Normalize, dimensions)
+            res.RowTokens = rowTokens
+            res.NativeEvaluations = requestEvaluations
             return res
         } finally {
             abortControl.EndRequest(reg)
@@ -1119,6 +1229,70 @@ internal class LlamaEmbeddingRunner {
                 abortControl.ResetAbortFlag()
             }
         }
+    }
+
+    // Evaluates several independent sequences in one native call. Each row gets its own sequence id and
+    // positions starting at 0, so the attention mask keeps rows isolated, and its pooled embedding is read
+    // back by sequence id. The caller guarantees the packed batch fits in one micro-batch. Returns false,
+    // without writing any embeddings, when the backend rejects the batch for a reason other than an abort or
+    // does not expose a pooled embedding for every sequence.
+    private func EvaluatePackedSequences(
+        ctxPtr nint,
+        rows[]int32,
+        tokens[][]int32,
+        embeddings[][]float32,
+        cancellationToken CancellationToken
+    ) bool {
+        var totalTokens = 0
+        for row in rows {
+            totalTokens = totalTokens + tokens[row].Length
+        }
+
+        var nativeBatch = LlamaCppInterop.llama_batch_init(totalTokens, 0, 1)
+        try {
+            nativeBatch.n_tokens = totalTokens
+            var k = 0
+            for s in 0 ... rows.Length {
+                let toks = tokens[rows[s]]
+                for p in 0 ... toks.Length {
+                    Marshal.WriteInt32(nativeBatch.token, k * 4, toks[p])
+                    Marshal.WriteInt32(nativeBatch.pos, k * 4, p)
+                    Marshal.WriteInt32(nativeBatch.n_seq_id, k * 4, 1)
+                    let seqSlotPtr = Marshal.ReadIntPtr(nativeBatch.seq_id, k * IntPtr.Size)
+                    Marshal.WriteInt32(seqSlotPtr, 0, s)
+                    Marshal.WriteByte(nativeBatch.logits, k, uint8(1))
+                    k = k + 1
+                }
+            }
+
+            let status = if isEncoderOnly {
+                LlamaCppInterop.llama_encode(ctxPtr, nativeBatch)
+            } else {
+                LlamaCppInterop.llama_decode(ctxPtr, nativeBatch)
+            }
+            requestEvaluations = requestEvaluations + 1
+            if status != 0 && !cancellationToken.IsCancellationRequested && abortControl.ReadAbortFlag() == 0 {
+                return false
+            }
+            CheckNativeStatus(status, 0, cancellationToken)
+        } finally {
+            LlamaCppInterop.llama_batch_free(nativeBatch)
+        }
+
+        let packed = [rows.Length][]float32
+        for s in 0 ... rows.Length {
+            let embPtr = LlamaCppInterop.llama_get_embeddings_seq(ctxPtr, s)
+            if embPtr == IntPtr.Zero {
+                return false
+            }
+            let vec = [dimensions]float32
+            Marshal.Copy(embPtr, vec, 0, dimensions)
+            packed[s] = vec
+        }
+        for s in 0 ... rows.Length {
+            embeddings[rows[s]] = packed[s]
+        }
+        return true
     }
 
     private func EvaluateSingleBatch(ctxPtr nint, tokens[]int32, cancellationToken CancellationToken)[]float32 {
@@ -1140,6 +1314,7 @@ internal class LlamaEmbeddingRunner {
             } else {
                 LlamaCppInterop.llama_decode(ctxPtr, nativeBatch)
             }
+            requestEvaluations = requestEvaluations + 1
             CheckNativeStatus(status, 0, cancellationToken)
         } finally {
             LlamaCppInterop.llama_batch_free(nativeBatch)
@@ -1190,6 +1365,7 @@ internal class LlamaEmbeddingRunner {
                 }
 
                 let status = LlamaCppInterop.llama_decode(ctxPtr, nativeBatch)
+                requestEvaluations = requestEvaluations + 1
                 CheckNativeStatus(status, offset, cancellationToken)
             } finally {
                 LlamaCppInterop.llama_batch_free(nativeBatch)
@@ -1278,6 +1454,71 @@ internal class LlamaEmbeddingRunner {
             return nil
         }
 
+        // Multi-sequence evaluation is used only for models whose memory is a plain attention KV cache or no
+        // memory at all. Recurrent and hybrid models keep per-sequence state slots, and encoder-decoder models
+        // are not supported for embeddings, so they always evaluate one input at a time.
+        internal func DetectMultiSequenceSupport(modelPtr nint, hasEncoder bool, hasDecoder bool) bool {
+            if modelPtr == IntPtr.Zero || (hasEncoder && hasDecoder) {
+                return false
+            }
+            try {
+                if LlamaCppInterop.llama_model_is_recurrent(modelPtr) != uint8(0) ||
+                    LlamaCppInterop.llama_model_is_hybrid(modelPtr) != uint8(0) {
+                    return false
+                }
+            } catch (EntryPointNotFoundException) {
+                return false
+            }
+            return true
+        }
+
+        internal func ValidateMaxSequencesPerBatch(opts EmbeddingOptions) {
+            let value = opts.MaxSequencesPerBatch
+            if value < 1 || value > EmbeddingOptions.MaxSequencesPerBatchLimit {
+                throw ArgumentOutOfRangeException(
+                    "options",
+                    value,
+                    "MaxSequencesPerBatch must be between 1 and ${EmbeddingOptions.MaxSequencesPerBatchLimit}."
+                )
+            }
+        }
+
+        // Groups non-empty rows, in input order, into native evaluations of at most maxSequences rows whose
+        // combined length fits tokenBudget. Rows longer than tokenBudget, and every row when maxSequences is 1,
+        // form single-row groups. Empty rows are not evaluated and appear in no group.
+        internal func PlanSequenceGroups(lengths[]int32, maxSequences int32, tokenBudget int32)[][]int32 {
+            let groups = List[[]int32]()
+            let current = List[int32]()
+            var currentTokens = 0
+            let seqLimit = Math.Max(1, maxSequences)
+            for i in 0 ... lengths.Length {
+                let rowLength = lengths[i]
+                if rowLength <= 0 {
+                    continue
+                }
+                if seqLimit == 1 || rowLength > tokenBudget {
+                    if current.Count > 0 {
+                        groups.Add(current.ToArray())
+                        current.Clear()
+                        currentTokens = 0
+                    }
+                    groups.Add([]int32{i})
+                    continue
+                }
+                if current.Count > 0 && (current.Count >= seqLimit || currentTokens + rowLength > tokenBudget) {
+                    groups.Add(current.ToArray())
+                    current.Clear()
+                    currentTokens = 0
+                }
+                current.Add(i)
+                currentTokens = currentTokens + rowLength
+            }
+            if current.Count > 0 {
+                groups.Add(current.ToArray())
+            }
+            return groups.ToArray()
+        }
+
         // Resolves effective sequence token ceiling and chunking policy independently of encoder/decoder type:
         // non-causal (bidirectional) models MUST be evaluated as a single whole-sequence batch bounded by
         // min(n_ctx, n_batch, n_ubatch), whereas causal decoder models may chunk safely across n_batch.
@@ -1308,7 +1549,8 @@ internal class LlamaEmbeddingRunner {
             abortFlagPtr nint,
             threads int32,
             threadsBatch int32,
-            forceFullContextBatch bool = false
+            forceFullContextBatch bool = false,
+            seqCapacity uint32 = 1U
         ) LlamaContextParams {
             var cParams = baseParams
             cParams.n_ctx = contextSize
@@ -1321,7 +1563,14 @@ internal class LlamaEmbeddingRunner {
             }
             cParams.n_batch = effectiveBatch
             cParams.n_ubatch = effectiveBatch
-            cParams.n_seq_max = 1U
+            // A multi-sequence context uses one unified KV stream so every packed sequence can use the full
+            // context window; sequence ids in the attention mask keep the sequences isolated.
+            if seqCapacity > 1U {
+                cParams.n_seq_max = seqCapacity
+                cParams.kv_unified = uint8(1)
+            } else {
+                cParams.n_seq_max = 1U
+            }
             cParams.n_outputs_max = 0U
             cParams.n_outputs_max_per_seq = 0U
             cParams.pooling_type = nativePoolingType
@@ -1631,7 +1880,13 @@ public class LlamaEmbedder : IEmbeddingBackend, ITokenCountingBackend, IDisposab
     public prop Threads int32 -> effectiveThreads
     public prop ThreadsBatch int32 -> effectiveThreadsBatch
 
+    // True when this model can evaluate several inputs together (EmbeddingOptions.MaxSequencesPerBatch > 1).
+    // Recurrent, hybrid and encoder-decoder models, and backends that cannot create a multi-sequence context,
+    // report false and evaluate one input per native call.
+    public prop SupportsMultiSequenceEvaluation bool -> runner.SupportsMultiSequence
+
     internal prop NativeAbortCount int32 -> runner.NativeAbortCount
+    internal prop ContextSequenceCapacity int32 -> runner.ContextSequenceCapacity
 
     internal func SetAbortCallbackPollObserver(observer(() -> void)?) {
         LlamaCppBackend.SetPollObserverForFlagPtr(runner.AbortFlagPtr, observer)
