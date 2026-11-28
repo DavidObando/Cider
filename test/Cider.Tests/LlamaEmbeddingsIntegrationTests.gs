@@ -703,7 +703,9 @@ public class LlamaEmbeddingsIntegrationTests {
                     Assert.True(EmbeddingMath.CosineSimilarity(warm.Embeddings[i], fallback.Embeddings[i]) > 0.995)
                 }
                 expanded.SetSimulateExpandedAllocationFailure(true)
-                let allocationFallback = expanded.Embed(texts, packed.Clone(){Pooling = EmbeddingPooling.Last})
+                let alternatePooling = warm.Provenance.Pooling == EmbeddingPooling.Last ?
+                EmbeddingPooling.Mean : EmbeddingPooling.Last
+                let allocationFallback = expanded.Embed(texts, packed.Clone(){Pooling = alternatePooling})
                 expanded.SetSimulateExpandedAllocationFailure(false)
                 Assert.Equal("allocation-fallback", allocationFallback.Capacity!!.ExpansionStatus)
                 Assert.Equal(2048, allocationFallback.Capacity!!.NativeContextTokens)
