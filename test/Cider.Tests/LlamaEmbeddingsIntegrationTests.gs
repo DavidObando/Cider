@@ -537,6 +537,31 @@ public class LlamaEmbeddingsIntegrationTests {
         } else {
             LlamaDeviceOptions.ExplicitGpu(deviceName)
         }
+        {
+            using let capabilityProbe = LlamaEmbedder(
+                path,
+                LlamaEmbeddingCapacityOptions(){TotalTokens = 4096U},
+                nCtx: 2048U,
+                device: device,
+                threads: 4,
+                threadsBatch: 4
+            )
+            if capabilityProbe.Capacity.ExpansionStatus == "unsupported-model" {
+                let fallback = capabilityProbe.Embed(
+                    []string{"refund the duplicate invoice", "plant tomatoes"},
+                    EmbeddingOptions(){MaxSequencesPerBatch = 8}
+                )
+                Assert.Equal("unsupported-model", fallback.Capacity!!.ExpansionStatus)
+                Assert.Equal(2048, fallback.Capacity!!.NativeContextTokens)
+                Assert.Equal(2048, fallback.Capacity!!.PerInputTokens)
+                Assert.Equal(4096, fallback.Capacity!!.RequestedTotalTokens)
+                Assert.Equal(2, fallback.RowTokens!!.Length)
+                output.WriteLine(
+                    "Expansion workload skipped after verifying unsupported-model fallback: ${fallback.Capacity}"
+                )
+                return
+            }
+        }
         using let baseline = LlamaEmbedder(path, nCtx: 2048U, device: device, threads: 4, threadsBatch: 4)
         let texts = [8]string
         let topics = []string{
@@ -575,6 +600,13 @@ public class LlamaEmbeddingsIntegrationTests {
             Assert.Equal(total == 4096U ? 2 : 1, warm.NativeEvaluations)
             Assert.Equal(independent.Provenance, warm.Provenance)
             Assert.Equal(independent.RowTokens!!, warm.RowTokens!!)
+            let defaultRows = expanded.Embed([]string{texts[0], texts[1]})
+            Assert.Equal(2, defaultRows.NativeEvaluations)
+            Assert.Equal(warm.RowTokens!![0], defaultRows.RowTokens!![0])
+            let neighborsA = expanded.Embed([]string{texts[0], texts[1]}, packed)
+            let neighborsB = expanded.Embed([]string{texts[7], texts[1]}, packed)
+            let isolation = EmbeddingMath.CosineSimilarity(neighborsA.Embeddings[1], neighborsB.Embeddings[1])
+            Assert.True(isolation > 0.995, "Row changed with its neighbor: cosine=$isolation")
             var minCos = 1.0
             for i in 0 ... texts.Length {
                 minCos = Math.Min(minCos, EmbeddingMath.CosineSimilarity(independent.Embeddings[i], warm.Embeddings[i]))
@@ -603,7 +635,7 @@ public class LlamaEmbeddingsIntegrationTests {
                 }
             }
             output.WriteLine(
-                "capacity device=$deviceName perInput=2048 rowTokens=900 rows=8 total=$total calls=${warm.NativeEvaluations} minCos=$minCos warmedInterleaved legacyMs=$legacyMs expandedMs=$expandedMs speedup=${legacyMs / expandedMs}"
+                "capacity requestedDevice=$deviceName resolvedPlacement=${expanded.Placement.Describe()} perInput=2048 rowTokens=900 rows=8 total=$total calls=${warm.NativeEvaluations} minCos=$minCos isolation=$isolation warmedInterleaved legacyMs=$legacyMs expandedMs=$expandedMs speedup=${legacyMs / expandedMs}"
             )
             if total == 8192U {
                 let atLimit = TextWithTokenCount(expanded, "boundary ", 2048, true)
