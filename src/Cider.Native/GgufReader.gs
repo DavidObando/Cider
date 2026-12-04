@@ -689,7 +689,8 @@ public shared class GgufWriter {
         architecture string = "qwen3",
         embeddingLength int32 = 32,
         alignment int32 = 32,
-        extraStrings map[string, string]? = nil
+        extraStrings map[string, string]? = nil,
+        extraUInt32Metadata map[string, uint32]? = nil
     )[]uint8 {
         using let ms = MemoryStream()
         using let writer = BinaryWriter(ms, Encoding.UTF8, true)
@@ -704,7 +705,12 @@ public shared class GgufWriter {
         } else {
             0
         }
-        let kvCount = uint64(6 + extraCount)
+        let extraUInt32Count = if let extraUInt32s = extraUInt32Metadata {
+            extraUInt32s.Count
+        } else {
+            0
+        }
+        let kvCount = uint64(6 + extraCount + extraUInt32Count)
 
         // GGUF v3 Header
         writer.Write(GgufFile.Magic)
@@ -723,6 +729,12 @@ public shared class GgufWriter {
         if let extras = extraStrings {
             for k, v in extras {
                 WriteStringKv(writer, k, v)
+            }
+        }
+
+        if let extraUInt32s = extraUInt32Metadata {
+            for k, v in extraUInt32s {
+                WriteUInt32Kv(writer, k, v)
             }
         }
 
