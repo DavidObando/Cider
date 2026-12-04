@@ -712,8 +712,14 @@ public shared class DecisionMath {
         while idx < n {
             let conf = sortedConfs[idx]
             let groupStart = idx
-            while idx < n && sortedConfs[idx] == conf {
-                idx = idx + 1
+            if Double.IsNaN(conf) {
+                while idx < n && Double.IsNaN(sortedConfs[idx]) {
+                    idx = idx + 1
+                }
+            } else {
+                while idx < n && sortedConfs[idx] == conf {
+                    idx = idx + 1
+                }
             }
             // Ties share the average of the 1-based ranks they span: groupStart+1 .. idx.
             let avgRank = (float64(groupStart + 1) + float64(idx)) / 2.0
@@ -758,11 +764,21 @@ public shared class DecisionMath {
             let groupStart = idx
             let groupConf = confidences[order[groupStart]]
             var groupErrors = 0.0
-            while idx < n && Math.Abs(confidences[order[idx]] - groupConf) <= 1e-15 {
-                if !correct[order[idx]] {
-                    groupErrors = groupErrors + 1.0
+            if Double.IsNaN(groupConf) {
+                while idx < n && Double.IsNaN(confidences[order[idx]]) {
+                    if !correct[order[idx]] {
+                        groupErrors = groupErrors + 1.0
+                    }
+                    idx = idx + 1
                 }
-                idx = idx + 1
+            } else {
+                while idx < n &&
+                    (confidences[order[idx]] == groupConf || Math.Abs(confidences[order[idx]] - groupConf) <= 1e-15) {
+                    if !correct[order[idx]] {
+                        groupErrors = groupErrors + 1.0
+                    }
+                    idx = idx + 1
+                }
             }
 
             let groupLen = idx - groupStart
