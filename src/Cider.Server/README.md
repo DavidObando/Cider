@@ -55,7 +55,7 @@ warning on `stderr`). Bearer tokens are validated in constant time.
 
 GPU selection & CUDA (llama.cpp backend): `--gpu-layers N` (default `-1`, all), `--llama-backend auto|cpu|vulkan|cuda|metal`,
 `--llama-device Vulkan1`, `--llama-backend-path PATH` (repeatable; explicitly loads and ABI-checks a user-supplied
-`b12110` ggml backend module or directory such as `/opt/llama-b12110/libggml-cuda.so` without requiring
+`b12977` ggml backend module or directory such as `/opt/llama-b12977/libggml-cuda.so` without requiring
 `GGML_BACKEND_PATH` — works with `--list-devices` and `--explicit-config`), `--require-gpu` (fail instead of falling
 back to the CPU), and `--list-devices` to print the loaded backends and devices. The startup banner prints where the
 model was placed.

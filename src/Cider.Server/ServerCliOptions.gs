@@ -744,7 +744,7 @@ llama.cpp backend options:
   --llama-backend NAME             auto | cpu | vulkan | cuda | metal (default: auto)
   --llama-device DEVICES           Comma-separated ggml device names (e.g. Vulkan1)
   --llama-backend-path PATH        Explicit path to an external ggml backend module or directory
-                                   (repeatable; e.g. /path/to/libggml-cuda.so from llama.cpp b12110)
+                                   (repeatable; e.g. /path/to/libggml-cuda.so from llama.cpp b12977)
   --require-gpu                    Fail instead of falling back to CPU
   --list-devices                   Print registered ggml backends/devices and exit
   --context-pool-size N            Independent llama_context slots sharing one model (alias: --concurrency; default: 1)
