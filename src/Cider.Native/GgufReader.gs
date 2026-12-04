@@ -249,7 +249,13 @@ public class GgufFile : IDisposable {
                 }
                 totalElements = totalElements * dim
             }
-            let blocks = (totalElements + blockSize - 1L) / blockSize
+            // Overflow-safe ceil(totalElements / blockSize) so quantized tensors near Int64.MaxValue
+            // cannot wrap totalElements + blockSize - 1 negative and bypass validation.
+            let blocks = if totalElements == 0L {
+                0L
+            } else {
+                ((totalElements - 1L) / blockSize) + 1L
+            }
             if blocks > (Int64.MaxValue / typeSize) {
                 throw InvalidDataException("GGUF tensor byte length overflows int64")
             }

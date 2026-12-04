@@ -419,9 +419,6 @@ public class GgufAndSelectiveHeadTests {
     @Fact
     public func GgufFile_RejectsOversizedDimensionsOffsetsAndOutOfRangeTensorSpans() {
         let tokens = []string{"A", "B"}
-        let dims = []GgufSyntheticTensor{
-            GgufWriter.CreateF32Tensor("token_embd.weight", []uint64{1UL, 2UL}, []float32{0.1F, 0.2F})
-        }
 
         // A dimension above Int64.MaxValue must be rejected instead of wrapping negative.
         var threwDim = false
@@ -435,6 +432,37 @@ public class GgufAndSelectiveHeadTests {
             threwDim = true
         }
         Assert.True(threwDim)
+
+        // Quantized block-rounding near Int64.MaxValue must not wrap negative and bypass validation:
+        // - For Q2_K (typeSize < blockSize), byte length stays positive and FromBytes rejects the span.
+        // - For Q8_K / Q8_0 (typeSize > blockSize), byte length overflows int64 and throws directly.
+        let q2kBytes = GgufFile.ComputeTensorByteLength([]uint64{uint64(Int64.MaxValue)}, GgmlType.Q2_K)
+        Assert.True(q2kBytes > 0L)
+        Assert.Throws[InvalidDataException](
+            () -> GgufFile.ComputeTensorByteLength([]uint64{uint64(Int64.MaxValue)}, GgmlType.Q8_K)
+        )
+        Assert.Throws[InvalidDataException](
+            () -> GgufFile.ComputeTensorByteLength([]uint64{uint64(Int64.MaxValue)}, GgmlType.Q8_0)
+        )
+        var threwQuantOverflow = false
+        try {
+            using let ms = MemoryStream()
+            using let writer = BinaryWriter(ms, System.Text.Encoding.UTF8, true)
+            writer.Write(GgufFile.Magic)
+            writer.Write(3U)
+            writer.Write(1UL) // one tensor
+            writer.Write(0UL) // no metadata KV pairs
+            writer.Write(uint64(0)) // empty tensor name
+            writer.Write(uint32(1)) // one dimension
+            writer.Write(uint64(Int64.MaxValue)) // triggers block-rounding overflow if unchecked
+            writer.Write(GgufFile.ToTypeCode(GgmlType.Q2_K))
+            writer.Write(0UL) // relative offset 0
+            writer.Flush()
+            let _ = GgufFile.FromBytes(ms.ToArray())
+        } catch (InvalidDataException) {
+            threwQuantOverflow = true
+        }
+        Assert.True(threwQuantOverflow)
 
         // A tensor whose declared dimensions span past the end of the file must be rejected.
         var threwSpan = false
