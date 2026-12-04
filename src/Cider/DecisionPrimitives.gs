@@ -283,7 +283,7 @@ public shared class DecisionMath {
             madMode = madMode + probabilities[i] * dist
         }
 
-        let denom = Math.Floor(float64(n * n) / 4.0)
+        let denom = Math.Floor(float64(n) * float64(n) / 4.0)
         if denom <= 0.0 {
             return 1.0
         }
@@ -697,25 +697,39 @@ public shared class DecisionMath {
             return 1.0
         }
 
-        var concordant = 0.0
+        // Sort confidences once (O(n log n)), keeping each confidence paired with its correctness
+        // label, then compute AUROC as the Mann-Whitney U statistic over tie-averaged ranks.
+        let sortedConfs = [n]float64
+        let sortedCorrect = [n]bool
         for i in 0 ... n {
-            if correct[i] {
-                let ci = confidences[i]
-                for j in 0 ... n {
-                    if !correct[j] {
-                        let cj = confidences[j]
-                        let diff = ci - cj
-                        if diff > 1e-15 {
-                            concordant = concordant + 1.0
-                        } else if Math.Abs(diff) <= 1e-15 {
-                            concordant = concordant + 0.5
-                        }
-                    }
+            sortedConfs[i] = confidences[i]
+            sortedCorrect[i] = correct[i]
+        }
+        Array.Sort[float64, bool](sortedConfs, sortedCorrect)
+
+        var sumPosRanks = 0.0
+        var idx = 0
+        while idx < n {
+            let conf = sortedConfs[idx]
+            let groupStart = idx
+            while idx < n && sortedConfs[idx] == conf {
+                idx = idx + 1
+            }
+            // Ties share the average of the 1-based ranks they span: groupStart+1 .. idx.
+            let avgRank = (float64(groupStart + 1) + float64(idx)) / 2.0
+            var k = groupStart
+            while k < idx {
+                if sortedCorrect[k] {
+                    sumPosRanks = sumPosRanks + avgRank
                 }
+                k = k + 1
             }
         }
 
-        return Math.Clamp(concordant / (float64(posCount) * float64(negCount)), 0.0, 1.0)
+        let posF = float64(posCount)
+        let negF = float64(negCount)
+        let uStat = sumPosRanks - posF * (posF + 1.0) / 2.0
+        return Math.Clamp(uStat / (posF * negF), 0.0, 1.0)
     }
 
     // Computes Area Under the Risk-Coverage Curve (AURC) when predictions are gated from highest

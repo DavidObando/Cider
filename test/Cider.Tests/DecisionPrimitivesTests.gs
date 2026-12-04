@@ -309,4 +309,49 @@ public class DecisionPrimitivesTests {
         }
         Assert.Equal(6, calibratedCorrect)
     }
+
+    @Fact
+    public func ScoreConfidence_LargeArray_DoesNotOverflowDenominator() {
+        // n = 46341 is the smallest length whose square (2147488281) overflows int32. A uniform
+        // distribution over that many levels has its mode at index 0 and MAD_mode = (n - 1) / 2, so
+        // 1 - N * MAD_mode / floor(N^2 / 4) is negative and clamps to 0.0. The int32 overflow made the
+        // denominator negative (short-circuiting to 1.0), so asserting 0.0 pins the float64 fix.
+        let n = 46341
+        let p = 1.0 / float64(n)
+        let probs = [n]float64
+        for i in 0 ... n {
+            probs[i] = p
+        }
+
+        Assert.Equal(0.0, DecisionMath.ScoreConfidence(probs), 6)
+    }
+
+    @Fact
+    public func ErrorDetectionAuroc_MixedTies_UsesAveragedRanks() {
+        // The tied correct/incorrect pair (0.5) contributes 0.5; the other three pairs concord.
+        // Sorted ranks: 0.1 -> 1, {0.5, 0.5} -> 2.5 each, 0.9 -> 4, so U = (4 + 2.5) - 2*3/2 = 3.5.
+        let confs = []float64{0.9, 0.5, 0.5, 0.1}
+        let correct = []bool{true, true, false, false}
+        Assert.Equal(0.875, DecisionMath.ErrorDetectionAuroc(confs, correct), 6)
+    }
+
+    @Fact
+    public func ErrorDetectionAuroc_LargeDataset_UsesSortedRanksAtScale() {
+        // Two tie groups (25000 correct at 0.9, 25000 incorrect at 0.1) give perfect separation.
+        // This exercises the sorted-rank path at a scale where the old pairwise O(n^2) scan was slow.
+        let n = 50000
+        let confs = [n]float64
+        let correct = [n]bool
+        for i in 0 ... n {
+            if i < n / 2 {
+                confs[i] = 0.9
+                correct[i] = true
+            } else {
+                confs[i] = 0.1
+                correct[i] = false
+            }
+        }
+
+        Assert.Equal(1.0, DecisionMath.ErrorDetectionAuroc(confs, correct), 6)
+    }
 }
