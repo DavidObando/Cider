@@ -239,6 +239,10 @@ public class GgufFile : IDisposable {
             }
             var totalElements int64 = 1L
             for i in 0 ... dimensions.Length {
+                // Reject dimensions that would wrap negative when cast to int64.
+                if dimensions[i] > uint64(Int64.MaxValue) {
+                    throw InvalidDataException("GGUF tensor dimension ${dimensions[i]} exceeds the int64 range")
+                }
                 let dim = int64(dimensions[i])
                 if dim > 0L && totalElements > (Int64.MaxValue / dim) {
                     throw InvalidDataException("GGUF tensor dimensions overflow int64")
@@ -518,10 +522,18 @@ public class GgufFile : IDisposable {
         let headerEnd = reader.BaseStream.Position
         DataSectionOffset = AlignOffset(headerEnd, Alignment)
 
+        let fileLength = reader.BaseStream.Length
         let tensorList = [tCount]GgufTensorInfo
         for i in 0 ... tCount {
+            // Reject relative offsets that would wrap negative or push the tensor past int64 range.
+            if rawOffsets[i] > uint64(Int64.MaxValue - DataSectionOffset) {
+                throw InvalidDataException("GGUF tensor '${rawNames[i]}' offset ${rawOffsets[i]} exceeds the int64 range")
+            }
             let absOffset = DataSectionOffset + int64(rawOffsets[i])
             let byteLen = ComputeTensorByteLength(rawDims[i], rawTypes[i])
+            if absOffset > fileLength || fileLength - absOffset < byteLen {
+                throw InvalidDataException("GGUF tensor '${rawNames[i]}' of $byteLen bytes starting at $absOffset lies outside the $fileLength-byte file")
+            }
             let info = GgufTensorInfo(rawNames[i], rawDims[i], rawTypes[i], rawOffsets[i], absOffset, byteLen)
             tensorList[i] = info
             Tensors[rawNames[i]] = info

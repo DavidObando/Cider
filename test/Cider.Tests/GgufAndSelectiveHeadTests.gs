@@ -4,6 +4,7 @@ import Cider
 import Cider.Native
 import System
 import System.Collections.Generic
+import System.IO
 import Xunit
 
 public class GgufAndSelectiveHeadTests {
@@ -49,6 +50,62 @@ public class GgufAndSelectiveHeadTests {
             threwUnknownType = true
         }
         Assert.True(threwUnknownType)
+    }
+
+    @Fact
+    public func GgufFile_RejectsOversizedDimensionsOffsetsAndOutOfRangeTensorSpans() {
+        let tokens = []string{"A", "B"}
+        let dims = []GgufSyntheticTensor{
+            GgufWriter.CreateF32Tensor("token_embd.weight", []uint64{1UL, 2UL}, []float32{0.1F, 0.2F})
+        }
+
+        // A dimension above Int64.MaxValue must be rejected instead of wrapping negative.
+        var threwDim = false
+        try {
+            let oversized = []GgufSyntheticTensor{
+                GgufWriter.CreateF32Tensor("token_embd.weight", []uint64{uint64.MaxValue}, []float32{0.1F})
+            }
+            let bytes = GgufWriter.BuildSyntheticGguf(tokens, []string{}, oversized)
+            let _ = GgufFile.FromBytes(bytes)
+        } catch (InvalidDataException) {
+            threwDim = true
+        }
+        Assert.True(threwDim)
+
+        // A tensor whose declared dimensions span past the end of the file must be rejected.
+        var threwSpan = false
+        try {
+            let spanning = []GgufSyntheticTensor{
+                GgufWriter.CreateF32Tensor("token_embd.weight", []uint64{uint64(1024), uint64(1024)}, []float32{0.1F, 0.2F})
+            }
+            let bytes = GgufWriter.BuildSyntheticGguf(tokens, []string{}, spanning)
+            let _ = GgufFile.FromBytes(bytes)
+        } catch (InvalidDataException) {
+            threwSpan = true
+        }
+        Assert.True(threwSpan)
+
+        // A relative data offset above Int64.MaxValue must be rejected instead of wrapping negative.
+        var threwOffset = false
+        try {
+            using let ms = MemoryStream()
+            using let writer = BinaryWriter(ms, System.Text.Encoding.UTF8, true)
+            writer.Write(GgufFile.Magic)
+            writer.Write(3U)
+            writer.Write(1UL) // one tensor
+            writer.Write(0UL) // no metadata KV pairs
+            writer.Write(uint64(0)) // empty tensor name
+            writer.Write(uint32(1)) // one dimension
+            writer.Write(uint64(1))
+            writer.Write(GgufFile.ToTypeCode(GgmlType.F32))
+            writer.Write(uint64.MaxValue) // relative offset beyond int64 range
+            writer.Flush()
+            let bytes = ms.ToArray()
+            let _ = GgufFile.FromBytes(bytes)
+        } catch (InvalidDataException) {
+            threwOffset = true
+        }
+        Assert.True(threwOffset)
     }
 
     @Fact
