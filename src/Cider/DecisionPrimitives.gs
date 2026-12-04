@@ -740,22 +740,16 @@ public shared class DecisionMath {
             return 0.0
         }
 
+        // Sort indices by descending confidence in O(n log n) with a parallel array sort on the
+        // negated confidences (an ascending sort of -confidence is a descending sort of confidence).
+        // The sweep below groups and averages equal-confidence bands, so sort stability is irrelevant.
+        let sortKeys = [n]float64
         let order = [n]int32
         for i in 0 ... n {
+            sortKeys[i] = -confidences[i]
             order[i] = i
         }
-
-        // Insertion sort by descending confidence (tie-broken by index, then averaged across equal-confidence groups)
-        for i in 1 ... n {
-            let keyIdx = order[i]
-            let keyConf = confidences[keyIdx]
-            var j = i - 1
-            while j >= 0 && confidences[order[j]] < keyConf {
-                order[j + 1] = order[j]
-                j = j - 1
-            }
-            order[j + 1] = keyIdx
-        }
+        Array.Sort[float64, int32](sortKeys, order)
 
         var cumulativeErrors = 0.0
         var sumRisk = 0.0

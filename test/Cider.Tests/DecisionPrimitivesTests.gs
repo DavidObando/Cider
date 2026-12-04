@@ -354,4 +354,29 @@ public class DecisionPrimitivesTests {
 
         Assert.Equal(1.0, DecisionMath.ErrorDetectionAuroc(confs, correct), 6)
     }
+
+    @Fact
+    public func RiskCoverageAurc_LargeDataset_UsesSortedOrderAtScale() {
+        // Two degenerate cases at n = 50000 pin the sorted-order sweep where the old
+        // insertion sort was O(n^2): every prediction wrong with distinct confidences
+        // (risk 1.0 at every coverage), and every confidence tied with half correct (a
+        // single tie group whose averaged error makes risk 0.5 everywhere).
+        let n = 50000
+
+        let distinctConfs = [n]float64
+        let allWrong = [n]bool
+        for i in 0 ... n {
+            distinctConfs[i] = float64(i) / float64(n)
+            allWrong[i] = false
+        }
+        Assert.Equal(1.0, DecisionMath.RiskCoverageAurc(distinctConfs, allWrong), 6)
+
+        let tiedConfs = [n]float64
+        let halfRight = [n]bool
+        for i in 0 ... n {
+            tiedConfs[i] = 0.5
+            halfRight[i] = i % 2 == 0
+        }
+        Assert.Equal(0.5, DecisionMath.RiskCoverageAurc(tiedConfs, halfRight), 6)
+    }
 }

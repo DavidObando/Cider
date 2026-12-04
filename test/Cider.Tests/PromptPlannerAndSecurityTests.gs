@@ -2,6 +2,7 @@ package Cider.Tests
 
 import Cider
 import System
+import System.Text
 import Xunit
 
 public class PromptPlannerAndSecurityTests {
@@ -359,5 +360,32 @@ public class PromptPlannerAndSecurityTests {
             Assert.Equal(expectedStatus, ex.StatusCode)
         }
         Assert.True(threw)
+    }
+
+    @Fact
+    public func CanonicalJson_LargeObject_SortsKeysWithOrdinalComparison() {
+        // A 5000-key object exercises the O(n log n) key sort. The input lists keys in
+        // reverse ordinal order; the canonical form must list them ascending with values
+        // preserved (numbers round-trip via their raw text).
+        let count = 5000
+
+        let input = StringBuilder()
+        let expected = StringBuilder()
+        input.Append('{')
+        expected.Append('{')
+        for i in 0 ... count {
+            let reverseIdx = count - 1 - i
+            if i > 0 {
+                input.Append(',')
+                expected.Append(',')
+            }
+            input.Append("\"key${reverseIdx:0000}\":${reverseIdx}")
+            expected.Append("\"key${i:0000}\":${i}")
+        }
+        input.Append('}')
+        expected.Append('}')
+
+        let canonical = CanonicalJson.CanonicalizeJsonText(input.ToString())
+        Assert.Equal(expected.ToString(), canonical)
     }
 }
