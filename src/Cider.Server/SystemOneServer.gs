@@ -42,6 +42,12 @@ public class SystemOneServer : IDisposable {
     public var DefaultRequestTimeout TimeSpan? = nil
 
     private var currentInflight int32 = 0
+    // Bounds the number of accepted connections dispatched to worker tasks at the accept boundary,
+    // so a connection flood cannot accumulate unbounded queued tasks before MaxInflight admission
+    // rejects them. The effective cap tracks MaxInflight plus a small backlog for in-flight
+    // transitions; excess connections are rejected at the accept boundary instead of dispatched.
+    private var currentDispatched int32 = 0
+    private const DispatchBacklog int32 = 16
     private var listener HttpListener? = nil
     private var boundUnixSocket BoundUnixSocket? = nil
     private var pendingPipe NamedPipeServerStream? = nil
@@ -794,11 +800,35 @@ public class SystemOneServer : IDisposable {
         )
     }
 
+    // Atomically reserves a dispatch slot for an accepted connection. Returns false (and leaves the
+    // counter unchanged) once MaxInflight + DispatchBacklog connections are already in flight, so the
+    // accept boundary can reject the excess instead of queueing unbounded work.
+    internal func TryAcquireDispatchSlot() bool {
+        let dispatched = Interlocked.Increment(ref currentDispatched)
+        let dispatchCap = int64(MaxInflight) + int64(DispatchBacklog)
+        if int64(dispatched) > dispatchCap {
+            Interlocked.Decrement(ref currentDispatched)
+            return false
+        }
+        return true
+    }
+
+    internal func ReleaseDispatchSlot() {
+        Interlocked.Decrement(ref currentDispatched)
+    }
+
     private async func RunUnixSocketAcceptLoopAsync(serverSocket Socket, cancellationToken CancellationToken) {
         while !cancellationToken.IsCancellationRequested {
             try {
                 let clientSocket = await serverSocket.AcceptAsync(cancellationToken).ConfigureAwait(false)
-                Task.Run(() -> ProcessUnixClientSocketAsync(clientSocket, cancellationToken))
+                if !TryAcquireDispatchSlot() {
+                    // Dispatch backlog exhausted: reject the excess connection instead of queueing it.
+                    try {
+                        clientSocket.Dispose()
+                    } catch (Exception) { }
+                    continue
+                }
+                Task.Run(() -> ProcessUnixClientSocketDispatchedAsync(clientSocket, cancellationToken))
             } catch (OperationCanceledException) {
                 break
             } catch (ObjectDisposedException) {
@@ -812,6 +842,14 @@ public class SystemOneServer : IDisposable {
                     break
                 }
             }
+        }
+    }
+
+    private async func ProcessUnixClientSocketDispatchedAsync(clientSocket Socket, serverToken CancellationToken) {
+        try {
+            await ProcessUnixClientSocketAsync(clientSocket, serverToken).ConfigureAwait(false)
+        } finally {
+            ReleaseDispatchSlot()
         }
     }
 
@@ -850,7 +888,14 @@ public class SystemOneServer : IDisposable {
             try {
                 await pipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false)
                 pendingPipe = nil
-                Task.Run(() -> ProcessNamedPipeClientAsync(pipe, cancellationToken))
+                if !TryAcquireDispatchSlot() {
+                    // Dispatch backlog exhausted: reject the excess connection instead of queueing it.
+                    try {
+                        pipe.Dispose()
+                    } catch (Exception) { }
+                    continue
+                }
+                Task.Run(() -> ProcessNamedPipeClientDispatchedAsync(pipe, cancellationToken))
             } catch (OperationCanceledException) {
                 try {
                     pipe.Dispose()
@@ -873,6 +918,14 @@ public class SystemOneServer : IDisposable {
                     break
                 }
             }
+        }
+    }
+
+    private async func ProcessNamedPipeClientDispatchedAsync(pipe NamedPipeServerStream, serverToken CancellationToken) {
+        try {
+            await ProcessNamedPipeClientAsync(pipe, serverToken).ConfigureAwait(false)
+        } finally {
+            ReleaseDispatchSlot()
         }
     }
 
@@ -1037,7 +1090,15 @@ public class SystemOneServer : IDisposable {
         while !cancellationToken.IsCancellationRequested && httpListener.IsListening {
             try {
                 let ctx = httpListener.GetContext()
-                Task.Run(() -> ProcessHttpContextAsync(ctx, cancellationToken))
+                if !TryAcquireDispatchSlot() {
+                    // Dispatch backlog exhausted: reject the excess connection instead of queueing it.
+                    try {
+                        ctx.Response.StatusCode = 503
+                        ctx.Response.Close()
+                    } catch (Exception) { }
+                    continue
+                }
+                Task.Run(() -> ProcessHttpContextDispatchedAsync(ctx, cancellationToken))
             } catch (HttpListenerException) {
                 break
             } catch (ObjectDisposedException) {
@@ -1052,6 +1113,14 @@ public class SystemOneServer : IDisposable {
 
     private func TryParseTimeoutHeader(rawHeader string?)(isValid bool, timeout TimeSpan?, errorJson string) {
         return SystemOneServer.TryParseTimeoutHeaderValue(rawHeader)
+    }
+
+    private async func ProcessHttpContextDispatchedAsync(ctx HttpListenerContext, serverToken CancellationToken) {
+        try {
+            await ProcessHttpContextAsync(ctx, serverToken).ConfigureAwait(false)
+        } finally {
+            ReleaseDispatchSlot()
+        }
     }
 
     private async func ProcessHttpContextAsync(ctx HttpListenerContext, serverToken CancellationToken) {
