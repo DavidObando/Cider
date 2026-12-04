@@ -72,10 +72,11 @@ public class GgufAndSelectiveHeadTests {
             outValues[i] = 0.01F
         }
 
-        // Two compact layers with grouped-query geometry: 2 query heads of 16 dims sharing 1 KV head.
+        // Two compact layers with GGUF [inDim, outDim] grouped-query geometry:
+        // 2 query heads of 16 dims (qDim = 32) sharing 1 KV head (kDim = vDim = 16).
         let list = List[GgufSyntheticTensor]()
-        list.Add(GgufWriter.CreateF32Tensor("token_embd.weight", []uint64{uint64(vocabSize), uint64(embdDim)}, embdValues))
-        list.Add(GgufWriter.CreateF32Tensor("output.weight", []uint64{uint64(vocabSize), uint64(embdDim)}, outValues))
+        list.Add(GgufWriter.CreateF32Tensor("token_embd.weight", []uint64{uint64(embdDim), uint64(vocabSize)}, embdValues))
+        list.Add(GgufWriter.CreateF32Tensor("output.weight", []uint64{uint64(embdDim), uint64(vocabSize)}, outValues))
         for blk in 0 ... 2 {
             let prefix = "blk.$blk"
             let qValues = [32 * embdDim]float32
@@ -88,10 +89,10 @@ public class GgufAndSelectiveHeadTests {
             for i in 0 ... kValues.Length {
                 kValues[i] = 0.01F * float32((i % 3) - 1)
             }
-            list.Add(GgufWriter.CreateF32Tensor("$prefix.attn_q.weight", []uint64{32UL, uint64(embdDim)}, qValues))
-            list.Add(GgufWriter.CreateF32Tensor("$prefix.attn_k.weight", []uint64{16UL, uint64(embdDim)}, kValues))
-            list.Add(GgufWriter.CreateF32Tensor("$prefix.attn_v.weight", []uint64{16UL, uint64(embdDim)}, vValues))
-            list.Add(GgufWriter.CreateF32Tensor("$prefix.attn_output.weight", []uint64{uint64(embdDim), 32UL}, oValues))
+            list.Add(GgufWriter.CreateF32Tensor("$prefix.attn_q.weight", []uint64{uint64(embdDim), 32UL}, qValues))
+            list.Add(GgufWriter.CreateF32Tensor("$prefix.attn_k.weight", []uint64{uint64(embdDim), 16UL}, kValues))
+            list.Add(GgufWriter.CreateF32Tensor("$prefix.attn_v.weight", []uint64{uint64(embdDim), 16UL}, vValues))
+            list.Add(GgufWriter.CreateF32Tensor("$prefix.attn_output.weight", []uint64{32UL, uint64(embdDim)}, oValues))
         }
         let tensors = [list.Count]GgufSyntheticTensor
         for i in 0 ... list.Count {
@@ -146,7 +147,223 @@ public class GgufAndSelectiveHeadTests {
     }
 
     @Fact
-    public func Qwen3ManagedBackend_LayeredGguf_RejectsInconsistentHeadMetadata() {
+    public func Qwen3ManagedBackend_LayeredGguf_MatchesAnalyticRopeQkNormAndGqaMath() {
+        // Non-zero 1-layer GQA model with embdDim=4, head_count=2, head_count_kv=1, head_dim=4
+        // (qDim=8, kDim=4, vDim=4, attn_output=[8, 4]) plus non-unit Q/K RMSNorm weights and
+        // explicit qwen3.rope.freq_base metadata. Verifies multi-token (t=0, t=1) hidden state
+        // against an independent analytic computation and confirms rope.freq_base affects output.
+        let tokens = []string{"A", "B"}
+        let embdDim = 4
+        let qDim = 8
+        let kvDim = 4
+        let headDim = 4
+
+        let embdValues = []float32{
+            1.0F, 0.5F, -0.5F, 0.25F,
+            -0.5F, 1.0F, 0.75F, -0.25F
+        }
+        let outValues = []float32{
+            1.0F, 0.0F, 0.0F, 0.0F,
+            0.0F, 1.0F, 0.0F, 0.0F
+        }
+
+        let qValues = [qDim * embdDim]float32
+        for r in 0 ... qDim {
+            for c in 0 ... embdDim {
+                qValues[r * embdDim + c] = 0.2F * float32(((r * 3 + c * 5) % 7) - 3)
+            }
+        }
+        let kValues = [kvDim * embdDim]float32
+        for r in 0 ... kvDim {
+            for c in 0 ... embdDim {
+                kValues[r * embdDim + c] = 0.25F * float32(((r * 5 + c * 2) % 5) - 2)
+            }
+        }
+        let vValues = [kvDim * embdDim]float32
+        for r in 0 ... kvDim {
+            for c in 0 ... embdDim {
+                vValues[r * embdDim + c] = 0.3F * float32(((r * 2 + c * 3) % 5) - 2)
+            }
+        }
+        let oValues = [embdDim * qDim]float32
+        for r in 0 ... embdDim {
+            for c in 0 ... qDim {
+                oValues[r * qDim + c] = 0.15F * float32(((r * 7 + c) % 5) - 2)
+            }
+        }
+        let qNormValues = []float32{1.2F, 0.8F, 1.5F, 0.6F}
+        let kNormValues = []float32{0.9F, 1.4F, 0.7F, 1.1F}
+
+        let tensors = []GgufSyntheticTensor{
+            GgufWriter.CreateF32Tensor("token_embd.weight", []uint64{uint64(embdDim), 2UL}, embdValues),
+            GgufWriter.CreateF32Tensor("output.weight", []uint64{uint64(embdDim), 2UL}, outValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_q.weight", []uint64{uint64(embdDim), uint64(qDim)}, qValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_k.weight", []uint64{uint64(embdDim), uint64(kvDim)}, kValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_v.weight", []uint64{uint64(embdDim), uint64(kvDim)}, vValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_output.weight", []uint64{uint64(qDim), uint64(embdDim)}, oValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_q_norm.weight", []uint64{uint64(headDim)}, qNormValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_k_norm.weight", []uint64{uint64(headDim)}, kNormValues)
+        }
+
+        let headMeta = map[string, uint32]{
+            "qwen3.attention.head_count": 2U,
+            "qwen3.attention.head_count_kv": 1U
+        }
+        let ropeFreqBase = 10.0F
+        let ropeMeta = map[string, float32]{
+            "qwen3.rope.freq_base": ropeFreqBase
+        }
+        let ggufBytes = GgufWriter.BuildSyntheticGguf(
+            tokens,
+            []string{},
+            tensors,
+            "qwen3",
+            embdDim,
+            32,
+            nil,
+            headMeta,
+            ropeMeta
+        )
+
+        using let backend = Qwen3ManagedBackend.FromBytes(ggufBytes)
+        let actual = backend.ComputeNormalizedHiddenState([]int32{0, 1})
+
+        // Independent analytic calculation for sequence [0, 1] at final position t = 1.
+        let eps = 1e-6F
+        let unitNorm = []float32{1.0F, 1.0F, 1.0F, 1.0F}
+        let s0 = []float32{1.0F, 0.5F, -0.5F, 0.25F}
+        let s1 = []float32{-0.5F, 1.0F, 0.75F, -0.25F}
+        let states = [][]float32{s0, s1}
+
+        let qRot = [2][]float32
+        let kRot = [2][]float32
+        let vVec = [2][]float32
+        let invFreq = []float64{
+            1.0 / Math.Pow(float64(ropeFreqBase), 0.0 / 4.0),
+            1.0 / Math.Pow(float64(ropeFreqBase), 2.0 / 4.0)
+        }
+
+        for t in 0 ... 2 {
+            let normed = SelectiveLmHead.RmsNorm(states[t], unitNorm, eps)
+            let q = [qDim]float32
+            for r in 0 ... qDim {
+                var sum = 0.0F
+                for c in 0 ... embdDim {
+                    sum = sum + qValues[r * embdDim + c] * normed[c]
+                }
+                q[r] = sum
+            }
+            let k = [kvDim]float32
+            let v = [kvDim]float32
+            for r in 0 ... kvDim {
+                var ks = 0.0F
+                var vs = 0.0F
+                for c in 0 ... embdDim {
+                    ks = ks + kValues[r * embdDim + c] * normed[c]
+                    vs = vs + vValues[r * embdDim + c] * normed[c]
+                }
+                k[r] = ks
+                v[r] = vs
+            }
+
+            // Per-head Q norm + NeoX RoPE for both query heads
+            let qOut = [qDim]float32
+            for h in 0 ... 2 {
+                var head = [headDim]float32
+                for i in 0 ... headDim {
+                    head[i] = q[h * headDim + i]
+                }
+                head = SelectiveLmHead.RmsNorm(head, qNormValues, eps)
+                for i in 0 ... 2 {
+                    let angle = float64(t) * invFreq[i]
+                    let x1 = float64(head[i])
+                    let x2 = float64(head[i + 2])
+                    head[i] = float32(x1 * Math.Cos(angle) - x2 * Math.Sin(angle))
+                    head[i + 2] = float32(x2 * Math.Cos(angle) + x1 * Math.Sin(angle))
+                }
+                for i in 0 ... headDim {
+                    qOut[h * headDim + i] = head[i]
+                }
+            }
+
+            // Per-head K norm + NeoX RoPE for the single KV head
+            var kHead = SelectiveLmHead.RmsNorm(k, kNormValues, eps)
+            for i in 0 ... 2 {
+                let angle = float64(t) * invFreq[i]
+                let x1 = float64(kHead[i])
+                let x2 = float64(kHead[i + 2])
+                kHead[i] = float32(x1 * Math.Cos(angle) - x2 * Math.Sin(angle))
+                kHead[i + 2] = float32(x2 * Math.Cos(angle) + x1 * Math.Sin(angle))
+            }
+
+            qRot[t] = qOut
+            kRot[t] = kHead
+            vVec[t] = v
+        }
+
+        // GQA attention at position t = 1 across both query heads sharing KV head 0
+        let invSqrt = float32(1.0 / Math.Sqrt(float64(headDim)))
+        let attnWeighted = [qDim]float32
+        for h in 0 ... 2 {
+            let scores = [2]float64
+            for s in 0 ... 2 {
+                var dot = 0.0F
+                for i in 0 ... headDim {
+                    dot = dot + qRot[1][h * headDim + i] * kRot[s][i]
+                }
+                scores[s] = float64(dot * invSqrt)
+            }
+            let weights = DecisionMath.Softmax(scores, 1.0)
+            for s in 0 ... 2 {
+                for i in 0 ... headDim {
+                    attnWeighted[h * headDim + i] = attnWeighted[h * headDim + i] + float32(weights[s]) * vVec[s][i]
+                }
+            }
+        }
+
+        let postAttn = [embdDim]float32
+        for r in 0 ... embdDim {
+            var proj = 0.0F
+            for c in 0 ... qDim {
+                proj = proj + oValues[r * qDim + c] * attnWeighted[c]
+            }
+            postAttn[r] = s1[r] + proj
+        }
+        let expected = SelectiveLmHead.RmsNorm(postAttn, unitNorm, eps)
+
+        for d in 0 ... embdDim {
+            Assert.True(
+                Math.Abs(actual[d] - expected[d]) < 1e-5F,
+                "Dim $d mismatch: actual=${actual[d]}, expected=${expected[d]}"
+            )
+        }
+
+        // Changing qwen3.rope.freq_base must change the multi-token hidden state.
+        let defaultRopeBytes = GgufWriter.BuildSyntheticGguf(
+            tokens,
+            []string{},
+            tensors,
+            "qwen3",
+            embdDim,
+            32,
+            nil,
+            headMeta,
+            nil
+        )
+        using let defaultBackend = Qwen3ManagedBackend.FromBytes(defaultRopeBytes)
+        let defaultActual = defaultBackend.ComputeNormalizedHiddenState([]int32{0, 1})
+        var maxDiff = 0.0F
+        for d in 0 ... embdDim {
+            let diff = Math.Abs(actual[d] - defaultActual[d])
+            if diff > maxDiff {
+                maxDiff = diff
+            }
+        }
+        Assert.True(maxDiff > 1e-4F, "Expected qwen3.rope.freq_base to affect multi-token RoPE output, maxDiff=$maxDiff")
+    }
+
+    @Fact
+    public func Qwen3ManagedBackend_LayeredGguf_RejectsInconsistentHeadMetadataAndShapes() {
         let tokens = []string{"A", "B"}
         let embdDim = 16
         let embdValues = [2 * embdDim]float32
@@ -158,28 +375,45 @@ public class GgufAndSelectiveHeadTests {
         let oValues = [embdDim * 32]float32
 
         let tensors = []GgufSyntheticTensor{
-            GgufWriter.CreateF32Tensor("token_embd.weight", []uint64{2UL, uint64(embdDim)}, embdValues),
-            GgufWriter.CreateF32Tensor("output.weight", []uint64{2UL, uint64(embdDim)}, oValues),
-            GgufWriter.CreateF32Tensor("blk.0.attn_q.weight", []uint64{32UL, uint64(embdDim)}, qValues),
-            GgufWriter.CreateF32Tensor("blk.0.attn_k.weight", []uint64{16UL, uint64(embdDim)}, kValues),
-            GgufWriter.CreateF32Tensor("blk.0.attn_v.weight", []uint64{16UL, uint64(embdDim)}, kValues),
-            GgufWriter.CreateF32Tensor("blk.0.attn_output.weight", []uint64{uint64(embdDim), 32UL}, oValues)
+            GgufWriter.CreateF32Tensor("token_embd.weight", []uint64{uint64(embdDim), 2UL}, embdValues),
+            GgufWriter.CreateF32Tensor("output.weight", []uint64{uint64(embdDim), 2UL}, embdValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_q.weight", []uint64{uint64(embdDim), 32UL}, qValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_k.weight", []uint64{uint64(embdDim), 16UL}, kValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_v.weight", []uint64{uint64(embdDim), 16UL}, kValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_output.weight", []uint64{32UL, uint64(embdDim)}, oValues)
         }
 
-        // head_count_kv=2 with a single 16-row K projection is inconsistent and must be rejected
-        // instead of silently scoring with a wrong head layout.
-        let badMeta = map[string, uint32]{
+        // 1. head_count_kv=2 with 16-row K projection (expects 32) must be rejected.
+        let badKvMeta = map[string, uint32]{
             "qwen3.attention.head_count": 2U,
             "qwen3.attention.head_count_kv": 2U
         }
-        var threw = false
-        try {
-            let bytes = GgufWriter.BuildSyntheticGguf(tokens, []string{}, tensors, "qwen3", embdDim, 32, nil, badMeta)
-            let _ = Qwen3ManagedBackend.FromBytes(bytes)
-        } catch (InvalidOperationException) {
-            threw = true
+        let bytesBadKv = GgufWriter.BuildSyntheticGguf(tokens, []string{}, tensors, "qwen3", embdDim, 32, nil, badKvMeta)
+        Assert.Throws[InvalidOperationException](() -> { let _ = Qwen3ManagedBackend.FromBytes(bytesBadKv) })
+
+        // 2. Non-divisible head_count=3 with 32-row Q projection must be rejected (no silent fallback to 1).
+        let badHeadMeta = map[string, uint32]{
+            "qwen3.attention.head_count": 3U,
+            "qwen3.attention.head_count_kv": 1U
         }
-        Assert.True(threw)
+        let bytesBadHead = GgufWriter.BuildSyntheticGguf(tokens, []string{}, tensors, "qwen3", embdDim, 32, nil, badHeadMeta)
+        Assert.Throws[InvalidOperationException](() -> { let _ = Qwen3ManagedBackend.FromBytes(bytesBadHead) })
+
+        // 3. Mismatched attn_output input dimension (16 instead of qDim=32) must be rejected.
+        let badOutputTensors = []GgufSyntheticTensor{
+            GgufWriter.CreateF32Tensor("token_embd.weight", []uint64{uint64(embdDim), 2UL}, embdValues),
+            GgufWriter.CreateF32Tensor("output.weight", []uint64{uint64(embdDim), 2UL}, embdValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_q.weight", []uint64{uint64(embdDim), 32UL}, qValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_k.weight", []uint64{uint64(embdDim), 16UL}, kValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_v.weight", []uint64{uint64(embdDim), 16UL}, kValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_output.weight", []uint64{16UL, uint64(embdDim)}, kValues)
+        }
+        let validMeta = map[string, uint32]{
+            "qwen3.attention.head_count": 2U,
+            "qwen3.attention.head_count_kv": 1U
+        }
+        let bytesBadOut = GgufWriter.BuildSyntheticGguf(tokens, []string{}, badOutputTensors, "qwen3", embdDim, 32, nil, validMeta)
+        Assert.Throws[InvalidOperationException](() -> { let _ = Qwen3ManagedBackend.FromBytes(bytesBadOut) })
     }
 
     @Fact

@@ -724,17 +724,25 @@ IDisposable {
             "$arch.attention.head_count_kv",
             gguf.GetInt64("qwen3.attention.head_count_kv", headCountMeta)
         )
-        let ropeTheta = gguf.GetFloat64("$arch.rope.theta", gguf.GetFloat64("qwen3.rope.theta", 10000.0))
-        let metaHeadCount = if headCountMeta > 0L && headCountMeta <= int64(Int32.MaxValue) {
-            int32(headCountMeta)
+        let defaultRopeBase = if arch.StartsWith("qwen", StringComparison.OrdinalIgnoreCase) {
+            1000000.0
         } else {
-            1
+            10000.0
         }
-        let metaKvHeadCount = if kvHeadCountMeta > 0L && kvHeadCountMeta <= int64(Int32.MaxValue) {
-            int32(kvHeadCountMeta)
+        let rawRopeTheta = ResolveRopeFreqBase(gguf, arch, defaultRopeBase)
+        let ropeTheta = if rawRopeTheta > 0.0 && !Double.IsNaN(rawRopeTheta) && !Double.IsInfinity(rawRopeTheta) {
+            rawRopeTheta
         } else {
-            metaHeadCount
+            defaultRopeBase
         }
+        if headCountMeta < 1L || headCountMeta > int64(Int32.MaxValue) {
+            throw InvalidOperationException("Invalid GGUF attention.head_count metadata: $headCountMeta")
+        }
+        if kvHeadCountMeta < 1L || kvHeadCountMeta > int64(Int32.MaxValue) {
+            throw InvalidOperationException("Invalid GGUF attention.head_count_kv metadata: $kvHeadCountMeta")
+        }
+        let metaHeadCount = int32(headCountMeta)
+        let metaKvHeadCount = int32(kvHeadCountMeta)
 
         let list = List[ManagedTransformerLayer]()
         var idx = 0
@@ -749,6 +757,7 @@ IDisposable {
 
             let layer = ManagedTransformerLayer()
             if let anInfo = gguf.TryGetTensor("$prefix.attn_norm.weight") {
+                Validate1DTensorLength(anInfo, d, "$prefix.attn_norm.weight")
                 let raw = gguf.ReadTensorBytes("$prefix.attn_norm.weight")
                 layer.AttnNorm = SelectiveLmHead.DequantizeRowToArray(raw, 0L, d, anInfo.Type)
             } else {
@@ -775,30 +784,26 @@ IDisposable {
             layer.AttnOutput = gguf.ReadTensorBytes("$prefix.attn_output.weight")
             layer.AttnOutputType = oInfo.Type
 
-            // Resolve Qwen3 attention geometry: head counts, per-head dimension, and RoPE theta.
-            let qDim = if qInfo.Dimensions.Length >= 2 {
-                int32(qInfo.Dimensions[0])
-            } else {
-                d
-            }
-            let kDim = if kInfo.Dimensions.Length >= 2 {
-                int32(kInfo.Dimensions[0])
-            } else {
-                d
-            }
-            let vDim = if vInfo.Dimensions.Length >= 2 {
-                int32(vInfo.Dimensions[0])
-            } else {
-                d
+            // GGUF 2D weight tensors use ggml layout [ne0, ne1] = [inDim, outDim]:
+            // attn_q/k/v have shape [embdDim, projDim] and attn_output has shape [qDim, embdDim].
+            let (qIn, qDim) = Read2DTensorShape(qInfo, "$prefix.attn_q.weight")
+            let (kIn, kDim) = Read2DTensorShape(kInfo, "$prefix.attn_k.weight")
+            let (vIn, vDim) = Read2DTensorShape(vInfo, "$prefix.attn_v.weight")
+            let (oIn, oOut) = Read2DTensorShape(oInfo, "$prefix.attn_output.weight")
+
+            if qIn != d || kIn != d || vIn != d || oIn != qDim || oOut != d {
+                throw InvalidOperationException(
+                    "Tensor '$prefix.attn_*.weight' shapes (q=[$qIn,$qDim], k=[$kIn,$kDim], v=[$vIn,$vDim], o=[$oIn,$oOut]) are inconsistent with embedding dimension $d"
+                )
             }
 
-            var headCount = metaHeadCount
-            if headCount < 1 || qDim % headCount != 0 {
-                headCount = 1
+            if qDim % metaHeadCount != 0 {
+                throw InvalidOperationException(
+                    "Tensor '$prefix.attn_q.weight' output dimension $qDim is not divisible by attention.head_count=$metaHeadCount"
+                )
             }
-            let headDim = qDim / headCount
-            var kvHeadCount = metaKvHeadCount
-            if kvHeadCount < 1 || headCount % kvHeadCount != 0 || kDim != headDim * kvHeadCount || vDim != kDim {
+            let headDim = qDim / metaHeadCount
+            if metaHeadCount % metaKvHeadCount != 0 || kDim != headDim * metaKvHeadCount || vDim != kDim {
                 throw InvalidOperationException(
                     "Tensor '$prefix.attn_*.weight' shapes (q=$qDim, k=$kDim, v=$vDim) are inconsistent with attention head metadata (head_count=$metaHeadCount, head_count_kv=$metaKvHeadCount)"
                 )
@@ -807,19 +812,21 @@ IDisposable {
             layer.QDim = qDim
             layer.KDim = kDim
             layer.VDim = vDim
-            layer.HeadCount = headCount
-            layer.KvHeadCount = kvHeadCount
+            layer.HeadCount = metaHeadCount
+            layer.KvHeadCount = metaKvHeadCount
             layer.HeadDim = headDim
             layer.RopeTheta = ropeTheta
 
             if gguf.HasTensor("$prefix.attn_q_norm.weight") {
                 if let qnInfo = gguf.TryGetTensor("$prefix.attn_q_norm.weight") {
+                    Validate1DTensorLength(qnInfo, headDim, "$prefix.attn_q_norm.weight")
                     let raw = gguf.ReadTensorBytes("$prefix.attn_q_norm.weight")
                     layer.QNorm = SelectiveLmHead.DequantizeRowToArray(raw, 0L, headDim, qnInfo.Type)
                 }
             }
             if gguf.HasTensor("$prefix.attn_k_norm.weight") {
                 if let knInfo = gguf.TryGetTensor("$prefix.attn_k_norm.weight") {
+                    Validate1DTensorLength(knInfo, headDim, "$prefix.attn_k_norm.weight")
                     let raw = gguf.ReadTensorBytes("$prefix.attn_k_norm.weight")
                     layer.KNorm = SelectiveLmHead.DequantizeRowToArray(raw, 0L, headDim, knInfo.Type)
                 }
@@ -866,6 +873,44 @@ IDisposable {
             arr[i] = list[i]
         }
         return arr
+    }
+
+    private func ResolveRopeFreqBase(gguf GgufFile, arch string, defaultBase float64) float64 {
+        let keys = []string{
+            "$arch.rope.freq_base",
+            "qwen3.rope.freq_base",
+            "$arch.rope.theta",
+            "qwen3.rope.theta"
+        }
+        for i in 0 ... keys.Length {
+            if gguf.FloatMetadata.TryGetValue(keys[i], out let fVal) {
+                return fVal
+            }
+            if gguf.IntMetadata.TryGetValue(keys[i], out let iVal) {
+                return float64(iVal)
+            }
+        }
+        return defaultBase
+    }
+
+    private func Read2DTensorShape(info GgufTensorInfo, name string)(inDim int32, outDim int32) {
+        if info.Dimensions.Length < 2 {
+            throw InvalidOperationException("Tensor '$name' must be 2D ([inDim, outDim])")
+        }
+        let d0 = info.Dimensions[0]
+        let d1 = info.Dimensions[1]
+        if d0 == 0UL || d0 > uint64(Int32.MaxValue) || d1 == 0UL || d1 > uint64(Int32.MaxValue) {
+            throw InvalidOperationException("Tensor '$name' has out-of-range dimensions [$d0, $d1]")
+        }
+        return int32(d0), int32(d1)
+    }
+
+    private func Validate1DTensorLength(info GgufTensorInfo, expected int32, name string) {
+        if info.Dimensions.Length < 1 || info.Dimensions[0] != uint64(expected) {
+            throw InvalidOperationException(
+                "Tensor '$name' length does not match expected dimension $expected"
+            )
+        }
     }
 
     private func ClampTokenId(tokenId int32) int32 {
