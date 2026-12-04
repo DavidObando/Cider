@@ -1361,4 +1361,26 @@ public class ServerLocalIpcAndHardeningTests {
         Assert.Equal(0, normalResult.ErrorStatusCode)
         Assert.Equal("hello world", normalResult.Body)
     }
+
+    @Fact
+    public func DispatchGate_BoundsDispatchedConnections_AndRejectsExcess() {
+        // The accept boundary bounds concurrently dispatched connection tasks at MaxInflight plus a
+        // small backlog, so a connection flood cannot accumulate unbounded queued tasks before
+        // MaxInflight admission rejects them.
+        using let server = SystemOneServer(DecisionClient(DeterministicLogitBackend(), "jev-1.13.0"), "jev-1.13.0")
+        server.MaxInflight = 2
+        // The dispatch backlog is 16, so the cap is MaxInflight + 16 = 18 slots.
+        for i in 0 ... 18 {
+            Assert.True(server.TryAcquireDispatchSlot())
+        }
+        // The next connection exceeds the cap and is rejected at the accept boundary.
+        Assert.False(server.TryAcquireDispatchSlot())
+        // Releasing a slot lets the next accepted connection through.
+        server.ReleaseDispatchSlot()
+        Assert.True(server.TryAcquireDispatchSlot())
+        // Release every held slot so the counter is left balanced.
+        for i in 0 ... 18 {
+            server.ReleaseDispatchSlot()
+        }
+    }
 }
