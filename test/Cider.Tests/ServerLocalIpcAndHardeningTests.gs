@@ -1341,4 +1341,24 @@ public class ServerLocalIpcAndHardeningTests {
             Assert.Contains(field, body)
         }
     }
+
+    @Fact
+    public async func TryReadHttpRequest_OversizedContentLength_AboveInt32_IsRejectedWithBounded413() {
+        // A Content-Length above Int32.MaxValue would wrap the int32 body length into a negative
+        // array allocation. The body limit is capped at a supported maximum so such requests are
+        // rejected with a bounded 413 instead of overflowing or allocating unbounded memory.
+        let oversized = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2147483648\r\n\r\n"
+        let oversizedBytes = Encoding.UTF8.GetBytes(oversized)
+        using let oversizedStream = MemoryStream(oversizedBytes)
+        let oversizedResult = await LocalSocketHttpTransport.TryReadHttpRequestAsync(oversizedStream, 4294967296L)
+        Assert.Equal(413, oversizedResult.ErrorStatusCode)
+
+        // A body within the capped limit still parses normally (the cap does not over-reject).
+        let normal = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\nhello world"
+        let normalBytes = Encoding.UTF8.GetBytes(normal)
+        using let normalStream = MemoryStream(normalBytes)
+        let normalResult = await LocalSocketHttpTransport.TryReadHttpRequestAsync(normalStream, 4294967296L)
+        Assert.Equal(0, normalResult.ErrorStatusCode)
+        Assert.Equal("hello world", normalResult.Body)
+    }
 }

@@ -104,6 +104,10 @@ public class StreamHttpReadResult {
 public shared class LocalSocketHttpTransport {
     public const DefaultMaxHeaderBytes int32 = 32768
     public let DefaultRequestReadTimeout TimeSpan = TimeSpan.FromSeconds(10.0)
+    // The request body is buffered as a single int32-indexed array, so the effective body limit
+    // is capped at this supported maximum. An oversized Content-Length is then rejected with a
+    // bounded 413 instead of overflowing the int32 body-length conversion.
+    private const MaxSupportedBodyBytes int64 = 67108864L
     private const AtFdcwd int32 = -100
     private const AtSymlinkNofollow int32 = 0x100
     private const StatxTypeModeAndIno uint32 = 0x103U
@@ -518,7 +522,7 @@ public shared class LocalSocketHttpTransport {
             DefaultMaxHeaderBytes
         }
         let bodyLimit = if maxBodyBytes > 0L {
-            maxBodyBytes
+            Math.Min(maxBodyBytes, MaxSupportedBodyBytes)
         } else {
             1048576L
         }
