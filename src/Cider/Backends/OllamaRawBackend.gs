@@ -20,6 +20,7 @@ public class OllamaRawBackend : ILogitBackend {
     public var MaxConcurrency int32 = 4
     public var MaxRetries int32 = 2
     public var RetryBaseDelayMs int32 = 50
+    public var MaxResponseBytes int64 = HttpResponseBody.DefaultMaxResponseBytes
     public let ExplicitConfiguration bool
     public var Logger ICiderLogger? = nil
 
@@ -329,9 +330,7 @@ public class OllamaRawBackend : ILogitBackend {
 
             using let response = httpClient.Send(reqMsg, cancellationToken)
             let statusCode = int32(response.StatusCode)
-            using let respStream = response.Content.ReadAsStream(cancellationToken)
-            using let reader = StreamReader(respStream, Encoding.UTF8)
-            let respText = reader.ReadToEnd()
+            let respText = HttpResponseBody.ReadBoundedUtf8(response.Content, MaxResponseBytes, cancellationToken)
 
             if statusCode >= 200 && statusCode < 300 {
                 return OllamaRawBackend.ParseGenerateResponse(respText, branch)
@@ -385,7 +384,7 @@ public class OllamaRawBackend : ILogitBackend {
 
             using let response = await httpClient.SendAsync(reqMsg, cancellationToken).ConfigureAwait(false)
             let statusCode = int32(response.StatusCode)
-            let respText = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)
+            let respText = await HttpResponseBody.ReadBoundedUtf8Async(response.Content, MaxResponseBytes, cancellationToken).ConfigureAwait(false)
 
             if statusCode >= 200 && statusCode < 300 {
                 return OllamaRawBackend.ParseGenerateResponse(respText, branch)

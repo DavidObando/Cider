@@ -37,6 +37,7 @@ public class SystemOneHttpBackend : ILogitBackend {
     public var ApiKey string? = nil
     public var MaxRetries int32 = 2
     public var RetryBaseDelayMs int32 = 50
+    public var MaxResponseBytes int64 = HttpResponseBody.DefaultMaxResponseBytes
     public let ExplicitConfiguration bool
     public var Logger ICiderLogger? = nil
 
@@ -246,9 +247,7 @@ public class SystemOneHttpBackend : ILogitBackend {
                     using let response = httpClient.Send(reqMsg, effectiveToken)
                     ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                     let statusCode = int32(response.StatusCode)
-                    using let respStream = response.Content.ReadAsStream(effectiveToken)
-                    using let reader = StreamReader(respStream, Encoding.UTF8)
-                    let respText = reader.ReadToEnd()
+                    let respText = HttpResponseBody.ReadBoundedUtf8(response.Content, MaxResponseBytes, effectiveToken)
 
                     if statusCode >= 200 && statusCode < 300 {
                         ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
@@ -363,7 +362,7 @@ public class SystemOneHttpBackend : ILogitBackend {
                     using let response = await httpClient.SendAsync(reqMsg, effectiveToken).ConfigureAwait(false)
                     ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                     let statusCode = int32(response.StatusCode)
-                    let respText = await response.Content.ReadAsStringAsync(effectiveToken).ConfigureAwait(false)
+                    let respText = await HttpResponseBody.ReadBoundedUtf8Async(response.Content, MaxResponseBytes, effectiveToken).ConfigureAwait(false)
 
                     if statusCode >= 200 && statusCode < 300 {
                         ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
