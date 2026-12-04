@@ -102,10 +102,15 @@ public class StateTokenBudgetingTests {
             let batch = PromptPlanner.Plan(req)
             let expectedPrefix = backend.CountTokens(batch.SharedPrefix, true, true)
             var expectedMaxSuffix = 0
+            var expectedMaxTotal = 0
             for b in batch.Branches {
                 let sTok = backend.CountTokens(b.QuestionSuffix, false, true)
                 if sTok > expectedMaxSuffix {
                     expectedMaxSuffix = sTok
+                }
+                let fTok = backend.CountTokens(batch.SharedPrefix + b.QuestionSuffix, true, true)
+                if fTok > expectedMaxTotal {
+                    expectedMaxTotal = fTok
                 }
             }
 
@@ -113,13 +118,97 @@ public class StateTokenBudgetingTests {
             Assert.Equal(2048, count.ContextWindowTokens)
             Assert.Equal(expectedPrefix, count.SharedPrefixTokens)
             Assert.Equal(expectedMaxSuffix, count.MaxBranchSuffixTokens)
-            Assert.Equal(expectedPrefix + expectedMaxSuffix, count.MaxTotalTokens)
+            Assert.Equal(expectedMaxTotal, count.MaxTotalTokens)
             Assert.True(count.StateTokens > 0)
             Assert.Equal(count.FixedOverheadTokens + count.StateTokens, count.MaxTotalTokens)
             Assert.Equal(2048 - count.FixedOverheadTokens, count.AvailableStateTokens)
             Assert.Equal(batch.Branches.Length, count.BranchCount)
             Assert.True(count.FitsContextWindow)
         }
+    }
+
+    @Fact
+    public func CountPromptTokens_BoundaryMergesAcrossPrefixSuffix_AreCountedNotSummed() {
+        let backend = DeterministicLogitBackend()
+        backend.ContextWindowTokens = 4096
+        let client = DecisionClient(backend, "jev-latest")
+
+        let req = MakeChoiceRequest(StateValue.FromText("Customer requests a refund for duplicate invoice #912."))
+        let batch = PromptPlanner.Plan(req)
+        let prefix = batch.SharedPrefix
+
+        // Simulate a BPE merge that exists only in the concatenated prompt: charge 6 extra
+        // tokens whenever the text is longer than the shared prefix and starts with it, which
+        // is true exactly for the complete prefix + QuestionSuffix prompts.
+        backend.TokenCounter = (text, addSpecial, parseSpecial) -> {
+            var count = (text.Length + 3) / 4
+            if text.Length > prefix.Length && text.StartsWith(prefix, StringComparison.Ordinal) {
+                count = count + 6
+            }
+            return count
+        }
+
+        let prefixTok = backend.CountTokens(prefix, true, true)
+        var maxSuffixTok = 0
+        var expectedMaxTotal = 0
+        for b in batch.Branches {
+            let sTok = backend.CountTokens(b.QuestionSuffix, false, true)
+            if sTok > maxSuffixTok {
+                maxSuffixTok = sTok
+            }
+            let fTok = backend.CountTokens(prefix + b.QuestionSuffix, true, true)
+            if fTok > expectedMaxTotal {
+                expectedMaxTotal = fTok
+            }
+        }
+
+        let count = client.CountPromptTokens(req)
+        Assert.Equal(expectedMaxTotal, count.MaxTotalTokens)
+        // The exact total must exceed the naive prefix + suffix sum, proving the boundary
+        // merge is captured rather than averaged away.
+        Assert.True(expectedMaxTotal > prefixTok + maxSuffixTok)
+        Assert.Equal(count.FixedOverheadTokens + count.StateTokens, count.MaxTotalTokens)
+    }
+
+    @Fact
+    public func PlanWithBudget_BoundaryMergeOverflow_IsRejected_WhenOnlyExactCountExceedsWindow() {
+        let backend = DeterministicLogitBackend()
+        let client = DecisionClient(backend, "jev-latest")
+
+        let req = MakeChoiceRequest(StateValue.FromText("Customer requests a refund for duplicate invoice #912."))
+        let batch = PromptPlanner.Plan(req)
+        let prefix = batch.SharedPrefix
+
+        backend.TokenCounter = (text, addSpecial, parseSpecial) -> {
+            var count = (text.Length + 3) / 4
+            if text.Length > prefix.Length && text.StartsWith(prefix, StringComparison.Ordinal) {
+                count = count + 6
+            }
+            return count
+        }
+
+        let prefixTok = backend.CountTokens(prefix, true, true)
+        var maxSuffixTok = 0
+        var exactMaxTotal = 0
+        for b in batch.Branches {
+            let sTok = backend.CountTokens(b.QuestionSuffix, false, true)
+            if sTok > maxSuffixTok {
+                maxSuffixTok = sTok
+            }
+            let fTok = backend.CountTokens(prefix + b.QuestionSuffix, true, true)
+            if fTok > exactMaxTotal {
+                exactMaxTotal = fTok
+            }
+        }
+
+        // Size the window so the naive prefix + suffix sum fits but the exact concatenated
+        // prompt does not; the old summed estimate would wrongly accept this request.
+        backend.ContextWindowTokens = prefixTok + maxSuffixTok
+        req.Options.StateTruncation = StateTruncationPolicy.Reject
+
+        let ex = Assert.Throws[StateTooLargeException](() -> client.Decide(req))
+        Assert.Equal(exactMaxTotal, ex.RequiredTokens)
+        Assert.True(exactMaxTotal > backend.ContextWindowTokens)
     }
 
     @Fact
@@ -873,7 +962,10 @@ public class StateTokenBudgetingTests {
 
     @Fact
     public func BudgetingAndCounting_AvoidMultiBranchFullPromptDuplication_AndHonorCancellation() {
-        // 128 KiB state * 128 questions * 2 permutations = 256 branches (~64 MiB if FullPrompt were materialized per branch).
+        // 128 KiB state * 128 questions * 2 permutations = 256 branches. Exact boundary-aware
+        // counting (#59) counts each complete prefix+QuestionSuffix, allocating a transient
+        // per-branch buffer (~64 MiB of UTF-16 concatenations here). The bounds below still
+        // catch a *retained* per-branch FullPrompt copy, which would add another ~64 MiB on top.
         let bigState = RepeatText("0123456789abcdef", 8192)
         let questions = [128]NamedQuestion
         for i in 0 ... 128 {
@@ -897,26 +989,26 @@ public class StateTokenBudgetingTests {
         req.Options.Permutations = 2
         req.Options.StateTruncation = StateTruncationPolicy.Reject
 
-        // 1. CountPromptTokens must not duplicate SharedPrefix across 256 branches.
+        // 1. CountPromptTokens counts exact prefix+suffix prompts without retaining per-branch copies.
         let countAllocBefore = GC.GetAllocatedBytesForCurrentThread()
         let count = client.CountPromptTokens(req)
         let countAllocDelta = GC.GetAllocatedBytesForCurrentThread() - countAllocBefore
         Assert.Equal(256, count.BranchCount)
         Assert.False(count.FitsContextWindow)
         Assert.True(
-            countAllocDelta < 16L * 1024L * 1024L,
-            "CountPromptTokens allocated $countAllocDelta bytes (expected < 16 MiB without per-branch FullPrompt copies)"
+            countAllocDelta < 96L * 1024L * 1024L,
+            "CountPromptTokens allocated $countAllocDelta bytes (expected < 96 MiB: transient exact-count buffers for 256 branches; retained FullPrompt copies would exceed this)"
         )
 
-        // 2. Rejected PlanWithBudget must not duplicate SharedPrefix across 256 branches either.
+        // 2. Rejected PlanWithBudget must not retain a planned batch (and thus per-branch FullPrompts) either.
         let rejectAllocBefore = GC.GetAllocatedBytesForCurrentThread()
         let rejectOutcome = client.TryDecideOutcome(req)
         let rejectAllocDelta = GC.GetAllocatedBytesForCurrentThread() - rejectAllocBefore
         Assert.Equal(DecisionStatus.StateTooLarge, rejectOutcome.Status)
         Assert.Null(backend.LastPlannedBatch)
         Assert.True(
-            rejectAllocDelta < 16L * 1024L * 1024L,
-            "Rejected TryDecideOutcome allocated $rejectAllocDelta bytes (expected < 16 MiB without per-branch FullPrompt copies)"
+            rejectAllocDelta < 96L * 1024L * 1024L,
+            "Rejected TryDecideOutcome allocated $rejectAllocDelta bytes (expected < 96 MiB: transient exact-count buffers; a retained batch would exceed this)"
         )
 
         // 3. Truncated PlanWithBudget only materializes FullPrompt after the prefix fits within 2,048 tokens.
@@ -927,8 +1019,8 @@ public class StateTokenBudgetingTests {
         Assert.True(truncResp.StateBudget.StateTruncated)
         Assert.True(truncResp.StateBudget.PromptTokensAfterBudgeting <= 2048)
         Assert.True(
-            truncAllocDelta < 20L * 1024L * 1024L,
-            "Truncated Decide allocated $truncAllocDelta bytes (expected < 20 MiB without pre-truncation FullPrompt copies)"
+            truncAllocDelta < 112L * 1024L * 1024L,
+            "Truncated Decide allocated $truncAllocDelta bytes (expected < 112 MiB: transient exact-count buffers; pre-truncation FullPrompt copies would exceed this)"
         )
 
         // 4. Cancellation triggered during budgeting/suffix counting aborts cleanly without invoking ScoreBatch.
@@ -1049,7 +1141,8 @@ public class StateTokenBudgetingTests {
         oversizedReq.Options.StateTruncation = StateTruncationPolicy.Reject
 
         // PlanWithBudget calls CountTokens 3 times for a 1-branch request:
-        // 1) initialPrefix, 2) branch[0].QuestionSuffix, 3) emptyPrefix.
+        // 1) full initialPrefix + branch[0].QuestionSuffix, 2) branch[0].QuestionSuffix,
+        // 3) emptyPrefix.
         // Cancel during the 3rd call (emptyPrefix) right before the overflow rejection check.
         using let syncCts = CancellationTokenSource()
         var syncCalls = 0

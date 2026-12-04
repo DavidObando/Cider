@@ -58,14 +58,19 @@ internal shared class StateBudgeter {
         let branches = PromptPlanner.PlanQuestionBranches(request, CancellationToken.None)
         let sharedPrefixTokens = tokenizer.CountTokens(sharedPrefix, addSpecialPrefix, true)
         let maxBranchSuffixTokens = ComputeMaxBranchSuffixTokens(branches, tokenizer, CancellationToken.None)
-        let maxTotalTokens = sharedPrefixTokens + maxBranchSuffixTokens
+        // Count each complete sharedPrefix + QuestionSuffix: BPE merges across the
+        // prefix/suffix boundary can make the summed counts diverge from the real prompt length.
+        let maxTotalTokens = ComputeMaxTotalTokens(sharedPrefix, branches, tokenizer, addSpecialPrefix, CancellationToken.None)
 
         let emptyFenced = FormatFencedState("", isRawText, nonce, layout.ControlTokens)
         let emptyPrefix = PromptPlanner.BuildSharedPrefix(request, emptyFenced, request.Options.Policy, layout)
         let emptyPrefixTokens = tokenizer.CountTokens(emptyPrefix, addSpecialPrefix, true)
 
+        // Fixed overhead stays the cheap empty-prefix + max-suffix estimate while
+        // MaxTotalTokens is the exact full-prompt count; state tokens are the remainder,
+        // keeping the breakdown additive with the exact total.
         let fixedOverheadTokens = emptyPrefixTokens + maxBranchSuffixTokens
-        let stateTokens = Math.Max(0, sharedPrefixTokens - emptyPrefixTokens)
+        let stateTokens = Math.Max(0, maxTotalTokens - fixedOverheadTokens)
         let availableStateTokens = if contextWindow > 0 {
             Math.Max(0, contextWindow - fixedOverheadTokens)
         } else {
@@ -109,18 +114,19 @@ internal shared class StateBudgeter {
         let initialPrefix = PromptPlanner.BuildSharedPrefix(request, initialFenced, request.Options.Policy, layout)
         cancellationToken.ThrowIfCancellationRequested()
 
-        let initialPrefixTokens = tokenizer.CountTokens(initialPrefix, addSpecialPrefix, true)
+        // Count each complete initialPrefix + QuestionSuffix: BPE merges across the
+        // prefix/suffix boundary can make the summed counts diverge from the real prompt length.
+        let initialMaxTotal = ComputeMaxTotalTokens(initialPrefix, branches, tokenizer, addSpecialPrefix, cancellationToken)
         cancellationToken.ThrowIfCancellationRequested()
         let maxBranchSuffixTokens = ComputeMaxBranchSuffixTokens(branches, tokenizer, cancellationToken)
         cancellationToken.ThrowIfCancellationRequested()
-        let initialMaxTotal = initialPrefixTokens + maxBranchSuffixTokens
 
         let emptyFenced = FormatFencedState("", isRawText, nonce, layout.ControlTokens)
         let emptyPrefix = PromptPlanner.BuildSharedPrefix(request, emptyFenced, request.Options.Policy, layout)
         let emptyPrefixTokens = tokenizer.CountTokens(emptyPrefix, addSpecialPrefix, true)
         cancellationToken.ThrowIfCancellationRequested()
         let fixedOverheadTokens = emptyPrefixTokens + maxBranchSuffixTokens
-        let originalStateTokens = Math.Max(0, initialPrefixTokens - emptyPrefixTokens)
+        let originalStateTokens = Math.Max(0, initialMaxTotal - fixedOverheadTokens)
         let availableStateTokens = if contextWindow > 0 {
             Math.Max(0, contextWindow - fixedOverheadTokens)
         } else {
@@ -198,16 +204,17 @@ internal shared class StateBudgeter {
             finalPayload = ""
             finalFenced = emptyFenced
             finalPrefix = emptyPrefix
-            finalPrefixTokens = emptyPrefixTokens
         }
 
-        let finalMaxTotal = finalPrefixTokens + maxBranchSuffixTokens
+        // Re-verify with each complete finalPrefix + QuestionSuffix so boundary BPE merges
+        // cannot let an oversized prompt pass the budget check.
+        let finalMaxTotal = ComputeMaxTotalTokens(finalPrefix, branches, tokenizer, addSpecialPrefix, cancellationToken)
         if finalMaxTotal > contextWindow {
             throw StateTooLargeException(contextWindow, finalMaxTotal, originalStateTokens, availableStateTokens)
         }
 
         let finalBatch = PromptPlanner.FinalizeBatch(request, nonce, finalPrefix, branches, cancellationToken)
-        let stateTokensUsed = Math.Max(0, finalPrefixTokens - emptyPrefixTokens)
+        let stateTokensUsed = Math.Max(0, finalMaxTotal - fixedOverheadTokens)
         let stateTokensDropped = Math.Max(0, originalStateTokens - stateTokensUsed)
         let budgetInfo = StateBudgetInfo(
             contextWindow,
@@ -279,6 +286,27 @@ internal shared class StateBudgeter {
             }
         }
         return maxSuffix
+    }
+
+    // Returns the maximum token count over each complete prefix + QuestionSuffix prompt. BPE
+    // tokenization of the concatenated prompt can differ at the prefix/suffix boundary, so
+    // summed prefix/suffix counts are not a safe proxy for the real prompt length.
+    private func ComputeMaxTotalTokens(
+        prefix string,
+        branches[]PlannedQuestionBranch,
+        tokenizer ITokenCountingBackend,
+        addSpecialPrefix bool,
+        cancellationToken CancellationToken
+    ) int32 {
+        var maxTotal = 0
+        for i in 0 ... branches.Length {
+            cancellationToken.ThrowIfCancellationRequested()
+            let tok = tokenizer.CountTokens(prefix + branches[i].QuestionSuffix, addSpecialPrefix, true)
+            if tok > maxTotal {
+                maxTotal = tok
+            }
+        }
+        return maxTotal
     }
 
     private func MeasurePrefixTokens(
