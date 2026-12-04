@@ -1382,5 +1382,53 @@ public class ServerLocalIpcAndHardeningTests {
         for i in 0 ... 18 {
             server.ReleaseDispatchSlot()
         }
+
+        // Negative MaxInflight clamps to 0 rather than reducing the backlog cap below DispatchBacklog.
+        server.MaxInflight = -5
+        for i in 0 ... 16 {
+            Assert.True(server.TryAcquireDispatchSlot())
+        }
+        Assert.False(server.TryAcquireDispatchSlot())
+        for i in 0 ... 16 {
+            server.ReleaseDispatchSlot()
+        }
+    }
+
+    @Fact
+    public async func HttpAcceptLoop_RejectsWith503_WhenDispatchGateIsSaturated_AndReleasesSlotAfterCompletion() {
+        using let server = SystemOneServer(DecisionClient(DeterministicLogitBackend(), "jev-1.13.0"), "jev-1.13.0")
+        server.MaxInflight = 2
+        let port = server.Start(0)
+        using let httpClient = HttpClient()
+        let url = "http://127.0.0.1:$port/health"
+
+        var held = 0
+        try {
+            // Saturate all 18 dispatch slots (MaxInflight=2 + DispatchBacklog=16).
+            for i in 0 ... 18 {
+                Assert.True(server.TryAcquireDispatchSlot())
+                held = held + 1
+            }
+
+            // While saturated, the live HTTP accept loop rejects excess requests with 503.
+            using let rejected = await httpClient.GetAsync(url)
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, rejected.StatusCode)
+
+            // Free exactly one dispatch slot; two sequential requests must both succeed with 200,
+            // proving ProcessHttpContextDispatchedAsync releases its slot in finally.
+            server.ReleaseDispatchSlot()
+            held = held - 1
+
+            using let ok1 = await httpClient.GetAsync(url)
+            Assert.Equal(HttpStatusCode.OK, ok1.StatusCode)
+
+            using let ok2 = await httpClient.GetAsync(url)
+            Assert.Equal(HttpStatusCode.OK, ok2.StatusCode)
+        } finally {
+            for i in 0 ... held {
+                server.ReleaseDispatchSlot()
+            }
+            server.Stop()
+        }
     }
 }

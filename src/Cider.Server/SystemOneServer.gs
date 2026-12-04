@@ -46,7 +46,7 @@ public class SystemOneServer : IDisposable {
     // so a connection flood cannot accumulate unbounded queued tasks before MaxInflight admission
     // rejects them. The effective cap tracks MaxInflight plus a small backlog for in-flight
     // transitions; excess connections are rejected at the accept boundary instead of dispatched.
-    private var currentDispatched int32 = 0
+    private var currentDispatched int64 = 0L
     private const DispatchBacklog int32 = 16
     private var listener HttpListener? = nil
     private var boundUnixSocket BoundUnixSocket? = nil
@@ -805,8 +805,13 @@ public class SystemOneServer : IDisposable {
     // accept boundary can reject the excess instead of queueing unbounded work.
     internal func TryAcquireDispatchSlot() bool {
         let dispatched = Interlocked.Increment(ref currentDispatched)
-        let dispatchCap = int64(MaxInflight) + int64(DispatchBacklog)
-        if int64(dispatched) > dispatchCap {
+        let effectiveMaxInflight = if MaxInflight > 0 {
+            int64(MaxInflight)
+        } else {
+            0L
+        }
+        let dispatchCap = effectiveMaxInflight + int64(DispatchBacklog)
+        if dispatched > dispatchCap {
             Interlocked.Decrement(ref currentDispatched)
             return false
         }
@@ -828,7 +833,14 @@ public class SystemOneServer : IDisposable {
                     } catch (Exception) { }
                     continue
                 }
-                Task.Run(() -> ProcessUnixClientSocketDispatchedAsync(clientSocket, cancellationToken))
+                try {
+                    Task.Run(() -> ProcessUnixClientSocketDispatchedAsync(clientSocket, cancellationToken))
+                } catch (Exception) {
+                    ReleaseDispatchSlot()
+                    try {
+                        clientSocket.Dispose()
+                    } catch (Exception) { }
+                }
             } catch (OperationCanceledException) {
                 break
             } catch (ObjectDisposedException) {
@@ -895,7 +907,14 @@ public class SystemOneServer : IDisposable {
                     } catch (Exception) { }
                     continue
                 }
-                Task.Run(() -> ProcessNamedPipeClientDispatchedAsync(pipe, cancellationToken))
+                try {
+                    Task.Run(() -> ProcessNamedPipeClientDispatchedAsync(pipe, cancellationToken))
+                } catch (Exception) {
+                    ReleaseDispatchSlot()
+                    try {
+                        pipe.Dispose()
+                    } catch (Exception) { }
+                }
             } catch (OperationCanceledException) {
                 try {
                     pipe.Dispose()
@@ -1098,7 +1117,15 @@ public class SystemOneServer : IDisposable {
                     } catch (Exception) { }
                     continue
                 }
-                Task.Run(() -> ProcessHttpContextDispatchedAsync(ctx, cancellationToken))
+                try {
+                    Task.Run(() -> ProcessHttpContextDispatchedAsync(ctx, cancellationToken))
+                } catch (Exception) {
+                    ReleaseDispatchSlot()
+                    try {
+                        ctx.Response.StatusCode = 503
+                        ctx.Response.Close()
+                    } catch (Exception) { }
+                }
             } catch (HttpListenerException) {
                 break
             } catch (ObjectDisposedException) {
@@ -1221,8 +1248,8 @@ public class SystemOneServer : IDisposable {
         tooLarge bool,
         body string
     ) {
-        let limit = if maxBytes > 0L && maxBytes <= 67108864L {
-            int32(maxBytes)
+        let limit = if maxBytes > 0L {
+            int32(Math.Min(maxBytes, 67108864L))
         } else {
             1048576
         }
