@@ -244,7 +244,7 @@ public class SystemOneHttpBackend : ILogitBackend {
                     let remainingMs = ComputeRemainingHeaderTimeoutMs(callDeadline)
                     using let reqMsg = BuildHttpRequest(url, requestJson, remainingMs)
 
-                    using let response = httpClient.Send(reqMsg, effectiveToken)
+                    using let response = httpClient.Send(reqMsg, HttpCompletionOption.ResponseHeadersRead, effectiveToken)
                     ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                     let statusCode = int32(response.StatusCode)
                     let respText = HttpResponseBody.ReadBoundedUtf8(response.Content, MaxResponseBytes, effectiveToken)
@@ -359,7 +359,7 @@ public class SystemOneHttpBackend : ILogitBackend {
                     let remainingMs = ComputeRemainingHeaderTimeoutMs(callDeadline)
                     using let reqMsg = BuildHttpRequest(url, requestJson, remainingMs)
 
-                    using let response = await httpClient.SendAsync(reqMsg, effectiveToken).ConfigureAwait(false)
+                    using let response = await httpClient.SendAsync(reqMsg, HttpCompletionOption.ResponseHeadersRead, effectiveToken).ConfigureAwait(false)
                     ThrowIfLocalCancelledOrExpired(cancellationToken, deadlineTimer, callDeadline)
                     let statusCode = int32(response.StatusCode)
                     let respText = await HttpResponseBody.ReadBoundedUtf8Async(response.Content, MaxResponseBytes, effectiveToken).ConfigureAwait(false)

@@ -328,7 +328,7 @@ public class OllamaRawBackend : ILogitBackend {
             using let reqMsg = HttpRequestMessage(HttpMethod.Post, url)
             reqMsg.Content = StringContent(requestJson, Encoding.UTF8, "application/json")
 
-            using let response = httpClient.Send(reqMsg, cancellationToken)
+            using let response = httpClient.Send(reqMsg, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
             let statusCode = int32(response.StatusCode)
             let respText = HttpResponseBody.ReadBoundedUtf8(response.Content, MaxResponseBytes, cancellationToken)
 
@@ -382,7 +382,7 @@ public class OllamaRawBackend : ILogitBackend {
             using let reqMsg = HttpRequestMessage(HttpMethod.Post, url)
             reqMsg.Content = StringContent(requestJson, Encoding.UTF8, "application/json")
 
-            using let response = await httpClient.SendAsync(reqMsg, cancellationToken).ConfigureAwait(false)
+            using let response = await httpClient.SendAsync(reqMsg, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false)
             let statusCode = int32(response.StatusCode)
             let respText = await HttpResponseBody.ReadBoundedUtf8Async(response.Content, MaxResponseBytes, cancellationToken).ConfigureAwait(false)
 
