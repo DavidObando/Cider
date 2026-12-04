@@ -52,6 +52,136 @@ public class GgufAndSelectiveHeadTests {
     }
 
     @Fact
+    public func Qwen3ManagedBackend_LayeredGguf_LoadsHeadGeometryAndScoresWithRopeAndGqa() {
+        let tokens = []string{"A", "B"}
+        let embdDim = 16
+        let vocabSize = tokens.Length
+
+        // Token embeddings: "A" is a +0.25 row and "B" a -0.25 row. Output rows are irrelevant here;
+        // the attention weights below are zero so the residual stream passes the embedding through.
+        let embdValues = [vocabSize * embdDim]float32
+        let rowSigns = []float32{0.25F, -0.25F}
+        for r in 0 ... vocabSize {
+            for d in 0 ... embdDim {
+                embdValues[r * embdDim + d] = rowSigns[r]
+            }
+        }
+        let outValues = [vocabSize * embdDim]float32
+        for i in 0 ... outValues.Length {
+            outValues[i] = 0.01F
+        }
+
+        // Two compact layers with grouped-query geometry: 2 query heads of 16 dims sharing 1 KV head.
+        let list = List[GgufSyntheticTensor]()
+        list.Add(GgufWriter.CreateF32Tensor("token_embd.weight", []uint64{uint64(vocabSize), uint64(embdDim)}, embdValues))
+        list.Add(GgufWriter.CreateF32Tensor("output.weight", []uint64{uint64(vocabSize), uint64(embdDim)}, outValues))
+        for blk in 0 ... 2 {
+            let prefix = "blk.$blk"
+            let qValues = [32 * embdDim]float32
+            let kValues = [16 * embdDim]float32
+            let vValues = [16 * embdDim]float32
+            let oValues = [embdDim * 32]float32
+            for i in 0 ... qValues.Length {
+                qValues[i] = 0.01F * float32((i % 5) - 2)
+            }
+            for i in 0 ... kValues.Length {
+                kValues[i] = 0.01F * float32((i % 3) - 1)
+            }
+            list.Add(GgufWriter.CreateF32Tensor("$prefix.attn_q.weight", []uint64{32UL, uint64(embdDim)}, qValues))
+            list.Add(GgufWriter.CreateF32Tensor("$prefix.attn_k.weight", []uint64{16UL, uint64(embdDim)}, kValues))
+            list.Add(GgufWriter.CreateF32Tensor("$prefix.attn_v.weight", []uint64{16UL, uint64(embdDim)}, vValues))
+            list.Add(GgufWriter.CreateF32Tensor("$prefix.attn_output.weight", []uint64{uint64(embdDim), 32UL}, oValues))
+        }
+        let tensors = [list.Count]GgufSyntheticTensor
+        for i in 0 ... list.Count {
+            tensors[i] = list[i]
+        }
+
+        let headMeta = map[string, uint32]{
+            "qwen3.attention.head_count": 2U,
+            "qwen3.attention.head_count_kv": 1U
+        }
+        let ggufBytes = GgufWriter.BuildSyntheticGguf(
+            tokens,
+            []string{},
+            tensors,
+            "qwen3",
+            embdDim,
+            32,
+            nil,
+            headMeta
+        )
+
+        using let backend = Qwen3ManagedBackend.FromBytes(ggufBytes)
+        Assert.Equal(2, backend.LoadedLayerCount)
+
+        // With zero V/O projections the residual stream passes the embedding through unchanged,
+        // so the normalized hidden state must be the unit-scaled embedding row (+1 for "A", -1 for "B").
+        let hiddenA = backend.ComputeNormalizedHiddenState([]int32{0})
+        let hiddenB = backend.ComputeNormalizedHiddenState([]int32{1})
+        for d in 0 ... embdDim {
+            Assert.True(Math.Abs(hiddenA[d] - 1.0F) < 1e-3)
+            Assert.True(Math.Abs(hiddenB[d] + 1.0F) < 1e-3)
+        }
+
+        // End-to-end decisions on the layered model stay well-formed (probabilities sum to 1).
+        let client = DecisionClient(backend, "cider-synthetic-qwen3")
+        let req = DecisionRequest.Create(
+            "cider-synthetic-qwen3",
+            "AB",
+            NamedQuestion("route", Question.ChoiceFromKeys("Classify.", "A", "B"))
+        )
+        let resp = client.Decide(req)
+        let ans = resp.GetAnswer("route")
+        Assert.NotNull(ans)
+        if let ca = ans {
+            var total = 0.0
+            for _, p in ca.ChoiceProbabilities {
+                Assert.True(p >= 0.0)
+                total = total + p
+            }
+            Assert.True(Math.Abs(total - 1.0) < 1e-9)
+        }
+    }
+
+    @Fact
+    public func Qwen3ManagedBackend_LayeredGguf_RejectsInconsistentHeadMetadata() {
+        let tokens = []string{"A", "B"}
+        let embdDim = 16
+        let embdValues = [2 * embdDim]float32
+        for i in 0 ... embdValues.Length {
+            embdValues[i] = 0.25F
+        }
+        let qValues = [32 * embdDim]float32
+        let kValues = [16 * embdDim]float32
+        let oValues = [embdDim * 32]float32
+
+        let tensors = []GgufSyntheticTensor{
+            GgufWriter.CreateF32Tensor("token_embd.weight", []uint64{2UL, uint64(embdDim)}, embdValues),
+            GgufWriter.CreateF32Tensor("output.weight", []uint64{2UL, uint64(embdDim)}, oValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_q.weight", []uint64{32UL, uint64(embdDim)}, qValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_k.weight", []uint64{16UL, uint64(embdDim)}, kValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_v.weight", []uint64{16UL, uint64(embdDim)}, kValues),
+            GgufWriter.CreateF32Tensor("blk.0.attn_output.weight", []uint64{uint64(embdDim), 32UL}, oValues)
+        }
+
+        // head_count_kv=2 with a single 16-row K projection is inconsistent and must be rejected
+        // instead of silently scoring with a wrong head layout.
+        let badMeta = map[string, uint32]{
+            "qwen3.attention.head_count": 2U,
+            "qwen3.attention.head_count_kv": 2U
+        }
+        var threw = false
+        try {
+            let bytes = GgufWriter.BuildSyntheticGguf(tokens, []string{}, tensors, "qwen3", embdDim, 32, nil, badMeta)
+            let _ = Qwen3ManagedBackend.FromBytes(bytes)
+        } catch (InvalidOperationException) {
+            threw = true
+        }
+        Assert.True(threw)
+    }
+
+    @Fact
     public func GgufTokenizer_EncodesSpecialTokens_And_EnforcesSingleTokenLabels() {
         let ggufBytes = BuildTestSyntheticGguf()
         using let gguf = GgufFile.FromBytes(ggufBytes)

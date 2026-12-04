@@ -25,6 +25,20 @@ public class ManagedTransformerLayer {
     public var FfnDown[]uint8 = []uint8{}
     public var FfnDownType GgmlType = GgmlType.F32
     public var FfnDim int32 = 0
+
+    // Qwen3 attention geometry: Q/K/V projections emit HeadCount (resp. KvHeadCount) heads
+    // of HeadDim elements each, and rotary position embeddings use RopeTheta.
+    public var QDim int32 = 0
+    public var KDim int32 = 0
+    public var VDim int32 = 0
+    public var HeadCount int32 = 1
+    public var KvHeadCount int32 = 1
+    public var HeadDim int32 = 0
+    public var RopeTheta float64 = 10000.0
+
+    // Optional per-head Q/K RMSNorm weights (length HeadDim), applied before RoPE.
+    public var QNorm([]float32)? = nil
+    public var KNorm([]float32)? = nil
 }
 
 // Pure managed G# ILogitBackend that loads GGUF v3 weights directly and scores PlannedPromptBatch
@@ -250,6 +264,9 @@ IDisposable {
     public prop Gguf GgufFile -> ggufFile
     public prop Tokenizer GgufTokenizer -> tokenizer
     public prop EmbeddingDimension int32 -> embdDim
+
+    // Number of transformer layers actually loaded for the managed forward pass.
+    public prop LoadedLayerCount int32 -> layers.Length
     public prop VocabSize int32 -> vocabSize
     public prop ContextWindowTokens int32 {
         get -> contextWindowTokens
@@ -505,42 +522,70 @@ IDisposable {
         let qVectors = [seqLen][]float32
         let kVectors = [seqLen][]float32
         let vVectors = [seqLen][]float32
-        let invSqrtDim = float32(1.0 / Math.Sqrt(float64(embdDim)))
 
         for l in 0 ... layers.Length {
             cancellationToken.ThrowIfCancellationRequested()
             let layer = layers[l]
 
+            // Inverse rotary frequencies for RoPE: 1 / theta^(2i / headDim), i in [0, headDim/2).
+            let ropeHalfDim = layer.HeadDim / 2
+            let invFrequencies = [ropeHalfDim]float64
+            for i in 0 ... ropeHalfDim {
+                invFrequencies[i] = 1.0 / Math.Pow(layer.RopeTheta, float64(2 * i) / float64(layer.HeadDim))
+            }
+
             for t in 0 ... seqLen {
                 cancellationToken.ThrowIfCancellationRequested()
                 let normed = SelectiveLmHead.RmsNorm(states[t], layer.AttnNorm, rmsEpsilon)
-                qVectors[t] = MatVecMul(layer.AttnQ, layer.AttnQType, embdDim, embdDim, normed)
-                kVectors[t] = MatVecMul(layer.AttnK, layer.AttnKType, embdDim, embdDim, normed)
-                vVectors[t] = MatVecMul(layer.AttnV, layer.AttnVType, embdDim, embdDim, normed)
+                qVectors[t] = MatVecMul(layer.AttnQ, layer.AttnQType, layer.QDim, embdDim, normed)
+                kVectors[t] = MatVecMul(layer.AttnK, layer.AttnKType, layer.KDim, embdDim, normed)
+                vVectors[t] = MatVecMul(layer.AttnV, layer.AttnVType, layer.VDim, embdDim, normed)
+            }
+
+            // Per-head Q/K RMSNorm (when present) followed by rotary position embeddings,
+            // computed once per position so every causal step sees the rotated keys.
+            let qRotated = [seqLen][]float32
+            let kRotated = [seqLen][]float32
+            for t in 0 ... seqLen {
+                qRotated[t] = PrepareQKHeads(qVectors[t], layer.QNorm, t, layer.HeadCount, layer, invFrequencies)
+                kRotated[t] = PrepareQKHeads(kVectors[t], layer.KNorm, t, layer.KvHeadCount, layer, invFrequencies)
             }
 
             let nextStates = [seqLen][]float32
+            let invSqrtHeadDim = float32(1.0 / Math.Sqrt(float64(layer.HeadDim)))
             for t in 0 ... seqLen {
                 cancellationToken.ThrowIfCancellationRequested()
-                let scores = [t + 1]float64
-                for s in 0 ... t + 1 {
-                    var dot = 0.0F
-                    for d in 0 ... embdDim {
-                        dot = dot + qVectors[t][d] * kVectors[s][d]
+
+                let attnWeighted = [layer.QDim]float32
+                for h in 0 ... layer.HeadCount {
+                    // Grouped-query attention: map each query head onto its shared KV head.
+                    let kvHead = if layer.KvHeadCount == layer.HeadCount {
+                        h
+                    } else {
+                        h * layer.KvHeadCount / layer.HeadCount
                     }
-                    scores[s] = float64(dot * invSqrtDim)
+                    let qBase = h * layer.HeadDim
+                    let kvBase = kvHead * layer.HeadDim
+
+                    let scores = [t + 1]float64
+                    for s in 0 ... t + 1 {
+                        var dot = 0.0F
+                        for i in 0 ... layer.HeadDim {
+                            dot = dot + qRotated[t][qBase + i] * kRotated[s][kvBase + i]
+                        }
+                        scores[s] = float64(dot * invSqrtHeadDim)
+                    }
+
+                    let attnWeights = DecisionMath.Softmax(scores, 1.0)
+                    for s in 0 ... t + 1 {
+                        let w = float32(attnWeights[s])
+                        for i in 0 ... layer.HeadDim {
+                            attnWeighted[qBase + i] = attnWeighted[qBase + i] + w * vVectors[s][kvBase + i]
+                        }
+                    }
                 }
 
-                let attnWeights = DecisionMath.Softmax(scores, 1.0)
-                let attnWeighted = [embdDim]float32
-                for s in 0 ... t + 1 {
-                    let w = float32(attnWeights[s])
-                    for d in 0 ... embdDim {
-                        attnWeighted[d] = attnWeighted[d] + w * vVectors[s][d]
-                    }
-                }
-
-                let attnProj = MatVecMul(layer.AttnOutput, layer.AttnOutputType, embdDim, embdDim, attnWeighted)
+                let attnProj = MatVecMul(layer.AttnOutput, layer.AttnOutputType, embdDim, layer.QDim, attnWeighted)
                 let postAttn = [embdDim]float32
                 for d in 0 ... embdDim {
                     postAttn[d] = states[t][d] + attnProj[d]
@@ -571,6 +616,51 @@ IDisposable {
         }
 
         return states[seqLen - 1]
+    }
+
+    // Applies optional per-head Q/K RMSNorm and rotary position embeddings to a Q or K projection,
+    // producing one vector of headCount * HeadDim elements with each head independently rotated.
+    private func PrepareQKHeads(
+        projection[]float32,
+        norm([]float32)?,
+        position int32,
+        headCount int32,
+        layer ManagedTransformerLayer,
+        invFrequencies[]float64
+    )[]float32 {
+        let output = [projection.Length]float32
+        let headDim = layer.HeadDim
+        let rotate = headDim >= 2 && invFrequencies.Length == headDim / 2
+
+        for h in 0 ... headCount {
+            let base = h * headDim
+            var head = [headDim]float32
+            for i in 0 ... headDim {
+                head[i] = projection[base + i]
+            }
+
+            if let w = norm {
+                head = SelectiveLmHead.RmsNorm(head, w, rmsEpsilon)
+            }
+
+            if rotate {
+                let half = headDim / 2
+                for i in 0 ... half {
+                    let angle = float64(position) * invFrequencies[i]
+                    let cosv = Math.Cos(angle)
+                    let sinv = Math.Sin(angle)
+                    let x1 = float64(head[i])
+                    let x2 = float64(head[i + half])
+                    head[i] = float32(x1 * cosv - x2 * sinv)
+                    head[i + half] = float32(x2 * cosv + x1 * sinv)
+                }
+            }
+
+            for i in 0 ... headDim {
+                output[base + i] = head[i]
+            }
+        }
+        return output
     }
 
     private func MatVecMul(
@@ -628,6 +718,24 @@ IDisposable {
             return []ManagedTransformerLayer{}
         }
 
+        let arch = gguf.GetArchitecture()
+        let headCountMeta = gguf.GetInt64("$arch.attention.head_count", gguf.GetInt64("qwen3.attention.head_count", 1L))
+        let kvHeadCountMeta = gguf.GetInt64(
+            "$arch.attention.head_count_kv",
+            gguf.GetInt64("qwen3.attention.head_count_kv", headCountMeta)
+        )
+        let ropeTheta = gguf.GetFloat64("$arch.rope.theta", gguf.GetFloat64("qwen3.rope.theta", 10000.0))
+        let metaHeadCount = if headCountMeta > 0L && headCountMeta <= int64(Int32.MaxValue) {
+            int32(headCountMeta)
+        } else {
+            1
+        }
+        let metaKvHeadCount = if kvHeadCountMeta > 0L && kvHeadCountMeta <= int64(Int32.MaxValue) {
+            int32(kvHeadCountMeta)
+        } else {
+            metaHeadCount
+        }
+
         let list = List[ManagedTransformerLayer]()
         var idx = 0
         while idx < 8 {
@@ -666,6 +774,56 @@ IDisposable {
             let oInfo = gguf.Tensors["$prefix.attn_output.weight"]
             layer.AttnOutput = gguf.ReadTensorBytes("$prefix.attn_output.weight")
             layer.AttnOutputType = oInfo.Type
+
+            // Resolve Qwen3 attention geometry: head counts, per-head dimension, and RoPE theta.
+            let qDim = if qInfo.Dimensions.Length >= 2 {
+                int32(qInfo.Dimensions[0])
+            } else {
+                d
+            }
+            let kDim = if kInfo.Dimensions.Length >= 2 {
+                int32(kInfo.Dimensions[0])
+            } else {
+                d
+            }
+            let vDim = if vInfo.Dimensions.Length >= 2 {
+                int32(vInfo.Dimensions[0])
+            } else {
+                d
+            }
+
+            var headCount = metaHeadCount
+            if headCount < 1 || qDim % headCount != 0 {
+                headCount = 1
+            }
+            let headDim = qDim / headCount
+            var kvHeadCount = metaKvHeadCount
+            if kvHeadCount < 1 || headCount % kvHeadCount != 0 || kDim != headDim * kvHeadCount || vDim != kDim {
+                throw InvalidOperationException(
+                    "Tensor '$prefix.attn_*.weight' shapes (q=$qDim, k=$kDim, v=$vDim) are inconsistent with attention head metadata (head_count=$metaHeadCount, head_count_kv=$metaKvHeadCount)"
+                )
+            }
+
+            layer.QDim = qDim
+            layer.KDim = kDim
+            layer.VDim = vDim
+            layer.HeadCount = headCount
+            layer.KvHeadCount = kvHeadCount
+            layer.HeadDim = headDim
+            layer.RopeTheta = ropeTheta
+
+            if gguf.HasTensor("$prefix.attn_q_norm.weight") {
+                if let qnInfo = gguf.TryGetTensor("$prefix.attn_q_norm.weight") {
+                    let raw = gguf.ReadTensorBytes("$prefix.attn_q_norm.weight")
+                    layer.QNorm = SelectiveLmHead.DequantizeRowToArray(raw, 0L, headDim, qnInfo.Type)
+                }
+            }
+            if gguf.HasTensor("$prefix.attn_k_norm.weight") {
+                if let knInfo = gguf.TryGetTensor("$prefix.attn_k_norm.weight") {
+                    let raw = gguf.ReadTensorBytes("$prefix.attn_k_norm.weight")
+                    layer.KNorm = SelectiveLmHead.DequantizeRowToArray(raw, 0L, headDim, knInfo.Type)
+                }
+            }
 
             if gguf.HasTensor("$prefix.ffn_gate.weight") && gguf.HasTensor("$prefix.ffn_up.weight") && gguf.HasTensor(
                 "$prefix.ffn_down.weight"
