@@ -6,7 +6,7 @@ import System.IO
 import System.Reflection
 import System.Runtime.InteropServices
 
-// Sequential C struct matching struct llama_model_params in llama.h (0.9.0, 64-bit ARM64/x86_64, 80 bytes).
+// Sequential C struct matching struct llama_model_params in llama.h (1.1.1, 64-bit ARM64/x86_64, 80 bytes).
 @StructLayout(LayoutKind.Sequential)
 public struct LlamaModelParams {
     public var devices nint
@@ -30,7 +30,7 @@ public struct LlamaModelParams {
     public var _pad1 uint16
 }
 
-// Sequential C struct matching struct llama_context_params in llama.h (0.9.0, 64-bit ARM64/x86_64, 168 bytes).
+// Sequential C struct matching struct llama_context_params in llama.h (1.1.1, 64-bit ARM64/x86_64, 176 bytes).
 @StructLayout(LayoutKind.Sequential)
 public struct LlamaContextParams {
     public var n_ctx uint32
@@ -54,12 +54,14 @@ public struct LlamaContextParams {
     public var yarn_beta_fast float32
     public var yarn_beta_slow float32
     public var yarn_orig_ctx uint32
-    public var defrag_thold float32
+    public var _pad0 uint32
     public var cb_eval nint
     public var cb_eval_user_data nint
     public var type_k int32
     public var type_v int32
     public var moe_cache_size nuint
+    public var moe_cache_cpu_share float32
+    public var _pad1 uint32
     public var abort_callback nint
     public var abort_callback_data nint
     public var embeddings uint8
@@ -68,13 +70,13 @@ public struct LlamaContextParams {
     public var op_offload uint8
     public var swa_full uint8
     public var kv_unified uint8
-    public var _pad0 uint16
+    public var _pad2 uint16
     public var samplers nint
     public var n_samplers nuint
     public var ctx_other nint
 }
 
-// Sequential C struct matching struct llama_batch in llama.h (0.9.0, 64-bit ARM64/x86_64, 56 bytes).
+// Sequential C struct matching struct llama_batch in llama.h (1.1.1, 64-bit ARM64/x86_64, 56 bytes).
 @StructLayout(LayoutKind.Sequential)
 public struct LlamaBatch {
     public var n_tokens int32
@@ -87,7 +89,7 @@ public struct LlamaBatch {
     public var logits nint
 }
 
-// Sequential C struct matching struct llama_token_data in llama.h (0.9.0, 12 bytes).
+// Sequential C struct matching struct llama_token_data in llama.h (1.1.1, 12 bytes).
 @StructLayout(LayoutKind.Sequential)
 public struct LlamaTokenData {
     public var id int32
@@ -95,7 +97,7 @@ public struct LlamaTokenData {
     public var p float32
 }
 
-// Sequential C struct matching struct llama_token_data_array in llama.h (0.9.0, 64-bit, 32 bytes).
+// Sequential C struct matching struct llama_token_data_array in llama.h (1.1.1, 64-bit, 32 bytes).
 @StructLayout(LayoutKind.Sequential)
 public struct LlamaTokenDataArray {
     public var data nint
@@ -107,7 +109,7 @@ public struct LlamaTokenDataArray {
     public var _pad2 uint32
 }
 
-// Sequential C struct matching struct llama_sampler_chain_params in llama.h (0.9.0, 1 byte).
+// Sequential C struct matching struct llama_sampler_chain_params in llama.h (1.1.1, 1 byte).
 @StructLayout(LayoutKind.Sequential)
 public struct LlamaSamplerChainParams {
     public var no_perf uint8
@@ -136,9 +138,9 @@ internal delegate GgmlBackendScoreCallback() int32;
 @UnmanagedFunctionPointer(CallingConvention.Cdecl)
 internal delegate GgmlBackendInitCallback() nint;
 
-// Low-level P/Invoke bindings to libllama (llama.cpp 0.9.0) with automatic macOS Homebrew dylib resolution.
+// Low-level P/Invoke bindings to libllama (llama.cpp 1.1.1) with automatic macOS Homebrew dylib resolution.
 public shared class LlamaCppInterop {
-    public const EXPECTED_LLAMA_RELEASE string = "b12110"
+    public const EXPECTED_LLAMA_RELEASE string = "b12977"
     public const EXPECTED_GGML_BACKEND_API_VERSION int32 = 3
 
     public const LLAMA_TOKEN_NULL int32 = -1
@@ -149,7 +151,7 @@ public shared class LlamaCppInterop {
     public const LLAMA_STATE_SEQ_FLAGS_ON_DEVICE uint32 = 2U
     public const LLAMA_DEFAULT_SEED uint32 = 0xFFFFFFFFU
 
-    // enum llama_pooling_type values from llama.h (b12110).
+    // enum llama_pooling_type values from llama.h (b12977).
     public const LLAMA_POOLING_TYPE_UNSPECIFIED int32 = -1
     public const LLAMA_POOLING_TYPE_NONE int32 = 0
     public const LLAMA_POOLING_TYPE_MEAN int32 = 1
@@ -157,12 +159,12 @@ public shared class LlamaCppInterop {
     public const LLAMA_POOLING_TYPE_LAST int32 = 3
     public const LLAMA_POOLING_TYPE_RANK int32 = 4
 
-    // enum llama_attention_type values from llama.h (b12110).
+    // enum llama_attention_type values from llama.h (b12977).
     public const LLAMA_ATTENTION_TYPE_UNSPECIFIED int32 = -1
     public const LLAMA_ATTENTION_TYPE_CAUSAL int32 = 0
     public const LLAMA_ATTENTION_TYPE_NON_CAUSAL int32 = 1
 
-    // ggml_log_level values from ggml.h (b12110).
+    // ggml_log_level values from ggml.h (b12977).
     public const GGML_LOG_LEVEL_NONE int32 = 0
     public const GGML_LOG_LEVEL_DEBUG int32 = 1
     public const GGML_LOG_LEVEL_INFO int32 = 2
@@ -406,9 +408,9 @@ public shared class LlamaCppInterop {
                 "/usr/local/lib/libllama.dylib",
                 "/usr/local/lib/libllama.so",
                 "/usr/lib/libllama.so",
-                "libllama.0.dylib",
+                "libllama.1.dylib",
                 "libllama.dylib",
-                "libllama.so.0",
+                "libllama.so.1",
                 "libllama.so",
                 "llama.dll"
             }
@@ -443,7 +445,7 @@ public shared class LlamaCppInterop {
                 return cachedGgmlHandle
             }
             if nativeDir.Length > 0 {
-                let ggmlNames = []string{"libggml.so.0", "libggml.0.dylib", "libggml.dylib", "libggml.so", "ggml.dll"}
+                let ggmlNames = []string{"libggml.so.1", "libggml.1.dylib", "libggml.dylib", "libggml.so", "ggml.dll"}
                 for name in ggmlNames {
                     let fullPath = Path.Combine(nativeDir, name)
                     if File.Exists(fullPath) && NativeLibrary.TryLoad(fullPath, out let handle) &&
@@ -471,8 +473,8 @@ public shared class LlamaCppInterop {
             }
             if nativeDir.Length > 0 {
                 let names = []string{
-                    "libggml-base.so.0",
-                    "libggml-base.0.dylib",
+                    "libggml-base.so.1",
+                    "libggml-base.1.dylib",
                     "libggml-base.dylib",
                     "libggml-base.so",
                     "ggml-base.dll"
@@ -618,11 +620,11 @@ public shared class LlamaCppInterop {
         }
         if RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
             return lower == "libggml-$family.dylib" ||
-                lower == "libggml-$family.0.dylib" ||
+                lower == "libggml-$family.1.dylib" ||
                 (lower.StartsWith("libggml-$family-") && lower.EndsWith(".dylib"))
         }
         return lower == "libggml-$family.so" ||
-            lower == "libggml-$family.so.0" ||
+            lower == "libggml-$family.so.1" ||
             (lower.StartsWith("libggml-$family-") && lower.EndsWith(".so"))
     }
 
@@ -906,15 +908,15 @@ public shared class LlamaCppInterop {
 
     private func GetPlatformLlamaFileNames()[]string {
         if RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
-            return []string{"libllama.0.dylib", "libllama.dylib"}
+            return []string{"libllama.1.dylib", "libllama.dylib"}
         }
         if RuntimeInformation.IsOSPlatform(OSPlatform.Linux) {
-            return []string{"libllama.so.0", "libllama.so"}
+            return []string{"libllama.so.1", "libllama.so"}
         }
         if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) {
             return []string{"llama.dll", "libllama.dll"}
         }
-        return []string{"libllama.0.dylib", "libllama.so.0", "llama.dll"}
+        return []string{"libllama.1.dylib", "libllama.so.1", "llama.dll"}
     }
 
     private func TryLoadFromRuntimeDirectory(dir string, libFileNames[]string) nint {
@@ -928,10 +930,10 @@ public shared class LlamaCppInterop {
             "ggml-base.dll",
             "ggml-cpu.dll",
             "ggml.dll",
-            "libggml-base.so.0",
-            "libggml.so.0",
-            "libggml-base.0.dylib",
-            "libggml.0.dylib"
+            "libggml-base.so.1",
+            "libggml.so.1",
+            "libggml-base.1.dylib",
+            "libggml.1.dylib"
         }
         for pName in preloadNames {
             let pPath = Path.Combine(dir, pName)
@@ -1022,7 +1024,7 @@ public shared class LlamaCppInterop {
     }
 
     // Explicitly validates and loads one or more external ggml backend modules or directories
-    // (such as a user-supplied CUDA module from ggml-org/llama.cpp b12110), returning the
+    // (such as a user-supplied CUDA module from ggml-org/llama.cpp b12977), returning the
     // registered backend names.
     public func LoadExplicitBackendModules(paths[]string, explicitConfiguration bool = false)[]string {
         EnsureResolver()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download, verify, and stage official llama.cpp v0.9.0 (b12110) shared libraries per RID.
+"""Download, verify, and stage official llama.cpp v1.1.1 (b12977) shared libraries per RID.
 
 Every prebuilt archive is an official ggml-org/llama.cpp release asset, pinned by SHA-256 below and
 checked after download and on every cache hit. GitHub does not publish digests for these assets, so
@@ -11,11 +11,11 @@ libggml-base, the CPU variants, libggml-rpc) are byte-identical to the CPU-only 
 release; the Vulkan archives add one backend module (libggml-vulkan.so / ggml-vulkan.dll) that ggml
 loads at runtime only when a Vulkan loader is installed, and skips otherwise.
 
-Upstream llama.cpp b12110 does not publish prebuilt linux-musl archives, so linux-musl-x64 and
-linux-musl-arm64 are built deterministically from the pinned official b12110 source tarball inside
+Upstream llama.cpp b12977 does not publish prebuilt linux-musl archives, so linux-musl-x64 and
+linux-musl-arm64 are built deterministically from the pinned official b12977 source tarball inside
 alpine:3.21 (clang + lld, GGML_BACKEND_DL=ON, GGML_CPU_ALL_VARIANTS=ON, GGML_OPENMP=OFF so stock
 mcr.microsoft.com/dotnet/runtime:10.0-alpine requires zero extra apk packages) and cached under
-~/.cache/cider-llama-runtimes/b12110/ (or CIDER_LLAMA_CACHE_DIR).
+~/.cache/cider-llama-runtimes/b12977/ (or CIDER_LLAMA_CACHE_DIR).
 
 Used by src/Cider.Native.Runtime/Cider.Native.Runtime.gsproj when packing the eight
 Cider.Native.Runtime.<rid> NuGet packages:
@@ -47,11 +47,11 @@ import uuid
 import zipfile
 from pathlib import Path
 
-LLAMA_RELEASE_TAG = "b12110"
+LLAMA_RELEASE_TAG = "b12977"
 BASE_URL = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_RELEASE_TAG}"
 SOURCE_ARCHIVE_NAME = f"llama-cpp-{LLAMA_RELEASE_TAG}-src.tar.gz"
 SOURCE_ARCHIVE_URL = f"https://github.com/ggml-org/llama.cpp/archive/refs/tags/{LLAMA_RELEASE_TAG}.tar.gz"
-SOURCE_ARCHIVE_SHA256 = "442a8ec2c5e8b8895175abfcede851964572370f0a56b33166c94905260da008"
+SOURCE_ARCHIVE_SHA256 = "1c4ba891dd2411e1f09cf1b3c914439a272a0aaffd13f7314a1e1aea1b1e2f8d"
 
 ALPINE_BUILDER_IMAGE = "alpine:3.21"
 MUSL_BUILD_TAG = "alpine3.21-clang-noomp-v1"
@@ -80,23 +80,23 @@ RID_ARCHIVES: dict[str, str] = {
 }
 
 ARCHIVE_SHA256: dict[str, str] = {
-    f"llama-{LLAMA_RELEASE_TAG}-bin-macos-arm64.tar.gz": "4f5b8de12e0b9516658ca6a5764c6ffb3d7c659c3dd538556b1413c7b4050662",
-    f"llama-{LLAMA_RELEASE_TAG}-bin-macos-x64.tar.gz": "c8094268b6bf62f4998f0e45656fd9f5e2d4afb6b1cd0044d761db64be1dd47d",
-    f"llama-{LLAMA_RELEASE_TAG}-bin-ubuntu-arm64.tar.gz": "4758b51335e37b4346251f2687d64841ff1c07ecb27fc46323945bb2ec9c44d2",
-    f"llama-{LLAMA_RELEASE_TAG}-bin-ubuntu-vulkan-x64.tar.gz": "a5d741940956ec62e8783aee7e5a4c7c761af867d6f027c3277a51e1a3ac59b0",
-    f"llama-{LLAMA_RELEASE_TAG}-bin-win-cpu-arm64.zip": "f8d20fb07d0b499988ced8963afcd5ded2d2cdd9983b757fbc7e51c4abd722e8",
-    f"llama-{LLAMA_RELEASE_TAG}-bin-win-vulkan-x64.zip": "9732a5e48887ca54d0bfe4af4324dc85fd56cd8cda19b52df3542fa6ebe6874f",
+    f"llama-{LLAMA_RELEASE_TAG}-bin-macos-arm64.tar.gz": "3eca6041c3a4e1a42c56136c34b88c55f5dc52028b8947f3e688548de1d7b1c9",
+    f"llama-{LLAMA_RELEASE_TAG}-bin-macos-x64.tar.gz": "3c8fd1a9910907f13bb47481499222bad2ad47d23772347cb1c16663ace83a0f",
+    f"llama-{LLAMA_RELEASE_TAG}-bin-ubuntu-arm64.tar.gz": "529eec8ca95e3efda5bfe0adc5d9b14ea034dfeb43d6916028f75e74aa071b8d",
+    f"llama-{LLAMA_RELEASE_TAG}-bin-ubuntu-vulkan-x64.tar.gz": "0c594d3959fc30b3bec61f7a6a488552bc78d97f3793ebd9e96400a4c168381a",
+    f"llama-{LLAMA_RELEASE_TAG}-bin-win-cpu-arm64.zip": "623c2062368a14660c16d837c6b9c71e36981f21ed0bb80e226ac631552f0782",
+    f"llama-{LLAMA_RELEASE_TAG}-bin-win-vulkan-x64.zip": "7eb25d19b6279242eadcd6bca45a1ffb2660b7de7fe074014ae6e2dc739c511f",
 }
 
 # Files each RID must stage. Checked after extraction so a changed archive layout fails the pack
 # instead of producing a package that cannot load a backend.
 REQUIRED_FILES: dict[str, tuple[str, ...]] = {
-    "osx-arm64": ("libllama.0.dylib", "libggml.0.dylib", "libggml-base.0.dylib", "libggml-cpu.0.dylib", "libggml-metal.0.dylib"),
-    "osx-x64": ("libllama.0.dylib", "libggml.0.dylib", "libggml-base.0.dylib", "libggml-cpu.0.dylib"),
-    "linux-arm64": ("libllama.so.0", "libggml.so.0", "libggml-base.so.0"),
-    "linux-x64": ("libllama.so.0", "libggml.so.0", "libggml-base.so.0", "libggml-cpu-x64.so", "libggml-vulkan.so"),
-    "linux-musl-x64": ("libllama.so.0", "libggml.so.0", "libggml-base.so.0", "libggml-cpu-x64.so"),
-    "linux-musl-arm64": ("libllama.so.0", "libggml.so.0", "libggml-base.so.0", "libggml-cpu-armv8.0_1.so"),
+    "osx-arm64": ("libllama.1.dylib", "libggml.1.dylib", "libggml-base.1.dylib", "libggml-cpu.1.dylib", "libggml-metal.1.dylib"),
+    "osx-x64": ("libllama.1.dylib", "libggml.1.dylib", "libggml-base.1.dylib", "libggml-cpu.1.dylib"),
+    "linux-arm64": ("libllama.so.1", "libggml.so.1", "libggml-base.so.1"),
+    "linux-x64": ("libllama.so.1", "libggml.so.1", "libggml-base.so.1", "libggml-cpu-x64.so", "libggml-vulkan.so"),
+    "linux-musl-x64": ("libllama.so.1", "libggml.so.1", "libggml-base.so.1", "libggml-cpu-x64.so"),
+    "linux-musl-arm64": ("libllama.so.1", "libggml.so.1", "libggml-base.so.1", "libggml-cpu-armv8.0_1.so"),
     "win-arm64": ("llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll"),
     "win-x64": ("llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu-x64.dll", "ggml-vulkan.dll"),
 }
@@ -191,7 +191,7 @@ def download_source_archive(cache_dir: Path) -> Path:
 
 
 def build_musl_archives_in_docker(rids: tuple[str, ...], cache_dir: Path) -> None:
-    """Build one or both linux-musl-* archives from the pinned b12110 source tarball in alpine:3.21."""
+    """Build one or both linux-musl-* archives from the pinned b12977 source tarball in alpine:3.21."""
     if all((cache_dir / RID_ARCHIVES[rid]).is_file() for rid in rids):
         return
 
@@ -321,9 +321,9 @@ EOF
         -DCMAKE_INSTALL_RPATH='$ORIGIN'
     cmake --build "$build_dir" -j"$(nproc)"
 
-    cp -L "$build_dir/bin/libllama.so.0" "$stage_dir/libllama.so.0.9.0"
-    cp -L "$build_dir/bin/libggml.so.0" "$stage_dir/libggml.so.0.29.0"
-    cp -L "$build_dir/bin/libggml-base.so.0" "$stage_dir/libggml-base.so.0.29.0"
+    cp -L "$build_dir/bin/libllama.so.1" "$stage_dir/libllama.so.1.1.1"
+    cp -L "$build_dir/bin/libggml.so.1" "$stage_dir/libggml.so.1.2.0"
+    cp -L "$build_dir/bin/libggml-base.so.1" "$stage_dir/libggml-base.so.1.2.0"
     for f in "$build_dir/bin"/libggml-cpu*.so; do
         cp -L "$f" "$stage_dir/$(basename "$f")"
     done
@@ -394,23 +394,23 @@ def download_archive(rid: str, cache_dir: Path) -> Path:
 def is_wanted_library(rid: str, filename: str) -> str | None:
     """Return the canonical destination filename in runtimes/<rid>/native/, or None if not part of the runtime set."""
     if rid.startswith("osx-"):
-        # Materialize the versioned dylibs under their @rpath SONAMEs (*.0.dylib)
+        # Materialize the versioned dylibs under their @rpath SONAMEs (*.1.dylib)
         mapping = {
-            "libllama.0.9.0.dylib": "libllama.0.dylib",
-            "libggml.0.29.0.dylib": "libggml.0.dylib",
-            "libggml-base.0.29.0.dylib": "libggml-base.0.dylib",
-            "libggml-cpu.0.29.0.dylib": "libggml-cpu.0.dylib",
-            "libggml-blas.0.29.0.dylib": "libggml-blas.0.dylib",
-            "libggml-metal.0.29.0.dylib": "libggml-metal.0.dylib",
-            "libggml-rpc.0.29.0.dylib": "libggml-rpc.0.dylib",
+            "libllama.1.1.1.dylib": "libllama.1.dylib",
+            "libggml.1.2.0.dylib": "libggml.1.dylib",
+            "libggml-base.1.2.0.dylib": "libggml-base.1.dylib",
+            "libggml-cpu.1.2.0.dylib": "libggml-cpu.1.dylib",
+            "libggml-blas.1.2.0.dylib": "libggml-blas.1.dylib",
+            "libggml-metal.1.2.0.dylib": "libggml-metal.1.dylib",
+            "libggml-rpc.1.2.0.dylib": "libggml-rpc.1.dylib",
         }
         return mapping.get(filename)
 
     if rid.startswith("linux-"):
         mapping = {
-            "libllama.so.0.9.0": "libllama.so.0",
-            "libggml.so.0.29.0": "libggml.so.0",
-            "libggml-base.so.0.29.0": "libggml-base.so.0",
+            "libllama.so.1.1.1": "libllama.so.1",
+            "libggml.so.1.2.0": "libggml.so.1",
+            "libggml-base.so.1.2.0": "libggml-base.so.1",
             "libggml-rpc.so": "libggml-rpc.so",
             "libggml-vulkan.so": "libggml-vulkan.so",
         }

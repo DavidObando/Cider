@@ -156,8 +156,8 @@ def check_package_metadata(nupkg: Path, package_id: str, version: str) -> list[s
         for rid in RIDS:
             runtime_file = (
                 "llama.dll" if rid.startswith("win-")
-                else "libllama.0.dylib" if rid.startswith("osx-")
-                else "libllama.so.0"
+                else "libllama.1.dylib" if rid.startswith("osx-")
+                else "libllama.so.1"
             )
             prefix = f"tools/net10.0/any/runtimes/{rid}/native/"
             if prefix + runtime_file not in entries:

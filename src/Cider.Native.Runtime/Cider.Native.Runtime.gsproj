@@ -30,7 +30,7 @@
   <PropertyGroup Condition=" '$(CiderRuntimePackRid)' != '' ">
     <PackageId>Cider.Native.Runtime.$(CiderRuntimePackRid)</PackageId>
     <Title>Cider.Native.Runtime.$(CiderRuntimePackRid) — Native llama.cpp Runtime for $(CiderRuntimePackRid)</Title>
-    <Description>Prebuilt native llama.cpp (v0.9.0) runtime libraries for $(CiderRuntimePackRid). Restored automatically by Cider.Native.</Description>
+    <Description>Prebuilt native llama.cpp (v1.1.1) runtime libraries for $(CiderRuntimePackRid). Restored automatically by Cider.Native.</Description>
   </PropertyGroup>
 
   <ItemGroup Condition=" '$(CiderRuntimePackRid)' != '' ">

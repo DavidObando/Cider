@@ -1,6 +1,6 @@
 # Cider.Native.Runtime
 
-**Prebuilt native `llama.cpp` (`v0.9.0` / `b12110`) shared libraries for [`Cider.Native`](https://www.nuget.org/packages/Cider.Native/).**
+**Prebuilt native `llama.cpp` (`v1.1.1` / `b12977`) shared libraries for [`Cider.Native`](https://www.nuget.org/packages/Cider.Native/).**
 
 Published as eight per-RID NuGet packages:
 
@@ -13,10 +13,10 @@ Published as eight per-RID NuGet packages:
 - `Cider.Native.Runtime.osx-x64` (CPU, BLAS)
 - `Cider.Native.Runtime.osx-arm64` (CPU, BLAS and Apple Metal GPU)
 
-The glibc Linux, Windows, and macOS libraries are the official [ggml-org/llama.cpp `b12110`](https://github.com/ggml-org/llama.cpp/releases/tag/b12110)
-release assets, verified against pinned SHA-256 checksums when they are packed. Because upstream `b12110` does not
+The glibc Linux, Windows, and macOS libraries are the official [ggml-org/llama.cpp `b12977`](https://github.com/ggml-org/llama.cpp/releases/tag/b12977)
+release assets, verified against pinned SHA-256 checksums when they are packed. Because upstream `b12977` does not
 publish prebuilt `linux-musl` archives, `linux-musl-x64` and `linux-musl-arm64` are built deterministically from the
-pinned official `b12110` source tarball in `alpine:3.21` (`GGML_BACKEND_DL=ON`, `GGML_CPU_ALL_VARIANTS=ON`,
+pinned official `b12977` source tarball in `alpine:3.21` (`GGML_BACKEND_DL=ON`, `GGML_CPU_ALL_VARIANTS=ON`,
 `GGML_OPENMP=OFF`) so stock .NET Alpine images require no extra system packages.
 
 The Vulkan backend loads only when the GPU driver provides a Vulkan loader; otherwise llama.cpp runs on the CPU.

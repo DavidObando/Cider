@@ -113,14 +113,14 @@ Console.WriteLine(result.Text)
 
 ## GPU backends
 
-`Cider.Native.Runtime.<rid>` bundles the official llama.cpp `b12110` release libraries. llama.cpp loads each
+`Cider.Native.Runtime.<rid>` bundles the official llama.cpp `b12977` (v1.1.1) release libraries. llama.cpp loads each
 backend module it finds next to `libllama` at startup and skips any whose driver is missing, so one package
 runs on the CPU everywhere and on the GPU where it can:
 
 | RID | Bundled backends |
 | --- | --- |
 | `linux-x64`, `win-x64` | CPU (runtime-selected AVX/AVX2/AVX-512 variants), Vulkan (NVIDIA, AMD and Intel GPUs; needs the GPU driver's Vulkan loader, `libvulkan.so.1` / `vulkan-1.dll`) |
-| `linux-musl-x64`, `linux-musl-arm64` | CPU (runtime-selected ISA variants, built from pinned `b12110` source with `GGML_OPENMP=OFF`; runs on stock `mcr.microsoft.com/dotnet/runtime:10.0-alpine` with zero extra `apk` packages) |
+| `linux-musl-x64`, `linux-musl-arm64` | CPU (runtime-selected ISA variants, built from pinned `b12977` source with `GGML_OPENMP=OFF`; runs on stock `mcr.microsoft.com/dotnet/runtime:10.0-alpine` with zero extra `apk` packages) |
 | `osx-arm64` | CPU, Metal, BLAS (Accelerate) |
 | `osx-x64` | CPU, BLAS (llama.cpp publishes no Metal build for Intel Macs) |
 | `linux-arm64`, `win-arm64` | CPU |
@@ -202,17 +202,17 @@ CUDA is not bundled: llama.cpp's `ggml-cuda` module is 160–600 MB and needs NV
 GPUs the bundled Vulkan backend works without the CUDA toolkit.
 
 To use CUDA, download the CUDA module and matching CUDA runtime from the **same `ggml-org/llama.cpp` release**
-(`LlamaRuntime.ExpectedLlamaRelease == "b12110"`, `LlamaRuntime.ExpectedGgmlBackendApiVersion == 3`; modules from
+(`LlamaRuntime.ExpectedLlamaRelease == "b12977"`, `LlamaRuntime.ExpectedGgmlBackendApiVersion == 3`; modules from
 mismatched builds such as Ollama fail with undefined symbols or an ABI version mismatch):
 
-| Platform | `ggml-cuda` archive (`b12110`) | Matching CUDA runtime archive (or installed toolkit) |
+| Platform | `ggml-cuda` archive (`b12977`) | Matching CUDA runtime archive (or installed toolkit) |
 | --- | --- | --- |
-| Linux x64 (CUDA 12.8) | `llama-b12110-bin-ubuntu-cuda-12.8-x64.tar.gz` (`libggml-cuda.so`) | `cudart-llama-b12110-bin-ubuntu-cuda-12.8-x64.tar.gz` (`libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12` on `LD_LIBRARY_PATH`) |
-| Linux x64 (CUDA 13.4) | `llama-b12110-bin-ubuntu-cuda-13.4-x64.tar.gz` (`libggml-cuda.so`) | `cudart-llama-b12110-bin-ubuntu-cuda-13.4-x64.tar.gz` |
-| Linux ARM64 (CUDA 13.4) | `llama-b12110-bin-ubuntu-cuda-13.4-arm64.tar.gz` (`libggml-cuda.so`) | `cudart-llama-b12110-bin-ubuntu-cuda-13.4-arm64.tar.gz` |
-| Windows x64 (CUDA 12.4) | `llama-b12110-bin-win-cuda-12.4-x64.zip` (`ggml-cuda.dll`) | `cudart-llama-bin-win-cuda-12.4-x64.zip` (`cudart64_*.dll`, `cublas64_*.dll`, `cublasLt64_*.dll` on `PATH`) |
-| Windows x64 (CUDA 13.4) | `llama-b12110-bin-win-cuda-13.4-x64.zip` (`ggml-cuda.dll`) | `cudart-llama-bin-win-cuda-13.4-x64.zip` |
-| Windows ARM64 (CUDA 13.4) | `llama-b12110-bin-win-cuda-13.4-arm64.zip` (`ggml-cuda.dll`) | `cudart-llama-bin-win-cuda-13.4-arm64.zip` |
+| Linux x64 (CUDA 12.8) | `llama-b12977-bin-ubuntu-cuda-12.8-x64.tar.gz` (`libggml-cuda.so`) | `cudart-llama-b12977-bin-ubuntu-cuda-12.8-x64.tar.gz` (`libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12` on `LD_LIBRARY_PATH`) |
+| Linux x64 (CUDA 13.5) | `llama-b12977-bin-ubuntu-cuda-13.5-x64.tar.gz` (`libggml-cuda.so`) | `cudart-llama-b12977-bin-ubuntu-cuda-13.5-x64.tar.gz` |
+| Linux ARM64 (CUDA 13.5) | `llama-b12977-bin-ubuntu-cuda-13.5-arm64.tar.gz` (`libggml-cuda.so`) | `cudart-llama-b12977-bin-ubuntu-cuda-13.5-arm64.tar.gz` |
+| Windows x64 (CUDA 12.4) | `llama-b12977-bin-win-cuda-12.4-x64.zip` (`ggml-cuda.dll`) | `cudart-llama-bin-win-cuda-12.4-x64.zip` (`cudart64_*.dll`, `cublas64_*.dll`, `cublasLt64_*.dll` on `PATH`) |
+| Windows x64 (CUDA 13.5) | `llama-b12977-bin-win-cuda-13.5-x64.zip` (`ggml-cuda.dll`) | `cudart-llama-bin-win-cuda-13.5-x64.zip` |
+| Windows ARM64 (CUDA 13.5) | `llama-b12977-bin-win-cuda-13.5-arm64.zip` (`ggml-cuda.dll`) | `cudart-llama-bin-win-cuda-13.5-arm64.zip` |
 
 #### Selecting CUDA explicitly through options (recommended — no `GGML_BACKEND_PATH` required)
 
@@ -223,27 +223,27 @@ Pass the module file path (or directory containing it) via `LlamaDeviceOptions` 
 // Default mode: load explicit CUDA module (file or directory) and require CUDA offload
 using let backend = LlamaCppBackend(
     "/models/qwen3-0.6b.gguf",
-    device: LlamaDeviceOptions.Cuda("/opt/llama-b12110/libggml-cuda.so")
+    device: LlamaDeviceOptions.Cuda("/opt/llama-b12977/libggml-cuda.so")
 )
 
 // Explicit-configuration mode (zero env vars, zero stderr, strict ABI check)
-let opts = LlamaDeviceOptions.ExplicitCuda("/opt/llama-b12110/libggml-cuda.so", logger: logger)
+let opts = LlamaDeviceOptions.ExplicitCuda("/opt/llama-b12977/libggml-cuda.so", logger: logger)
 using let explicitBackend = LlamaCppBackend("/models/qwen3-0.6b.gguf", device: opts)
 
 // Or set ExtraBackendPaths directly on any LlamaDeviceOptions (or call LlamaRuntime.LoadBackendModule)
 let custom = LlamaDeviceOptions.Auto(-1)
-custom.ExtraBackendPaths = []string{"/opt/llama-b12110/libggml-cuda.so"}
+custom.ExtraBackendPaths = []string{"/opt/llama-b12977/libggml-cuda.so"}
 ```
 
 When loading an explicit module, Cider probes the shared library and verifies:
 1. The OS loader can open the library and resolve all dependencies (`libcudart` / `libcublas` / `libggml-base`),
 2. The module exports `ggml_backend_init` (and if `ggml_backend_score` is exported, that it returns `> 0`), and
-3. The registered backend matches `GGML_BACKEND_API_VERSION == 3` (`llama.cpp b12110`).
+3. The registered backend matches `GGML_BACKEND_API_VERSION == 3` (`llama.cpp b12977`).
 
 Any loader failure, missing symbol, score-0 unsupported device, or ABI mismatch throws `InvalidOperationException`
-with the exact module path, underlying native error, and expected `b12110` release version.
+with the exact module path, underlying native error, and expected `b12977` release version.
 
-On `cider-server`, pass `--llama-backend-path /opt/llama-b12110/libggml-cuda.so` (repeatable; also works with
+On `cider-server`, pass `--llama-backend-path /opt/llama-b12977/libggml-cuda.so` (repeatable; also works with
 `--list-devices` and `--explicit-config`). In non-explicit mode, the legacy `GGML_BACKEND_PATH` environment variable
 continues to work as before; when both CUDA and Vulkan devices are present, `auto` prefers CUDA.
 

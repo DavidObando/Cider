@@ -66,26 +66,47 @@ public class LinuxMuslAndCudaOptionsTests {
 
     @Fact
     public func RuntimeConstants_AndCudaDeviceOptionFactories_AreConfiguredCorrectly() {
-        Assert.Equal("b12110", LlamaRuntime.ExpectedLlamaRelease)
+        Assert.Equal("b12977", LlamaRuntime.ExpectedLlamaRelease)
         Assert.Equal(3, LlamaRuntime.ExpectedGgmlBackendApiVersion)
 
-        let cudaOpts = LlamaDeviceOptions.Cuda("/opt/llama-b12110/libggml-cuda.so", gpuLayers: 24, requireGpu: true)
+        // Verify llama.cpp v1.1.1 (b12977) 64-bit C struct ABI layout for LlamaContextParams.
+        Assert.Equal(80, Marshal.SizeOf[LlamaModelParams]())
+        Assert.Equal(176, Marshal.SizeOf[LlamaContextParams]())
+        Assert.Equal(nint(88), Marshal.OffsetOf[LlamaContextParams]("cb_eval"))
+        Assert.Equal(nint(112), Marshal.OffsetOf[LlamaContextParams]("moe_cache_size"))
+        Assert.Equal(nint(120), Marshal.OffsetOf[LlamaContextParams]("moe_cache_cpu_share"))
+        Assert.Equal(nint(128), Marshal.OffsetOf[LlamaContextParams]("abort_callback"))
+        Assert.Equal(nint(144), Marshal.OffsetOf[LlamaContextParams]("embeddings"))
+        Assert.Equal(nint(152), Marshal.OffsetOf[LlamaContextParams]("samplers"))
+        Assert.Equal(nint(168), Marshal.OffsetOf[LlamaContextParams]("ctx_other"))
+
+        if TestModel.NativeAvailable() {
+            let defaults = LlamaCppInterop.llama_context_default_params()
+            Assert.Equal(uint32(512), defaults.n_ctx)
+            Assert.Equal(IntPtr.Zero, defaults.abort_callback)
+            Assert.Equal(IntPtr.Zero, defaults.samplers)
+            Assert.Equal(IntPtr.Zero, defaults.ctx_other)
+            Assert.Equal(uint8(0), defaults.embeddings)
+            Assert.Equal(uint8(1), defaults.offload_kqv)
+        }
+
+        let cudaOpts = LlamaDeviceOptions.Cuda("/opt/llama-b12977/libggml-cuda.so", gpuLayers: 24, requireGpu: true)
         Assert.Equal("cuda", cudaOpts.Backend)
         Assert.Equal(24, cudaOpts.GpuLayers)
         Assert.True(cudaOpts.RequireGpu)
         Assert.False(cudaOpts.ExplicitConfiguration)
         Assert.Equal(1, cudaOpts.ExtraBackendPaths.Length)
-        Assert.Equal("/opt/llama-b12110/libggml-cuda.so", cudaOpts.ExtraBackendPaths[0])
+        Assert.Equal("/opt/llama-b12977/libggml-cuda.so", cudaOpts.ExtraBackendPaths[0])
 
         let logger = RecordingCiderLogger()
-        let explicitCuda = LlamaDeviceOptions.ExplicitCuda("/opt/llama-b12110/libggml-cuda.so", logger: logger)
+        let explicitCuda = LlamaDeviceOptions.ExplicitCuda("/opt/llama-b12977/libggml-cuda.so", logger: logger)
         Assert.Equal("cuda", explicitCuda.Backend)
         Assert.Equal(-1, explicitCuda.GpuLayers)
         Assert.True(explicitCuda.RequireGpu)
         Assert.True(explicitCuda.ExplicitConfiguration)
         Assert.Same(logger, explicitCuda.Logger)
         Assert.Equal(1, explicitCuda.ExtraBackendPaths.Length)
-        Assert.Equal("/opt/llama-b12110/libggml-cuda.so", explicitCuda.ExtraBackendPaths[0])
+        Assert.Equal("/opt/llama-b12977/libggml-cuda.so", explicitCuda.ExtraBackendPaths[0])
 
         Assert.Throws[ArgumentException](() -> LlamaDeviceOptions.Cuda(""))
         Assert.Throws[ArgumentException](() -> LlamaDeviceOptions.ExplicitCuda("   "))
@@ -109,7 +130,7 @@ public class LinuxMuslAndCudaOptionsTests {
             Assert.Throws[ArgumentException](() -> LlamaRuntime.LoadBackendModule("", explicitConfiguration: false))
             Assert.Throws[ArgumentException](() -> LlamaRuntime.LoadBackendModule("   ", explicitConfiguration: true))
 
-            // 2. Relative path rejected in explicit mode, resolved in default mode (failing with FileNotFoundException + b12110)
+            // 2. Relative path rejected in explicit mode, resolved in default mode (failing with FileNotFoundException + b12977)
             let relEx = Assert.Throws[ArgumentException](
                 () -> LlamaRuntime.LoadBackendModule("./relative/libggml-cuda.so", explicitConfiguration: true)
             )
@@ -118,36 +139,36 @@ public class LinuxMuslAndCudaOptionsTests {
             let missingRelEx = Assert.Throws[FileNotFoundException](
                 () -> LlamaRuntime.LoadBackendModule("./does-not-exist-libggml-cuda.so", explicitConfiguration: false)
             )
-            Assert.Contains("b12110", missingRelEx.Message)
+            Assert.Contains("b12977", missingRelEx.Message)
 
-            // 3. Nonexistent absolute file rejected with clear error mentioning b12110
+            // 3. Nonexistent absolute file rejected with clear error mentioning b12977
             let missingAbs = Path.Combine(scratchDir, "libggml-cuda-missing.so")
             let missingAbsEx = Assert.Throws[FileNotFoundException](
                 () -> LlamaRuntime.LoadBackendModule(missingAbs, explicitConfiguration: true)
             )
             Assert.Contains(missingAbs, missingAbsEx.Message)
-            Assert.Contains("b12110", missingAbsEx.Message)
+            Assert.Contains("b12977", missingAbsEx.Message)
 
-            // 4. Empty directory rejected with clear error mentioning b12110
+            // 4. Empty directory rejected with clear error mentioning b12977
             let emptyDirEx = Assert.Throws[FileNotFoundException](
                 () -> LlamaRuntime.LoadBackendModule(scratchDir, explicitConfiguration: true)
             )
             Assert.Contains(scratchDir, emptyDirEx.Message)
-            Assert.Contains("b12110", emptyDirEx.Message)
+            Assert.Contains("b12977", emptyDirEx.Message)
 
-            // 5. Corrupt/non-shared-library file rejected with OS loader diagnostic + b12110
+            // 5. Corrupt/non-shared-library file rejected with OS loader diagnostic + b12977
             let corruptFile = Path.Combine(scratchDir, "libggml-cuda-corrupt.so")
             File.WriteAllText(corruptFile, "not a shared library")
             let corruptEx = Assert.Throws[InvalidOperationException](
                 () -> LlamaRuntime.LoadBackendModule(corruptFile, explicitConfiguration: true)
             )
             Assert.Contains(corruptFile, corruptEx.Message)
-            Assert.Contains("b12110", corruptEx.Message)
+            Assert.Contains("b12977", corruptEx.Message)
 
             // 6. Valid native shared library that is NOT a ggml backend plugin (missing ggml_backend_init)
             let nativeDir = LlamaRuntime.NativeDirectory()
             if nativeDir.Length > 0 {
-                let baseCandidates = []string{"libggml-base.so.0", "ggml-base.dll", "libggml-base.0.dylib"}
+                let baseCandidates = []string{"libggml-base.so.1", "ggml-base.dll", "libggml-base.1.dylib"}
                 var baseLibPath string? = nil
                 for name in baseCandidates {
                     let candidate = Path.Combine(nativeDir, name)
@@ -161,7 +182,7 @@ public class LinuxMuslAndCudaOptionsTests {
                         () -> LlamaRuntime.LoadBackendModule(nonPlugin, explicitConfiguration: true)
                     )
                     Assert.Contains("ggml_backend_init", nonPluginEx.Message)
-                    Assert.Contains("b12110", nonPluginEx.Message)
+                    Assert.Contains("b12977", nonPluginEx.Message)
                 }
             }
 
@@ -169,7 +190,7 @@ public class LinuxMuslAndCudaOptionsTests {
             let selectCudaOpts = LlamaDeviceOptions.Cuda(corruptFile)
             let selectEx = Assert.Throws[InvalidOperationException](() -> LlamaRuntime.Select(selectCudaOpts))
             Assert.Contains(corruptFile, selectEx.Message)
-            Assert.Contains("b12110", selectEx.Message)
+            Assert.Contains("b12977", selectEx.Message)
         } finally {
             Environment.SetEnvironmentVariable("GGML_BACKEND_PATH", prevEnv)
             if Directory.Exists(scratchDir) {
@@ -236,7 +257,7 @@ public class LinuxMuslAndCudaOptionsTests {
             )
             Assert.Contains("API version 99", abiEx.Message)
             Assert.Contains("expected 3", abiEx.Message)
-            Assert.Contains("b12110", abiEx.Message)
+            Assert.Contains("b12977", abiEx.Message)
 
             // Synthetic plugin exporting ggml_backend_score() == 0 (unsupported hardware/driver)
             let zeroScoreSrc = Path.Combine(scratchDir, "zeroscore.c")
@@ -261,7 +282,7 @@ public class LinuxMuslAndCudaOptionsTests {
                 () -> LlamaRuntime.LoadBackendModule(zeroScoreSo, explicitConfiguration: true)
             )
             Assert.Contains("ggml_backend_score() == 0", scoreEx.Message)
-            Assert.Contains("b12110", scoreEx.Message)
+            Assert.Contains("b12977", scoreEx.Message)
         } finally {
             if Directory.Exists(scratchDir) {
                 Directory.Delete(scratchDir, true)
@@ -303,7 +324,7 @@ public class LinuxMuslAndCudaOptionsTests {
             Assert.False(LlamaCppInterop.IsExtraBackendCached(fakePath))
             Assert.Contains("API version $badVersion", ex.Message)
             Assert.Contains("expected 3", ex.Message)
-            Assert.Contains("b12110", ex.Message)
+            Assert.Contains("b12977", ex.Message)
             Assert.Contains("unloaded", ex.Message)
         }
     }
@@ -317,9 +338,9 @@ public class LinuxMuslAndCudaOptionsTests {
         let cudaNames = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) {
             []string{"ggml-cuda.dll", "ggml-cuda-12.dll"}
         } else if RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
-            []string{"libggml-cuda.dylib", "libggml-cuda.0.dylib"}
+            []string{"libggml-cuda.dylib", "libggml-cuda.1.dylib"}
         } else {
-            []string{"libggml-cuda.so", "libggml-cuda.so.0"}
+            []string{"libggml-cuda.so", "libggml-cuda.so.1"}
         }
 
         let unsupportedCpuName = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) {
@@ -352,7 +373,7 @@ public class LinuxMuslAndCudaOptionsTests {
             Assert.Contains("cuda", cudaOnlyEx.Message)
             Assert.Contains(cudaA, cudaOnlyEx.Message)
             Assert.Contains(cudaB, cudaOnlyEx.Message)
-            Assert.Contains("b12110", cudaOnlyEx.Message)
+            Assert.Contains("b12977", cudaOnlyEx.Message)
 
             // Locate a real working CPU plugin from the bundled native runtime directory.
             let nativeDir = LlamaRuntime.NativeDirectory()
@@ -382,7 +403,7 @@ public class LinuxMuslAndCudaOptionsTests {
                 Assert.Contains("cuda", mixedEx.Message)
                 Assert.Contains(mixedCudaA, mixedEx.Message)
                 Assert.Contains(mixedCudaB, mixedEx.Message)
-                Assert.Contains("b12110", mixedEx.Message)
+                Assert.Contains("b12977", mixedEx.Message)
 
                 // 3. Single family with one compatible ISA variant and one failing/unsupported ISA variant:
                 //    discovery selects the compatible variant, skips the unsupported one, and reports no failure.
@@ -422,18 +443,18 @@ public class LinuxMuslAndCudaOptionsTests {
                 "--llama-backend-path",
                 "./cuda/libggml-cuda.so",
                 "--llama-backend-path",
-                "/opt/llama-b12110/libggml-extra.so"
+                "/opt/llama-b12977/libggml-extra.so"
             }
         )
         Assert.Equal(2, defaultOpts.LlamaBackendPaths.Count)
         Assert.Equal("./cuda/libggml-cuda.so", defaultOpts.LlamaBackendPaths[0])
-        Assert.Equal("/opt/llama-b12110/libggml-extra.so", defaultOpts.LlamaBackendPaths[1])
+        Assert.Equal("/opt/llama-b12977/libggml-extra.so", defaultOpts.LlamaBackendPaths[1])
 
         let devOpts = defaultOpts.BuildLlamaDeviceOptions()
         Assert.Equal("cuda", devOpts.Backend)
         Assert.Equal(2, devOpts.ExtraBackendPaths.Length)
         Assert.Equal("./cuda/libggml-cuda.so", devOpts.ExtraBackendPaths[0])
-        Assert.Equal("/opt/llama-b12110/libggml-extra.so", devOpts.ExtraBackendPaths[1])
+        Assert.Equal("/opt/llama-b12977/libggml-extra.so", devOpts.ExtraBackendPaths[1])
 
         // Relative path rejected in --explicit-config mode
         let absGguf = Path.Combine(AppContext.BaseDirectory, "model.gguf")

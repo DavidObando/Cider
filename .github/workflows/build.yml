@@ -42,8 +42,8 @@ jobs:
       - name: Cache staged llama.cpp archives (including built linux-musl runtimes)
         uses: actions/cache@v4
         with:
-          path: ~/.cache/cider-llama-runtimes/b12110
-          key: llama-runtimes-b12110-${{ runner.os }}-${{ hashFiles('build/stage-llama-runtimes.py') }}
+          path: ~/.cache/cider-llama-runtimes/b12977
+          key: llama-runtimes-b12977-${{ runner.os }}-${{ hashFiles('build/stage-llama-runtimes.py') }}
 
       - name: Restore
         run: dotnet restore Cider.slnx
