@@ -380,7 +380,7 @@ internal shared class LlamaLogDispatcher {
     private func EnqueueItemLocked(item NativeLogDeliveryItem) {
         // Flush fences and flush-critical entries are never dropped and never count against the
         // cap; only bounded log entries participate in eviction.
-        if item.Fence == nil {
+        if item.Fence == nil && !item.FlushCritical {
             let cap = if QueuedEntryCapForTests > 0 {
                 QueuedEntryCapForTests
             } else {
