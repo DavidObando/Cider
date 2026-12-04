@@ -64,12 +64,10 @@ internal shared class StateBudgeter {
 
         let emptyFenced = FormatFencedState("", isRawText, nonce, layout.ControlTokens)
         let emptyPrefix = PromptPlanner.BuildSharedPrefix(request, emptyFenced, request.Options.Policy, layout)
-        let emptyPrefixTokens = tokenizer.CountTokens(emptyPrefix, addSpecialPrefix, true)
 
-        // Fixed overhead stays the cheap empty-prefix + max-suffix estimate while
-        // MaxTotalTokens is the exact full-prompt count; state tokens are the remainder,
-        // keeping the breakdown additive with the exact total.
-        let fixedOverheadTokens = emptyPrefixTokens + maxBranchSuffixTokens
+        // Compute fixed overhead from complete emptyPrefix + QuestionSuffix prompts so boundary
+        // merges/expansions are accounted consistently and an empty state reports 0 StateTokens.
+        let fixedOverheadTokens = ComputeMaxTotalTokens(emptyPrefix, branches, tokenizer, addSpecialPrefix, CancellationToken.None)
         let stateTokens = Math.Max(0, maxTotalTokens - fixedOverheadTokens)
         let availableStateTokens = if contextWindow > 0 {
             Math.Max(0, contextWindow - fixedOverheadTokens)
@@ -123,9 +121,8 @@ internal shared class StateBudgeter {
 
         let emptyFenced = FormatFencedState("", isRawText, nonce, layout.ControlTokens)
         let emptyPrefix = PromptPlanner.BuildSharedPrefix(request, emptyFenced, request.Options.Policy, layout)
-        let emptyPrefixTokens = tokenizer.CountTokens(emptyPrefix, addSpecialPrefix, true)
+        let fixedOverheadTokens = ComputeMaxTotalTokens(emptyPrefix, branches, tokenizer, addSpecialPrefix, cancellationToken)
         cancellationToken.ThrowIfCancellationRequested()
-        let fixedOverheadTokens = emptyPrefixTokens + maxBranchSuffixTokens
         let originalStateTokens = Math.Max(0, initialMaxTotal - fixedOverheadTokens)
         let availableStateTokens = if contextWindow > 0 {
             Math.Max(0, contextWindow - fixedOverheadTokens)
@@ -153,8 +150,7 @@ internal shared class StateBudgeter {
             throw StateTooLargeException(contextWindow, initialMaxTotal, originalStateTokens, availableStateTokens)
         }
 
-        let maxPrefixTokens = contextWindow - maxBranchSuffixTokens
-        if fixedOverheadTokens > contextWindow || emptyPrefixTokens > maxPrefixTokens {
+        if fixedOverheadTokens > contextWindow {
             throw StateTooLargeException(
                 contextWindow,
                 fixedOverheadTokens,
@@ -164,51 +160,70 @@ internal shared class StateBudgeter {
             )
         }
 
+        let emptyPrefixTokens = tokenizer.CountTokens(emptyPrefix, addSpecialPrefix, true)
+        cancellationToken.ThrowIfCancellationRequested()
         let marker = request.Options.StateTruncationMarker ?? ""
 
-        var effectiveMarker = ""
-        var markerOnlyTokens = emptyPrefixTokens
-        if marker.Length > 0 {
-            let markerFenced = FormatFencedState(marker, isRawText, nonce, layout.ControlTokens)
-            let markerPrefix = PromptPlanner.BuildSharedPrefix(request, markerFenced, request.Options.Policy, layout)
-            let mTok = tokenizer.CountTokens(markerPrefix, addSpecialPrefix, true)
-            if mTok <= maxPrefixTokens {
-                effectiveMarker = marker
-                markerOnlyTokens = mTok
+        var targetMaxPrefixTokens = contextWindow - maxBranchSuffixTokens
+        var finalPrefix = emptyPrefix
+        var finalMaxTotal = fixedOverheadTokens
+
+        // Iteratively tighten targetMaxPrefixTokens if boundary tokenization across
+        // finalPrefix + QuestionSuffix pushes the concatenated prompt above contextWindow.
+        while targetMaxPrefixTokens >= emptyPrefixTokens {
+            cancellationToken.ThrowIfCancellationRequested()
+
+            var effectiveMarker = ""
+            var markerOnlyTokens = emptyPrefixTokens
+            if marker.Length > 0 {
+                let markerFenced = FormatFencedState(marker, isRawText, nonce, layout.ControlTokens)
+                let markerPrefix = PromptPlanner.BuildSharedPrefix(request, markerFenced, request.Options.Policy, layout)
+                let mTok = tokenizer.CountTokens(markerPrefix, addSpecialPrefix, true)
+                if mTok <= targetMaxPrefixTokens {
+                    effectiveMarker = marker
+                    markerOnlyTokens = mTok
+                }
+            }
+
+            let (truncatedPayload, _) = TruncatePayloadToFit(
+                request,
+                tokenizer,
+                payload,
+                isRawText,
+                nonce,
+                effectiveMarker,
+                markerOnlyTokens,
+                emptyPrefixTokens,
+                targetMaxPrefixTokens,
+                policy,
+                cancellationToken
+            )
+
+            let candidateFenced = FormatFencedState(truncatedPayload, isRawText, nonce, layout.ControlTokens)
+            let candidatePrefix = PromptPlanner.BuildSharedPrefix(request, candidateFenced, request.Options.Policy, layout)
+            let candidatePrefixTokens = tokenizer.CountTokens(candidatePrefix, addSpecialPrefix, true)
+            cancellationToken.ThrowIfCancellationRequested()
+
+            if candidatePrefixTokens <= targetMaxPrefixTokens {
+                let candidateMaxTotal = ComputeMaxTotalTokens(
+                    candidatePrefix,
+                    branches,
+                    tokenizer,
+                    addSpecialPrefix,
+                    cancellationToken
+                )
+                if candidateMaxTotal <= contextWindow {
+                    finalPrefix = candidatePrefix
+                    finalMaxTotal = candidateMaxTotal
+                    break
+                }
+                let overshoot = candidateMaxTotal - contextWindow
+                targetMaxPrefixTokens = Math.Min(targetMaxPrefixTokens - 1, candidatePrefixTokens - overshoot)
+            } else {
+                targetMaxPrefixTokens = targetMaxPrefixTokens - 1
             }
         }
 
-        let (truncatedPayload, _) = TruncatePayloadToFit(
-            request,
-            tokenizer,
-            payload,
-            isRawText,
-            nonce,
-            effectiveMarker,
-            markerOnlyTokens,
-            emptyPrefixTokens,
-            maxPrefixTokens,
-            policy,
-            cancellationToken
-        )
-
-        var finalPayload = truncatedPayload
-        var finalFenced = FormatFencedState(finalPayload, isRawText, nonce, layout.ControlTokens)
-        var finalPrefix = PromptPlanner.BuildSharedPrefix(request, finalFenced, request.Options.Policy, layout)
-        // Re-verify the exact full SharedPrefix token count to guard against any boundary BPE merges.
-        var finalPrefixTokens = tokenizer.CountTokens(finalPrefix, addSpecialPrefix, true)
-        cancellationToken.ThrowIfCancellationRequested()
-
-        if finalPrefixTokens > maxPrefixTokens {
-            // Safety fallback: empty state is guaranteed to satisfy emptyPrefixTokens <= maxPrefixTokens.
-            finalPayload = ""
-            finalFenced = emptyFenced
-            finalPrefix = emptyPrefix
-        }
-
-        // Re-verify with each complete finalPrefix + QuestionSuffix so boundary BPE merges
-        // cannot let an oversized prompt pass the budget check.
-        let finalMaxTotal = ComputeMaxTotalTokens(finalPrefix, branches, tokenizer, addSpecialPrefix, cancellationToken)
         if finalMaxTotal > contextWindow {
             throw StateTooLargeException(contextWindow, finalMaxTotal, originalStateTokens, availableStateTokens)
         }

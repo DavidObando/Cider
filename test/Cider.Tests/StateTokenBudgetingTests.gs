@@ -212,6 +212,78 @@ public class StateTokenBudgetingTests {
     }
 
     @Fact
+    public func PlanWithBudget_TruncationPolicies_FitWithinWindow_UnderBoundaryExpansion() {
+        let policies = []StateTruncationPolicy{
+            StateTruncationPolicy.KeepHead,
+            StateTruncationPolicy.KeepTail,
+            StateTruncationPolicy.KeepHeadAndTail
+        }
+
+        for policy in policies {
+            let backend = DeterministicLogitBackend()
+            // Simulate a boundary tokenization penalty (+6 tokens) whenever a full prompt combines
+            // both the state fence and a question suffix (detected via both markers being present).
+            backend.TokenCounter = (text, addSpecial, parseSpecial) -> {
+                var count = (text.Length + 3) / 4
+                if text.Contains("</state-", StringComparison.Ordinal) &&
+                    text.Contains("Route this customer ticket.", StringComparison.Ordinal) {
+                    count = count + 6
+                }
+                return count
+            }
+
+            let client = DecisionClient(backend, "jev-latest")
+            let longState = RepeatText("Customer invoice discrepancy detail line. ", 40)
+            let emptyReq = MakeChoiceRequest(StateValue.FromText(""))
+            let emptyCount = client.CountPromptTokens(emptyReq)
+            Assert.Equal(0, emptyCount.StateTokens)
+            Assert.Equal(emptyCount.FixedOverheadTokens, emptyCount.MaxTotalTokens)
+
+            // Leave room for ~20 state tokens after exact fixed overhead (including the +6 boundary penalty).
+            backend.ContextWindowTokens = emptyCount.FixedOverheadTokens + 20
+            let req = MakeChoiceRequest(StateValue.FromText(longState))
+            req.Options.StateTruncation = policy
+
+            let resp = client.Decide(req)
+            Assert.True(resp.StateBudget.StateTruncated)
+            Assert.True(resp.StateBudget.PromptTokensAfterBudgeting <= backend.ContextWindowTokens)
+            Assert.True(resp.StateBudget.StateTokensUsed > 0)
+            if let planned = backend.LastPlannedBatch {
+                for b in planned.Branches {
+                    let fullTok = backend.CountTokens(planned.SharedPrefix + b.QuestionSuffix, true, true)
+                    Assert.True(fullTok <= backend.ContextWindowTokens)
+                }
+            } else {
+                Assert.True(false)
+            }
+        }
+    }
+
+    @Fact
+    public func CountPromptTokens_EmptyState_ReportsZeroStateTokens_UnderBoundaryCompressionAndExpansion() {
+        let deltas = []int32{6, -3}
+        for delta in deltas {
+            let backend = DeterministicLogitBackend()
+            backend.ContextWindowTokens = 4096
+            backend.TokenCounter = (text, addSpecial, parseSpecial) -> {
+                var count = (text.Length + 3) / 4
+                if text.Contains("</state-", StringComparison.Ordinal) &&
+                    text.Contains("Route this customer ticket.", StringComparison.Ordinal) {
+                    count = Math.Max(1, count + delta)
+                }
+                return count
+            }
+
+            let client = DecisionClient(backend, "jev-latest")
+            let emptyReq = MakeChoiceRequest(StateValue.FromText(""))
+            let count = client.CountPromptTokens(emptyReq)
+            Assert.Equal(0, count.StateTokens)
+            Assert.Equal(count.FixedOverheadTokens, count.MaxTotalTokens)
+            Assert.Equal(4096 - count.FixedOverheadTokens, count.AvailableStateTokens)
+        }
+    }
+
+    @Fact
     public func CountPromptTokens_RespectsMaxContextTokensOverride() {
         let backend = DeterministicLogitBackend()
         backend.ContextWindowTokens = 4096
