@@ -240,15 +240,7 @@ public shared class CanonicalJson {
                 arr[i] = props[i]
             }
 
-            for i in 1 ... count {
-                let current = arr[i]
-                var j = i - 1
-                while j >= 0 && StringComparer.Ordinal.Compare(arr[j].Name, current.Name) > 0 {
-                    arr[j + 1] = arr[j]
-                    j = j - 1
-                }
-                arr[j + 1] = current
-            }
+            Array.Sort(arr, (a JsonProperty, b JsonProperty) -> StringComparer.Ordinal.Compare(a.Name, b.Name))
 
             sb.Append('{')
             for i in 0 ... count {
