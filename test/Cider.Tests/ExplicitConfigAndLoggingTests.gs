@@ -510,6 +510,75 @@ public class ExplicitConfigAndLoggingTests {
     }
 
     @Fact
+    public func FlushNativeLogs_WhenQueueIsFull_DeliversContinuationEntry_AndNeverHangs() {
+        // Gate every logger delivery so the delivery worker parks on the first queued entry
+        // and the queue stays full while the test arranges a protected backlog.
+        let gate = ManualResetEventSlim(false)
+        let workerParked = ManualResetEventSlim(false)
+        let flushEnqueued = ManualResetEventSlim(false)
+        let received = List[CiderLogEntry]()
+        let receivedLock object = Object()
+        let gateLogger = DelegateCiderLogger.FromEntryCallback(entry -> {
+            workerParked.Set()
+            gate.Wait()
+            lock receivedLock {
+                received.Add(entry)
+            }
+        })
+
+        let prevLogger = LlamaRuntime.Logger
+        try {
+            // Shrink the delivery cap so the queue-full path is reachable without an 8K backlog.
+            LlamaLogDispatcher.QueuedEntryCapForTests = 4
+            LlamaRuntime.SetLogger(gateLogger)
+            LlamaLogDispatcher.FlushEntriesEnqueuedForTests = () -> flushEnqueued.Set()
+
+            // Park the delivery worker on the gate so the queue stops draining.
+            LlamaLogDispatcher.HandleNativeLog(LlamaCppInterop.GGML_LOG_LEVEL_INFO, "seed\n")
+            Assert.True(workerParked.Wait(30000))
+
+            // Fill the queue back up to its cap while the worker is parked.
+            for i in 0 ... 4 {
+                LlamaLogDispatcher.HandleNativeLog(LlamaCppInterop.GGML_LOG_LEVEL_INFO, "filler-$i\n")
+            }
+
+            // A flush issued while the queue is full must still have its continuation entry
+            // delivered together with its fence.
+            LlamaLogDispatcher.HandleNativeLog(LlamaCppInterop.GGML_LOG_LEVEL_INFO, "flush-marker")
+            let flushTask = Task.Run(() -> LlamaLogDispatcher.FlushNativeLogs())
+            // Deterministic barrier: the continuation entry and its fence are now enqueued.
+            Assert.True(flushEnqueued.Wait(30000))
+
+            // Flood the queue. Eviction pressure would drop a non-critical continuation entry
+            // from the head, but a flush-critical entry is preserved and further logs are
+            // dropped instead of evicting it.
+            for i in 0 ... 8 {
+                LlamaLogDispatcher.HandleNativeLog(LlamaCppInterop.GGML_LOG_LEVEL_INFO, "tail-$i\n")
+            }
+
+            // Release the worker; the flush must complete (never hang) and its continuation
+            // entry must have been delivered exactly once.
+            gate.Set()
+            Assert.True(flushTask.Wait(30000))
+
+            var markerCount = 0
+            lock receivedLock {
+                for entry in received {
+                    if entry.Message == "flush-marker" {
+                        markerCount = markerCount + 1
+                    }
+                }
+            }
+            Assert.Equal(1, markerCount)
+        } finally {
+            LlamaLogDispatcher.FlushEntriesEnqueuedForTests = nil
+            gate.Set()
+            LlamaLogDispatcher.QueuedEntryCapForTests = 0
+            LlamaRuntime.SetLogger(prevLogger)
+        }
+    }
+
+    @Fact
     public func LoggingHook_ReassemblesNativeContinuationLines_AndSwallowsCallbackErrors() {
         let received = List[CiderLogEntry]()
         let delegateLogger = DelegateCiderLogger((lvl, cat, msg) -> received.Add(CiderLogEntry(lvl, cat, msg)))

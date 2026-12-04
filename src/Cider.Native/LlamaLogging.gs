@@ -37,18 +37,26 @@ internal class NativeLogDeliveryItem {
     internal let Entry CiderLogEntry?
     internal let Fence TaskCompletionSource[bool]?
 
-    private init(targets[]?ICiderLogger, entry CiderLogEntry?, fence TaskCompletionSource[bool]?) {
+    // Flush-critical entries (and fences) must never be evicted to make room for new logs,
+    // otherwise a flush could complete without delivering its buffered continuation line.
+    internal let FlushCritical bool
+
+    private init(targets[]?ICiderLogger, entry CiderLogEntry?, fence TaskCompletionSource[bool]?, flushCritical bool) {
         Targets = targets
         Entry = entry
         Fence = fence
+        FlushCritical = flushCritical
     }
 
     shared {
         internal func ForLog(targets[]ICiderLogger, entry CiderLogEntry) NativeLogDeliveryItem ->
-        NativeLogDeliveryItem(targets, entry, nil)
+        NativeLogDeliveryItem(targets, entry, nil, false)
+
+        internal func ForFlushLog(targets[]ICiderLogger, entry CiderLogEntry) NativeLogDeliveryItem ->
+        NativeLogDeliveryItem(targets, entry, nil, true)
 
         internal func ForFence(fence TaskCompletionSource[bool]) NativeLogDeliveryItem ->
-        NativeLogDeliveryItem(nil, nil, fence)
+        NativeLogDeliveryItem(nil, nil, fence, false)
     }
 }
 
@@ -66,6 +74,14 @@ internal class NativeLogDeliveryItem {
 // No lock is ever held while invoking user logger callbacks or waiting on a flush fence.
 internal shared class LlamaLogDispatcher {
     private const MaxQueuedEntries int32 = 8192
+
+    // Test-only override of the delivery queue cap so unit tests can deterministically exercise
+    // the queue-full paths; 0 means "use MaxQueuedEntries".
+    internal var QueuedEntryCapForTests int32 = 0
+
+    // Test-only callback invoked after FlushNativeLogs has enqueued its continuation entry and
+    // fence (before it waits on the fence), so tests can synchronize on the enqueue deterministically.
+    internal var FlushEntriesEnqueuedForTests (() -> void)? = nil
 
     private let hookReconcileLock object = Object()
     private let stateLock object = Object()
@@ -285,24 +301,33 @@ internal shared class LlamaLogDispatcher {
             }
         }
 
-        if let e = entry {
-            EnqueueSingleLogEntry(targets, e)
-        }
-
-        if Environment.CurrentManagedThreadId == Volatile.Read(in workerThreadId) {
-            return
-        }
-
         var fence TaskCompletionSource[bool]? = nil
+        var enqueuedCallback (() -> void)? = nil
         lock deliveryLock {
-            if !workerStarted && deliveryQueue.Count == 0 {
+            if !workerStarted && deliveryQueue.Count == 0 && entry == nil {
                 return
             }
             EnsureWorkerStartedLocked()
-            let tcs = TaskCompletionSource[bool](TaskCreationOptions.RunContinuationsAsynchronously)
-            deliveryQueue.Enqueue(NativeLogDeliveryItem.ForFence(tcs))
+            if let e = entry {
+                // The flushed continuation entry must be delivered before this flush's fence, so
+                // enqueue it together with the fence and never evict either — even when the queue
+                // is already at its cap.
+                deliveryQueue.Enqueue(NativeLogDeliveryItem.ForFlushLog(targets, e))
+            }
+            // The delivery worker must never enqueue (and later block on) a fence it would have to
+            // signal itself. A re-entrant flush still delivers the buffered entry above, but skips
+            // the fence so it cannot deadlock the worker.
+            if Environment.CurrentManagedThreadId != Volatile.Read(in workerThreadId) {
+                let tcs = TaskCompletionSource[bool](TaskCreationOptions.RunContinuationsAsynchronously)
+                deliveryQueue.Enqueue(NativeLogDeliveryItem.ForFence(tcs))
+                fence = tcs
+                enqueuedCallback = FlushEntriesEnqueuedForTests
+            }
             Monitor.Pulse(deliveryLock)
-            fence = tcs
+        }
+
+        if let callback = enqueuedCallback {
+            callback()
         }
 
         if let waitFence = fence {
@@ -352,24 +377,24 @@ internal shared class LlamaLogDispatcher {
         }
     }
 
-    private func EnqueueSingleLogEntry(targets[]ICiderLogger, entry CiderLogEntry) {
-        if targets.Length == 0 {
-            return
-        }
-        lock deliveryLock {
-            EnsureWorkerStartedLocked()
-            EnqueueItemLocked(NativeLogDeliveryItem.ForLog(targets, entry))
-            Monitor.Pulse(deliveryLock)
-        }
-    }
-
     private func EnqueueItemLocked(item NativeLogDeliveryItem) {
-        if deliveryQueue.Count >= MaxQueuedEntries {
-            // Never drop a flush fence; only evict oldest log entry if queue head is a log item.
-            if deliveryQueue.Peek().Fence == nil {
-                deliveryQueue.Dequeue()
+        // Flush fences and flush-critical entries are never dropped and never count against the
+        // cap; only bounded log entries participate in eviction.
+        if item.Fence == nil {
+            let cap = if QueuedEntryCapForTests > 0 {
+                QueuedEntryCapForTests
             } else {
-                return
+                MaxQueuedEntries
+            }
+            if deliveryQueue.Count >= cap {
+                // Evict the oldest log entry only when the queue head is a plain log item; a head
+                // fence or flush-critical entry is preserved and the incoming log is dropped.
+                let head = deliveryQueue.Peek()
+                if head.Fence == nil && !head.FlushCritical {
+                    deliveryQueue.Dequeue()
+                } else {
+                    return
+                }
             }
         }
         deliveryQueue.Enqueue(item)
