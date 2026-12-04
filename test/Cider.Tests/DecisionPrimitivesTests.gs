@@ -357,19 +357,23 @@ public class DecisionPrimitivesTests {
 
     @Fact
     public func RiskCoverageAurc_LargeDataset_UsesSortedOrderAtScale() {
-        // Two degenerate cases at n = 50000 pin the sorted-order sweep where the old
-        // insertion sort was O(n^2): every prediction wrong with distinct confidences
-        // (risk 1.0 at every coverage), and every confidence tied with half correct (a
-        // single tie group whose averaged error makes risk 0.5 everywhere).
+        // Exercise the O(n log n) descending sort at n = 50000 with an order-sensitive split
+        // (stored ascending, higher half correct, lower half wrong) plus tie-group averaging.
         let n = 50000
+        let half = n / 2
 
-        let distinctConfs = [n]float64
-        let allWrong = [n]bool
+        let separatedConfs = [n]float64
+        let topHalfCorrect = [n]bool
         for i in 0 ... n {
-            distinctConfs[i] = float64(i) / float64(n)
-            allWrong[i] = false
+            separatedConfs[i] = float64(i) / float64(n)
+            topHalfCorrect[i] = i >= half
         }
-        Assert.Equal(1.0, DecisionMath.RiskCoverageAurc(distinctConfs, allWrong), 6)
+        var expectedSumRisk = 0.0
+        for k in 1 ... half + 1 {
+            expectedSumRisk = expectedSumRisk + float64(k) / float64(half + k)
+        }
+        let expectedSeparatedAurc = expectedSumRisk / float64(n)
+        Assert.Equal(expectedSeparatedAurc, DecisionMath.RiskCoverageAurc(separatedConfs, topHalfCorrect), 10)
 
         let tiedConfs = [n]float64
         let halfRight = [n]bool
@@ -378,5 +382,19 @@ public class DecisionPrimitivesTests {
             halfRight[i] = i % 2 == 0
         }
         Assert.Equal(0.5, DecisionMath.RiskCoverageAurc(tiedConfs, halfRight), 6)
+    }
+
+    @Fact
+    public func ErrorDetectionAuroc_And_RiskCoverageAurc_TerminateCleanlyOnNaNAndInfinity() {
+        let confs = []float64{Double.NaN, 0.8, Double.PositiveInfinity, Double.NegativeInfinity, Double.NaN, 0.2}
+        let correct = []bool{false, true, true, false, true, false}
+
+        let auroc = DecisionMath.ErrorDetectionAuroc(confs, correct)
+        Assert.False(Double.IsNaN(auroc))
+        Assert.True(auroc >= 0.0 && auroc <= 1.0)
+
+        let aurc = DecisionMath.RiskCoverageAurc(confs, correct)
+        Assert.False(Double.IsNaN(aurc))
+        Assert.True(aurc >= 0.0 && aurc <= 1.0)
     }
 }
