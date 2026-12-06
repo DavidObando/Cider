@@ -88,6 +88,7 @@ public class FakeEngine : IDecodingEngine {
 public class FakeSamplerState : IDisposable {
     public let Accepted int32
     public var Disposed bool = false
+    public var DisposeCount int32 = 0
 
     public init(accepted int32) {
         Accepted = accepted
@@ -95,6 +96,7 @@ public class FakeSamplerState : IDisposable {
 
     public func Dispose() {
         Disposed = true
+        DisposeCount = DisposeCount + 1
     }
 
     public func (IDisposable) Dispose() {
@@ -455,6 +457,76 @@ public class DecodingTests {
     }
 
     @Fact
+    public func Generator_DisposeCheckpointReleasesStateAndKeepsLaterCheckpointUsable() {
+        let sampler = FakeSampler()
+        let gen = TokenGenerator(FakeEngine(16), sampler)
+        let opts = DecodingTests.Opts(4)
+        opts.Strategy = SnapshotStrategy.StateCopy
+        var first GenerationCheckpoint? = nil
+        var second GenerationCheckpoint? = nil
+        var rolled = false
+        let result = gen.Run(
+            []int32{0},
+            opts,
+            step -> {
+                if step.OutputTokenCount == 1 && first == nil {
+                    first = step.Generator.Checkpoint()
+                } else if step.OutputTokenCount == 2 && second == nil {
+                    second = step.Generator.Checkpoint()
+                } else if step.OutputTokenCount == 3 && !rolled {
+                    let a = first!!
+                    let b = second!!
+                    let before = a.StateBytes + b.StateBytes
+                    Assert.True(a.StateBytes > 0L)
+                    Assert.True(b.StateBytes > 0L)
+                    a.Dispose()
+                    a.Dispose()
+                    Assert.True(a.IsInvalidated)
+                    Assert.Equal(0L, a.StateBytes)
+                    Assert.True(a.StateBytes + b.StateBytes < before)
+                    Assert.Equal(1, sampler.Captured[0].DisposeCount)
+                    rolled = true
+                    return StepAction.RollbackTo(b)
+                }
+                StepAction.Continue
+            }
+        )
+        Assert.Equal(1, result.Rollbacks)
+        Assert.Equal([]int32{1, 2, 3, 4}, result.Tokens)
+        Assert.True(second!!.IsInvalidated)
+        Assert.Equal(0L, second!!.StateBytes)
+        Assert.Equal(1, sampler.Captured[0].DisposeCount)
+        Assert.Equal(1, sampler.Captured[1].DisposeCount)
+    }
+
+    @Fact
+    public func Generator_RestoringDisposedCheckpointThrows() {
+        let gen = TokenGenerator(FakeEngine(16), FakeSampler())
+        let opts = DecodingTests.Opts(4)
+        opts.Strategy = SnapshotStrategy.StateCopy
+        var cp GenerationCheckpoint? = nil
+        Assert.Throws[InvalidOperationException](
+            () -> gen.Run(
+                []int32{0},
+                opts,
+                step -> {
+                    if cp == nil {
+                        let captured = step.Generator.Checkpoint()
+                        cp = captured
+                        Assert.True(captured.StateBytes > 0L)
+                        captured.Dispose()
+                        return StepAction.Continue
+                    }
+                    return StepAction.RollbackTo(cp)
+                }
+            )
+        )
+        let released = cp ?? throw InvalidOperationException("checkpoint was not captured")
+        Assert.True(released.IsInvalidated)
+        Assert.Equal(0L, released.StateBytes)
+    }
+
+    @Fact
     public func Generator_TruncateFailureIsReported() {
         let engine = FakeEngine(16)
         engine.CanTruncate = false
@@ -517,6 +589,8 @@ public class DecodingTests {
     @Fact
     public func Generator_RollbackInvalidatesLaterCheckpoints() {
         let gen = TokenGenerator(FakeEngine(16), FakeSampler())
+        let opts = DecodingTests.Opts(10)
+        opts.Strategy = SnapshotStrategy.StateCopy
         var early GenerationCheckpoint? = nil
         var late GenerationCheckpoint? = nil
         var phase = 0
@@ -524,14 +598,16 @@ public class DecodingTests {
             () -> {
                 gen.Run(
                     []int32{0},
-                    DecodingTests.Opts(10),
+                    opts,
                     step -> {
                         if step.Token == 1 && early == nil {
                             early = step.Generator.Checkpoint()
                             return StepAction.Continue
                         }
                         if step.Token == 3 && late == nil {
-                            late = step.Generator.Checkpoint()
+                            let captured = step.Generator.Checkpoint()
+                            late = captured
+                            Assert.True(captured.StateBytes > 0L)
                             return StepAction.Continue
                         }
                         if step.Token == 4 && phase == 0 {
@@ -541,6 +617,7 @@ public class DecodingTests {
                         if step.Token == 4 && phase == 1 {
                             // Output has regrown past `late`, but `late` was taken after `early`.
                             Assert.True(late!!.IsInvalidated)
+                            Assert.Equal(0L, late!!.StateBytes)
                             Assert.False(early!!.IsInvalidated)
                             phase = 2
                             return StepAction.RollbackTo(late!!)

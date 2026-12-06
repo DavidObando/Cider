@@ -104,6 +104,7 @@ var lineStart GenerationCheckpoint? = nil
 let result = gen.Run(session.Tokenize(prompt, false, true), GenerationOptions(), step -> {
     if step.TextDelta.Contains("\n") {
         // Statement boundary: check the prefix, then keep it (checkpoint) or roll back and ban.
+        lineStart?.Dispose()
         lineStart = step.Generator.Checkpoint()
     }
     StepAction.Continue
@@ -120,6 +121,11 @@ sessions with `StateCopy` or `Auto`.
 
 To run the model-gated generation tests, set `CIDER_TEST_MODEL` to a Qwen3 GGUF and
 `CIDER_TEST_HYBRID_MODEL` to a Qwen3.5 GGUF before running `dotnet test`.
+
+Dispose a checkpoint as soon as it is no longer needed: this releases its copied state, sets
+`StateBytes` to zero, and makes further rollback to it invalid. Remaining checkpoints are disposed
+at the end of `Run`.
+
 ## GPU backends
 
 `Cider.Native.Runtime.<rid>` bundles the official llama.cpp `b12977` (v1.1.1) release libraries. llama.cpp loads each
