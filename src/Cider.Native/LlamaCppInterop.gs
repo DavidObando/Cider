@@ -445,7 +445,15 @@ public shared class LlamaCppInterop {
                 return cachedGgmlHandle
             }
             if nativeDir.Length > 0 {
-                let ggmlNames = []string{"libggml.so.1", "libggml.1.dylib", "libggml.dylib", "libggml.so", "ggml.dll"}
+                let ggmlNames = []string{
+                    "libggml.so.1",
+                    "libggml.so.0",
+                    "libggml.1.dylib",
+                    "libggml.0.dylib",
+                    "libggml.dylib",
+                    "libggml.so",
+                    "ggml.dll"
+                }
                 for name in ggmlNames {
                     let fullPath = Path.Combine(nativeDir, name)
                     if File.Exists(fullPath) && NativeLibrary.TryLoad(fullPath, out let handle) &&
@@ -474,7 +482,9 @@ public shared class LlamaCppInterop {
             if nativeDir.Length > 0 {
                 let names = []string{
                     "libggml-base.so.1",
+                    "libggml-base.so.0",
                     "libggml-base.1.dylib",
+                    "libggml-base.0.dylib",
                     "libggml-base.dylib",
                     "libggml-base.so",
                     "ggml-base.dll"
@@ -494,6 +504,66 @@ public shared class LlamaCppInterop {
 
     // Directory libllama was loaded from ("" when it came from a system search path).
     public prop NativeDirectory string -> nativeDir
+
+    internal func RuntimeIdentity() LlamaRuntimeIdentity {
+        EnsureBackendInitialized()
+        lock syncLock {
+            let llama = cachedHandle
+            // Unix export lookup follows libllama's dependencies; Windows needs loaded DLL handles.
+            let ggml = NativeRuntimeInspector.LoadedWindowsModule("ggml.dll")
+            let ggmlBase = NativeRuntimeInspector.LoadedWindowsModule("ggml-base.dll")
+            let llamaVersion = NativeRuntimeInspector.ExportAddress(llama, IntPtr.Zero, "llama_version")
+            let ggmlVersion = NativeRuntimeInspector.ExportAddress(llama, ggmlBase, "ggml_version")
+            let ggmlCommit = NativeRuntimeInspector.ExportAddress(llama, ggmlBase, "ggml_commit")
+            let llamaSymbol = NativeRuntimeInspector.ExportAddress(llama, IntPtr.Zero, "llama_backend_init")
+            let ggmlSymbol = NativeRuntimeInspector.ExportAddress(llama, ggml, "ggml_backend_load_all")
+            let baseSymbol = if ggmlVersion != IntPtr.Zero {
+                ggmlVersion
+            } else {
+                NativeRuntimeInspector.ExportAddress(llama, ggmlBase, "ggml_backend_reg_name")
+            }
+            let commit = NativeRuntimeInspector.ExportString(ggmlCommit)
+            let llamaPath = NativeRuntimeInspector.ModulePath(llamaSymbol)
+            let backends = System.Collections.Generic.List[LlamaRuntimeBackendIdentity]()
+            // The registry accessors live in ggml, while ggml_backend_reg_name lives in ggml-base.
+            let regCount = NativeRuntimeInspector.ExportAddress(llama, ggml, "ggml_backend_reg_count")
+            let regGet = NativeRuntimeInspector.ExportAddress(llama, ggml, "ggml_backend_reg_get")
+            let regName = NativeRuntimeInspector.ExportAddress(llama, ggmlBase, "ggml_backend_reg_name")
+            let registryAvailable = regCount != IntPtr.Zero && regGet != IntPtr.Zero && regName != IntPtr.Zero
+            if registryAvailable {
+                let countCall = Marshal.GetDelegateForFunctionPointer[NativeBackendRegCountExport](regCount)
+                let getCall = Marshal.GetDelegateForFunctionPointer[NativeBackendRegGetExport](regGet)
+                let nameCall = Marshal.GetDelegateForFunctionPointer[NativeBackendRegNameExport](regName)
+                let count = countCall()
+                for var i nuint = 0; i < count; i++ {
+                    let reg = getCall(i)
+                    if reg == IntPtr.Zero {
+                        continue
+                    }
+                    let namePtr = nameCall(reg)
+                    let name = if namePtr != IntPtr.Zero {
+                        Marshal.PtrToStringUTF8(namePtr) ?? ""
+                    } else {
+                        ""
+                    }
+                    let path = NativeRuntimeInspector.ModulePath(namePtr) ?? NativeRuntimeInspector.ModulePath(reg)
+                    backends.Add(LlamaRuntimeBackendIdentity(name, path))
+                }
+            }
+            return LlamaRuntimeIdentity(
+                EXPECTED_LLAMA_RELEASE,
+                NativeRuntimeInspector.ExportString(llamaVersion),
+                NativeRuntimeInspector.KnownLlamaBuild(commit),
+                NativeRuntimeInspector.ExportString(ggmlVersion),
+                commit,
+                llamaPath,
+                NativeRuntimeInspector.ModulePath(ggmlSymbol),
+                NativeRuntimeInspector.ModulePath(baseSymbol),
+                registryAvailable,
+                backends.ToArray()
+            )
+        }
+    }
 
     // Registers dynamically loadable ggml backends (CPU, Metal, Vulkan, ...).
     // In explicit mode, loads backends individually via ggml_backend_load(path) instead of
@@ -908,10 +978,10 @@ public shared class LlamaCppInterop {
 
     private func GetPlatformLlamaFileNames()[]string {
         if RuntimeInformation.IsOSPlatform(OSPlatform.OSX) {
-            return []string{"libllama.1.dylib", "libllama.dylib"}
+            return []string{"libllama.1.dylib", "libllama.0.dylib", "libllama.dylib"}
         }
         if RuntimeInformation.IsOSPlatform(OSPlatform.Linux) {
-            return []string{"libllama.so.1", "libllama.so"}
+            return []string{"libllama.so.1", "libllama.so.0", "libllama.so"}
         }
         if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) {
             return []string{"llama.dll", "libllama.dll"}
@@ -931,9 +1001,13 @@ public shared class LlamaCppInterop {
             "ggml-cpu.dll",
             "ggml.dll",
             "libggml-base.so.1",
+            "libggml-base.so.0",
             "libggml.so.1",
+            "libggml.so.0",
             "libggml-base.1.dylib",
-            "libggml.1.dylib"
+            "libggml-base.0.dylib",
+            "libggml.1.dylib",
+            "libggml.0.dylib"
         }
         for pName in preloadNames {
             let pPath = Path.Combine(dir, pName)

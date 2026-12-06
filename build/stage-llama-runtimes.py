@@ -48,13 +48,14 @@ import zipfile
 from pathlib import Path
 
 LLAMA_RELEASE_TAG = "b12977"
+LLAMA_SOURCE_COMMIT = "1579b0254"
 BASE_URL = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_RELEASE_TAG}"
 SOURCE_ARCHIVE_NAME = f"llama-cpp-{LLAMA_RELEASE_TAG}-src.tar.gz"
 SOURCE_ARCHIVE_URL = f"https://github.com/ggml-org/llama.cpp/archive/refs/tags/{LLAMA_RELEASE_TAG}.tar.gz"
 SOURCE_ARCHIVE_SHA256 = "1c4ba891dd2411e1f09cf1b3c914439a272a0aaffd13f7314a1e1aea1b1e2f8d"
 
 ALPINE_BUILDER_IMAGE = "alpine:3.21"
-MUSL_BUILD_TAG = "alpine3.21-clang-noomp-v1"
+MUSL_BUILD_TAG = "alpine3.21-clang-noomp-v2"
 
 RIDS = (
     "linux-x64",
@@ -300,11 +301,14 @@ EOF
     fi
 
     echo "Building $rid (target=$target_arch, host=$host_arch)..."
+    # The verified source tarball has no Git metadata; preserve its pinned commit.
     # shellcheck disable=SC2086
     cmake -S /work/src -B "$build_dir" -G Ninja \
         $cmake_extra \
         -DCMAKE_BUILD_TYPE=Release \
         -DBUILD_SHARED_LIBS=ON \
+        -DGIT_EXE= \
+        -DLLAMA_BUILD_COMMIT={LLAMA_SOURCE_COMMIT} \
         -DGGML_BACKEND_DL=ON \
         -DGGML_NATIVE=OFF \
         -DGGML_CPU_ALL_VARIANTS=ON \

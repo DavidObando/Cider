@@ -4,6 +4,9 @@ import Cider
 import Cider.Native
 import System
 import System.Collections.Generic
+import System.Diagnostics
+import System.IO
+import System.Runtime.InteropServices
 import Xunit
 
 // Device discovery and selection. Needs libllama (bundled through the Cider.Server reference) but
@@ -26,6 +29,172 @@ public class LlamaDeviceSelectionTests {
         Assert.True(cpu, LlamaRuntime.Describe())
         Assert.Contains("CPU", LlamaRuntime.RegisteredBackends())
         Assert.Contains("libllama:", LlamaRuntime.Describe())
+    }
+
+    @Fact
+    public func Runtime_ReportsLoadedLibraryAndBackendIdentity() {
+        if !TestModel.NativeAvailable() {
+            return
+        }
+        let identity = LlamaRuntime.Identity()
+        Assert.Equal(LlamaRuntime.ExpectedLlamaRelease, identity.ExpectedLlamaRelease)
+        Assert.False(String.IsNullOrWhiteSpace(identity.LlamaVersion))
+        Assert.False(String.IsNullOrWhiteSpace(identity.GgmlVersion))
+        if identity.GgmlCommit == nil {
+            Assert.Null(identity.LlamaBuild)
+        }
+        Assert.True(File.Exists(identity.LlamaLibraryPath))
+        Assert.True(File.Exists(identity.GgmlLibraryPath))
+        Assert.True(File.Exists(identity.GgmlBaseLibraryPath))
+        Assert.True(identity.BackendRegistryAvailable)
+        var cpu = false
+        for backend in identity.Backends {
+            if String.Equals(backend.Name, "CPU", StringComparison.OrdinalIgnoreCase) {
+                cpu = true
+                Assert.True(File.Exists(backend.LibraryPath))
+            }
+        }
+        Assert.True(cpu)
+        let expected = Environment.GetEnvironmentVariable("CIDER_TEST_EXPECTED_LLAMA_BUILD")
+        if let build = expected && build.Length > 0 {
+            Assert.Equal(build, identity.LlamaBuild)
+        }
+        let expectedPath = Environment.GetEnvironmentVariable("CIDER_TEST_EXPECTED_LLAMA_PATH")
+        if let path = expectedPath && path.Length > 0 {
+            Assert.Equal(Path.GetFullPath(path), identity.LlamaLibraryPath)
+        }
+    }
+
+    @Fact
+    public func Runtime_KnownBuildRequiresAnUnambiguousCommit() {
+        Assert.Equal("b12977", NativeRuntimeInspector.KnownLlamaBuild("1579b0254"))
+        Assert.Equal("b12110", NativeRuntimeInspector.KnownLlamaBuild("cd959bae9"))
+        Assert.Null(NativeRuntimeInspector.KnownLlamaBuild("1579"))
+        Assert.Null(NativeRuntimeInspector.KnownLlamaBuild("unknown"))
+        Assert.Null(NativeRuntimeInspector.KnownLlamaBuild(nil))
+    }
+
+    @Fact
+    public func Runtime_IdentityUsesLinkedGgmlInsteadOfAdjacentDecoy() {
+        if !RuntimeInformation.IsOSPlatform(OSPlatform.Linux) || !TestModel.NativeAvailable() {
+            return
+        }
+        let current = LlamaRuntime.Identity()
+        guard let llama = current.LlamaLibraryPath,
+        let ggml = current.GgmlLibraryPath,
+        let ggmlBase = current.GgmlBaseLibraryPath,
+        let commit = current.GgmlCommit else {
+            return
+        }
+        if Path.GetFileName(llama) != "libllama.so.1" || Path.GetFileName(ggmlBase) != "libggml-base.so.1" {
+            return
+        }
+
+        var compiler string? = nil
+        for candidate in[]string{"cc", "gcc", "clang"} {
+            try {
+                let probe = ProcessStartInfo(candidate, "--version")
+                probe.UseShellExecute = false
+                probe.RedirectStandardOutput = true
+                probe.RedirectStandardError = true
+                using let proc = Process.Start(probe)
+                if let p = proc && p.WaitForExit(5000) && p.ExitCode == 0 {
+                    compiler = candidate
+                    break
+                }
+            } catch (Exception) { }
+        }
+        guard let cc = compiler else {
+            return
+        }
+
+        let scratch = Path.Combine(AppContext.BaseDirectory, "identity-test-" + Guid.NewGuid().ToString("N"))
+        let appDir = Path.Combine(scratch, "app")
+        let dependencyDir = Path.Combine(scratch, "dependency")
+        Directory.CreateDirectory(appDir)
+        Directory.CreateDirectory(dependencyDir)
+        try {
+            let childLlama = Path.Combine(appDir, "libllama.so.1")
+            let childBase = Path.Combine(dependencyDir, "libggml-base.so.1")
+            File.Copy(llama, childLlama)
+            File.Copy(ggml, Path.Combine(appDir, "libggml.so.1"))
+            File.Copy(ggmlBase, childBase)
+            for backend in current.Backends {
+                if let path = backend.LibraryPath && File.Exists(path) {
+                    File.Copy(path, Path.Combine(appDir, Path.GetFileName(path)), true)
+                }
+            }
+
+            let source = Path.Combine(scratch, "decoy.c")
+            File.WriteAllText(
+                source,
+                "const char *ggml_version(void) { return \"decoy\"; }\n" +
+                    "const char *ggml_commit(void) { return \"decoy\"; }\n"
+            )
+            let compile = ProcessStartInfo(cc)
+            compile.ArgumentList.Add("-shared")
+            compile.ArgumentList.Add("-fPIC")
+            compile.ArgumentList.Add("-o")
+            compile.ArgumentList.Add(Path.Combine(appDir, "libggml-base.so.0"))
+            compile.ArgumentList.Add(source)
+            compile.UseShellExecute = false
+            compile.RedirectStandardError = true
+            using let compilerProcess = Process.Start(compile)!!
+            let compileErrorTask = compilerProcess.StandardError.ReadToEndAsync()
+            let compiled = compilerProcess.WaitForExit(15000)
+            if !compiled {
+                compilerProcess.Kill(true)
+            }
+            let compileError = compileErrorTask.GetAwaiter().GetResult()
+            Assert.True(compiled, "Identity decoy compilation timed out.\n$compileError")
+            Assert.True(compilerProcess.ExitCode == 0, compileError)
+
+            let child = ProcessStartInfo("dotnet")
+            child.ArgumentList.Add("vstest")
+            child.ArgumentList.Add(typeof(LlamaDeviceSelectionTests).Assembly.Location)
+            child.ArgumentList.Add("--Tests:Runtime_IdentityUsesLinkedGgml_Child")
+            child.UseShellExecute = false
+            child.RedirectStandardOutput = true
+            child.RedirectStandardError = true
+            child.Environment["LD_LIBRARY_PATH"] = dependencyDir
+            child.Environment["CIDER_TEST_IDENTITY_CHILD_LIB"] = childLlama
+            child.Environment["CIDER_TEST_IDENTITY_CHILD_BASE"] = childBase
+            child.Environment["CIDER_TEST_IDENTITY_CHILD_COMMIT"] = commit
+            using let proc = Process.Start(child)!!
+            let stdoutTask = proc.StandardOutput.ReadToEndAsync()
+            let stderrTask = proc.StandardError.ReadToEndAsync()
+            let exited = proc.WaitForExit(120000)
+            if !exited {
+                proc.Kill(true)
+            }
+            let stdout = stdoutTask.GetAwaiter().GetResult()
+            let stderr = stderrTask.GetAwaiter().GetResult()
+            Assert.True(exited, "Identity child timed out.\n$stdout\n$stderr")
+            Assert.True(proc.ExitCode == 0, "Identity child failed.\n$stdout\n$stderr")
+        } finally {
+            if Directory.Exists(scratch) {
+                Directory.Delete(scratch, true)
+            }
+        }
+    }
+
+    @Fact
+    public func Runtime_IdentityUsesLinkedGgml_Child() {
+        guard let llama = Environment.GetEnvironmentVariable("CIDER_TEST_IDENTITY_CHILD_LIB"),
+        let ggmlBase = Environment.GetEnvironmentVariable("CIDER_TEST_IDENTITY_CHILD_BASE"),
+        let commit = Environment.GetEnvironmentVariable("CIDER_TEST_IDENTITY_CHILD_COMMIT") else {
+            return
+        }
+        LlamaRuntime.Initialize(explicitConfiguration: true, nativeLibraryPath: llama)
+        let identity = LlamaRuntime.Identity()
+        Assert.Equal(commit, identity.GgmlCommit)
+        Assert.Equal(ggmlBase, identity.GgmlBaseLibraryPath)
+        Assert.True(identity.BackendRegistryAvailable)
+        Assert.Contains(
+            identity.Backends,
+            backend ->
+            String.Equals(backend.Name, "CPU", StringComparison.OrdinalIgnoreCase) && File.Exists(backend.LibraryPath)
+        )
     }
 
     @Fact

@@ -276,6 +276,15 @@ jobs:
           {
               throw new InvalidOperationException($"Alpine native init failed: {LlamaRuntime.Describe()}");
           }
+          var identity = LlamaRuntime.Identity();
+          if (identity.LlamaBuild != identity.ExpectedLlamaRelease ||
+              string.IsNullOrWhiteSpace(identity.GgmlCommit) ||
+              !File.Exists(identity.LlamaLibraryPath) ||
+              !File.Exists(identity.GgmlBaseLibraryPath) ||
+              !identity.Backends.Any(b => b.Name.Equals("CPU", StringComparison.OrdinalIgnoreCase) && File.Exists(b.LibraryPath)))
+          {
+              throw new InvalidOperationException("Alpine native runtime identity is incomplete.");
+          }
 
           using (var sampler = LlamaSampler.WithoutVocabulary(SamplingOptions.Greedy(), 4))
           {

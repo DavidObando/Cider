@@ -326,6 +326,16 @@ Array.Sort(backends, StringComparer.OrdinalIgnoreCase);
 var devices = LlamaRuntime.Devices();
 bool hasCpuBackend = backends.Any(b => b.Equals("CPU", StringComparison.OrdinalIgnoreCase));
 bool hasCpuDevice = devices.Any(d => d.Kind == LlamaDeviceKind.Cpu);
+var runtimeIdentity = LlamaRuntime.Identity();
+if (string.IsNullOrWhiteSpace(runtimeIdentity.LlamaVersion) ||
+    string.IsNullOrWhiteSpace(runtimeIdentity.GgmlCommit) ||
+    !File.Exists(runtimeIdentity.LlamaLibraryPath) ||
+    !File.Exists(runtimeIdentity.GgmlBaseLibraryPath) ||
+    !runtimeIdentity.BackendRegistryAvailable ||
+    !runtimeIdentity.Backends.Any(b => b.Name.Equals("CPU", StringComparison.OrdinalIgnoreCase) && File.Exists(b.LibraryPath)))
+{
+    throw new InvalidOperationException("Native runtime identity is incomplete.");
+}
 
 var modelParams = LlamaCppInterop.llama_model_default_params();
 var ctxParams = LlamaCppInterop.llama_context_default_params();
