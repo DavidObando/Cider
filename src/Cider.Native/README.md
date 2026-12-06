@@ -104,12 +104,17 @@ var lineStart GenerationCheckpoint? = nil
 let result = gen.Run(session.Tokenize(prompt, false, true), GenerationOptions(), step -> {
     if step.TextDelta.Contains("\n") {
         // Statement boundary: check the prefix, then keep it (checkpoint) or roll back and ban.
+        lineStart?.Dispose()
         lineStart = step.Generator.Checkpoint()
     }
     StepAction.Continue
 })
 Console.WriteLine(result.Text)
 ```
+
+Dispose a checkpoint as soon as it is no longer needed: this releases its copied state, sets
+`StateBytes` to zero, and makes further rollback to it invalid. Remaining checkpoints are disposed
+at the end of `Run`.
 
 ## GPU backends
 

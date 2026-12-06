@@ -86,17 +86,17 @@ public class GenerationStep {
     public prop OutputTokenCount int32 -> Generator.OutputTokenCount
 }
 
-// A point the generator can return to. Owned by the generator; released when the run ends.
-// Restoring the same checkpoint several times is allowed. Rolling back to a checkpoint invalidates
-// every checkpoint taken after it.
+// A point the generator can return to. Dispose it early when it is no longer needed; the generator
+// also disposes all remaining checkpoints when the run ends. Restoring the same live checkpoint
+// several times is allowed. Rolling back invalidates every checkpoint taken after it.
 public class GenerationCheckpoint : IDisposable {
     internal let KvPosition int32
     internal let PendingTokens[]int32
     internal let OutputCount int32
     internal let TextLength int32
     internal let Utf8 Utf8DecoderState
-    internal let SamplerState IDisposable?
-    internal let State SequenceState?
+    internal var SamplerState IDisposable?
+    internal var State SequenceState?
     internal let RunId int64
     internal var Invalidated bool = false
 
@@ -120,7 +120,7 @@ public class GenerationCheckpoint : IDisposable {
         RunId = runId
     }
 
-    // True after a rollback to an earlier checkpoint; restoring it then throws.
+    // True after disposal, the end of the run, or rollback to an earlier checkpoint.
     public prop IsInvalidated bool -> Invalidated
 
     // Number of output tokens kept when restoring this checkpoint.
@@ -133,7 +133,14 @@ public class GenerationCheckpoint : IDisposable {
     public prop StateBytes int64 -> State?.SizeBytes ?? 0L
 
     public func Dispose() {
-        SamplerState?.Dispose()
+        if Invalidated {
+            return
+        }
+        Invalidated = true
+        State = nil
+        let samplerState = SamplerState
+        SamplerState = nil
+        samplerState?.Dispose()
     }
 
     public func (IDisposable) Dispose() {
@@ -375,13 +382,12 @@ public class TokenGenerator {
             throw InvalidOperationException("Checkpoint belongs to a different run")
         }
         if cp.Invalidated {
-            throw InvalidOperationException("Checkpoint was taken after a checkpoint that was rolled back to")
+            throw InvalidOperationException("Checkpoint has been released or invalidated")
         }
         // Checkpoints taken after cp describe output that is about to be discarded.
         let index = checkpoints.IndexOf(cp)
         if index >= 0 {
             for i in index + 1 ... checkpoints.Count {
-                checkpoints[i].Invalidated = true
                 checkpoints[i].Dispose()
             }
             checkpoints.RemoveRange(index + 1, checkpoints.Count - index - 1)
