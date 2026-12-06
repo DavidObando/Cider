@@ -9,8 +9,8 @@ import System.Text
 public enum SnapshotStrategy {
     // llama_memory_seq_rm: drops positions after the checkpoint. Cheap; pure-attention models only.
     Truncate,
-    // llama_state_seq_get/set_data: host copy of the whole sequence state. Works for every model;
-    // cost grows with the sequence length.
+    // llama_state_seq_get/set_data: host state copy. Hybrid/recurrent sessions retain attention KV
+    // in the session and copy only partial state; other engines copy the whole sequence.
     StateCopy,
     // Truncate when the engine supports it, otherwise StateCopy.
     Auto
@@ -358,7 +358,11 @@ public class TokenGenerator {
             if pending.Count == 0 {
                 throw InvalidOperationException("StateCopy checkpoints need a pending token")
             }
-            engine.CaptureState()
+            if let session = engine as LlamaSession && session.IsHybridOrRecurrent {
+                session.CaptureState(SequenceStatePart.PartialOnly)
+            } else {
+                engine.CaptureState()
+            }
         } else {
             nil
         }
