@@ -24,6 +24,7 @@ tarball has no Git metadata. Older Alpine packages without that information rema
 
 Resolve library paths from addresses in the loaded modules using the operating-system loader.
 Prefer symbols from libllama's dependency graph over unrelated neighboring library files.
+Resolve registry accessors from the same loaded dependencies, using loaded DLL handles on Windows.
 Report registered backend names with their module paths, not every candidate file in a directory.
 Use `nil` for information the runtime or operating system cannot provide. Identity is a snapshot:
 capture it again after loading more backends. The implementation uses NativeAOT-compatible interop.

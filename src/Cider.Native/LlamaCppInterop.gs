@@ -525,15 +525,21 @@ public shared class LlamaCppInterop {
             let commit = NativeRuntimeInspector.ExportString(ggmlCommit)
             let llamaPath = NativeRuntimeInspector.ModulePath(llamaSymbol)
             let backends = System.Collections.Generic.List[LlamaRuntimeBackendIdentity]()
-            var registryAvailable = true
-            try {
-                let count = int32(ggml_backend_reg_count())
-                for i in 0 ... count {
-                    let reg = ggml_backend_reg_get(nuint(i))
+            let regCount = NativeRuntimeInspector.ExportAddress(llama, ggmlBase, "ggml_backend_reg_count")
+            let regGet = NativeRuntimeInspector.ExportAddress(llama, ggmlBase, "ggml_backend_reg_get")
+            let regName = NativeRuntimeInspector.ExportAddress(llama, ggmlBase, "ggml_backend_reg_name")
+            let registryAvailable = regCount != IntPtr.Zero && regGet != IntPtr.Zero && regName != IntPtr.Zero
+            if registryAvailable {
+                let countCall = Marshal.GetDelegateForFunctionPointer[NativeBackendRegCountExport](regCount)
+                let getCall = Marshal.GetDelegateForFunctionPointer[NativeBackendRegGetExport](regGet)
+                let nameCall = Marshal.GetDelegateForFunctionPointer[NativeBackendRegNameExport](regName)
+                let count = countCall()
+                for var i nuint = 0; i < count; i++ {
+                    let reg = getCall(i)
                     if reg == IntPtr.Zero {
                         continue
                     }
-                    let namePtr = ggml_backend_reg_name(reg)
+                    let namePtr = nameCall(reg)
                     let name = if namePtr != IntPtr.Zero {
                         Marshal.PtrToStringUTF8(namePtr) ?? ""
                     } else {
@@ -542,12 +548,6 @@ public shared class LlamaCppInterop {
                     let path = NativeRuntimeInspector.ModulePath(namePtr) ?? NativeRuntimeInspector.ModulePath(reg)
                     backends.Add(LlamaRuntimeBackendIdentity(name, path))
                 }
-            } catch (DllNotFoundException) {
-                registryAvailable = false
-                backends.Clear()
-            } catch (EntryPointNotFoundException) {
-                registryAvailable = false
-                backends.Clear()
             }
             return LlamaRuntimeIdentity(
                 EXPECTED_LLAMA_RELEASE,

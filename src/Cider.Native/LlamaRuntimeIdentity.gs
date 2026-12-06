@@ -57,6 +57,15 @@ public class LlamaRuntimeIdentity {
 @UnmanagedFunctionPointer(CallingConvention.Cdecl)
 internal delegate NativeStringExport() nint;
 
+@UnmanagedFunctionPointer(CallingConvention.Cdecl)
+internal delegate NativeBackendRegCountExport() nuint;
+
+@UnmanagedFunctionPointer(CallingConvention.Cdecl)
+internal delegate NativeBackendRegGetExport(index nuint) nint;
+
+@UnmanagedFunctionPointer(CallingConvention.Cdecl)
+internal delegate NativeBackendRegNameExport(reg nint) nint;
+
 @StructLayout(LayoutKind.Sequential)
 internal struct NativeDlInfo {
     public var FileName nint

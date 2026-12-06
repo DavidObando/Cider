@@ -189,6 +189,12 @@ public class LlamaDeviceSelectionTests {
         let identity = LlamaRuntime.Identity()
         Assert.Equal(commit, identity.GgmlCommit)
         Assert.Equal(ggmlBase, identity.GgmlBaseLibraryPath)
+        Assert.True(identity.BackendRegistryAvailable)
+        Assert.Contains(
+            identity.Backends,
+            backend ->
+            String.Equals(backend.Name, "CPU", StringComparison.OrdinalIgnoreCase) && File.Exists(backend.LibraryPath)
+        )
     }
 
     @Fact
