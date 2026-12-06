@@ -525,8 +525,9 @@ public shared class LlamaCppInterop {
             let commit = NativeRuntimeInspector.ExportString(ggmlCommit)
             let llamaPath = NativeRuntimeInspector.ModulePath(llamaSymbol)
             let backends = System.Collections.Generic.List[LlamaRuntimeBackendIdentity]()
-            let regCount = NativeRuntimeInspector.ExportAddress(llama, ggmlBase, "ggml_backend_reg_count")
-            let regGet = NativeRuntimeInspector.ExportAddress(llama, ggmlBase, "ggml_backend_reg_get")
+            // The registry accessors live in ggml, while ggml_backend_reg_name lives in ggml-base.
+            let regCount = NativeRuntimeInspector.ExportAddress(llama, ggml, "ggml_backend_reg_count")
+            let regGet = NativeRuntimeInspector.ExportAddress(llama, ggml, "ggml_backend_reg_get")
             let regName = NativeRuntimeInspector.ExportAddress(llama, ggmlBase, "ggml_backend_reg_name")
             let registryAvailable = regCount != IntPtr.Zero && regGet != IntPtr.Zero && regName != IntPtr.Zero
             if registryAvailable {
