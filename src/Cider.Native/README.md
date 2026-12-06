@@ -111,6 +111,15 @@ let result = gen.Run(session.Tokenize(prompt, false, true), GenerationOptions(),
 Console.WriteLine(result.Text)
 ```
 
+`LlamaSession.CaptureState()` still creates a full, independent sequence snapshot.
+`CaptureState(SequenceStatePart.PartialOnly)` saves recurrent and sliding-window state without
+copying ordinary attention KV. A partial snapshot can only be restored to the same session while
+its captured prefix remains intact; clearing, branching before that prefix, or restoring a full
+snapshot invalidates it. `TokenGenerator` uses partial state automatically for hybrid/recurrent
+sessions with `StateCopy` or `Auto`.
+
+To run the model-gated generation tests, set `CIDER_TEST_MODEL` to a Qwen3 GGUF and
+`CIDER_TEST_HYBRID_MODEL` to a Qwen3.5 GGUF before running `dotnet test`.
 ## GPU backends
 
 `Cider.Native.Runtime.<rid>` bundles the official llama.cpp `b12977` (v1.1.1) release libraries. llama.cpp loads each

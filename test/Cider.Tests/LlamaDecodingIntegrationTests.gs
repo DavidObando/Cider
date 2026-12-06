@@ -222,6 +222,27 @@ public class LlamaDecodingIntegrationTests {
     }
 
     @Fact
+    public func Session_PartialStatePreservesAttentionPrefix() {
+        guard let s = TestModel.Session() else {
+            return
+        }
+        let prompt = TestModel.ChatPrompt(s, "Say hello.")
+        s.Evaluate(prompt)
+        let full = s.CaptureState()
+        let partial = s.CaptureState(SequenceStatePart.PartialOnly)
+        Assert.True(partial.SizeBytes < full.SizeBytes)
+        s.Evaluate(s.Tokenize(" discarded", false, false))
+        let next = s.Tokenize(" accepted", false, false)
+        s.RestoreState(partial)
+        s.Evaluate(next)
+        let partialLogits = TestModel.Copy(s.GetLogits())
+        s.RestoreState(full)
+        s.Evaluate(next)
+        Assert.Equal(partialLogits, s.GetLogits())
+        Assert.Throws[InvalidOperationException](() -> s.RestoreState(partial))
+    }
+
+    @Fact
     public func Generate_GrammarConstrained_ProducesOnlyGrammarText() {
         guard let s = TestModel.Session() else {
             return

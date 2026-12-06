@@ -2,17 +2,37 @@ package Cider.Native
 
 import Cider
 import System
+import System.Collections.Generic
 import System.IO
 import System.Runtime.InteropServices
+
+public enum SequenceStatePart {
+    Full,
+    PartialOnly
+}
 
 // A host copy of one sequence's KV/recurrent state at a position.
 public class SequenceState {
     public let Position int32
     public let Data[]uint8
+    public let Part SequenceStatePart
+    internal let Owner object?
+    internal let PrefixId int64
 
     public init(position int32, data[]uint8) {
         Position = position
         Data = data
+        Part = SequenceStatePart.Full
+        Owner = nil
+        PrefixId = 0L
+    }
+
+    internal init(position int32, data[]uint8, part SequenceStatePart, owner object?, prefixId int64) {
+        Position = position
+        Data = data
+        Part = part
+        Owner = owner
+        PrefixId = prefixId
     }
 
     public prop SizeBytes int64 -> int64(Data.Length)
@@ -63,6 +83,9 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     private let nCtx int32
     private let recurrent bool
     private let logits[]float32
+    private let lineageOwner object = Object()
+    private let prefixIds List[int64] = List[int64]{0L}
+    private var nextPrefixId int64 = 0L
     private var position int32 = 0
     private var logitsValid bool = false
     private var disposed bool = false
@@ -342,12 +365,14 @@ public class LlamaSession : IDecodingEngine, IDisposable {
                 }
                 let status = LlamaCppInterop.llama_decode(ctxPtr, batch)
                 if status != 0 {
-                    logitsValid = false
-                    throw InvalidOperationException("llama_decode failed with code $status at pos ${position + offset}")
+                    let failedPosition = position + offset
+                    ClearSequenceAfterFailure()
+                    throw InvalidOperationException("llama_decode failed with code $status at pos $failedPosition")
                 }
                 offset = offset + chunkLen
             }
             position = position + total
+            AppendPrefixIds(total)
             let ptr = LlamaCppInterop.llama_get_logits_ith(ctxPtr, -1)
             if ptr == IntPtr.Zero {
                 logitsValid = false
@@ -372,41 +397,76 @@ public class LlamaSession : IDecodingEngine, IDisposable {
                 return false
             }
             position = newPosition
+            prefixIds.RemoveRange(newPosition + 1, prefixIds.Count - newPosition - 1)
             logitsValid = false
             return true
         }
     }
 
     // Copies the whole sequence state (KV cache or recurrent state) to host memory.
-    public func CaptureState() SequenceState {
+    public func CaptureState() SequenceState -> CaptureState(SequenceStatePart.Full)
+
+    // Partial state retains the attention prefix in this session instead of copying it.
+    public func CaptureState(part SequenceStatePart) SequenceState {
         lock syncRoot {
             EnsureNotDisposed()
-            let flags = LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
-            let size = LlamaCppInterop.llama_state_seq_get_size_ext(ctxPtr, 0, flags)
-            let data = GC.AllocateUninitializedArray[uint8](int32(size), pinned: true)
-            if size > nuint(0) {
-                let written = LlamaCppInterop.llama_state_seq_get_data_ext(
-                    ctxPtr,
-                    Marshal.UnsafeAddrOfPinnedArrayElement(data, 0),
-                    size,
-                    0,
-                    flags
-                )
-                if written != size {
-                    throw InvalidOperationException("llama_state_seq_get_data_ext wrote $written of $size bytes")
-                }
+            if part != SequenceStatePart.Full && part != SequenceStatePart.PartialOnly {
+                throw ArgumentOutOfRangeException("part")
             }
-            return SequenceState(position, data)
+            let flags = if part == SequenceStatePart.PartialOnly {
+                LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY
+            } else {
+                LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
+            }
+            let size = LlamaCppInterop.llama_state_seq_get_size_ext(ctxPtr, 0, flags)
+            if size == nuint(0) || size > nuint(Int32.MaxValue) {
+                throw InvalidOperationException("llama_state_seq_get_size_ext returned invalid size $size")
+            }
+            let data = GC.AllocateUninitializedArray[uint8](int32(size), pinned: true)
+            let written = LlamaCppInterop.llama_state_seq_get_data_ext(
+                ctxPtr,
+                Marshal.UnsafeAddrOfPinnedArrayElement(data, 0),
+                size,
+                0,
+                flags
+            )
+            if written != size {
+                throw InvalidOperationException("llama_state_seq_get_data_ext wrote $written of $size bytes")
+            }
+            let owner = if part == SequenceStatePart.PartialOnly {
+                lineageOwner
+            } else {
+                nil
+            }
+            return SequenceState(position, data, part, owner, prefixIds[position])
         }
     }
 
     public func RestoreState(state SequenceState) {
         lock syncRoot {
             EnsureNotDisposed()
-            LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, -1, -1)
-            position = 0
+            let partial = state.Part == SequenceStatePart.PartialOnly
+            if partial {
+                if !Object.ReferenceEquals(state.Owner, lineageOwner) ||
+                    state.Position < 0 ||
+                    state.Position > position ||
+                    prefixIds[state.Position] != state.PrefixId {
+                    throw InvalidOperationException("Partial state requires its original, unchanged sequence prefix")
+                }
+            }
+            if !partial {
+                if state.Position < 0 || state.Position > nCtx {
+                    throw ArgumentOutOfRangeException("state", "State position is outside this context")
+                }
+                LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, -1, -1)
+                position = 0
+                ResetPrefixIds()
+            }
             logitsValid = false
             if state.Data.Length == 0 {
+                if partial {
+                    throw InvalidOperationException("Partial state is empty")
+                }
                 return
             }
             let handle = GCHandle.Alloc(state.Data, GCHandleType.Pinned)
@@ -416,15 +476,32 @@ public class LlamaSession : IDecodingEngine, IDisposable {
                     handle.AddrOfPinnedObject(),
                     nuint(state.Data.Length),
                     0,
-                    LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
+                    if partial {
+                        LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY
+                    } else {
+                        LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
+                    }
                 )
-                if read == nuint(0) {
+                if read != nuint(state.Data.Length) {
                     throw InvalidOperationException("llama_state_seq_set_data_ext rejected the state")
                 }
+                // The recurrent state must be restored first: removing a suffix from the
+                // unrecovered recurrent cache can fail before the attention KV is touched.
+                if partial && LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, state.Position, -1) == uint8(0) {
+                    throw InvalidOperationException("llama_memory_seq_rm could not trim the partial state suffix")
+                }
+            } catch (Exception) {
+                ClearSequenceAfterFailure()
+                rethrow
             } finally {
                 handle.Free()
             }
             position = state.Position
+            if partial {
+                prefixIds.RemoveRange(position + 1, prefixIds.Count - position - 1)
+            } else {
+                AppendPrefixIds(position)
+            }
         }
     }
 
@@ -435,7 +512,28 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             LlamaCppInterop.llama_memory_clear(memPtr, false)
             position = 0
             logitsValid = false
+            ResetPrefixIds()
         }
+    }
+
+    private func AppendPrefixIds(count int32) {
+        for i in 0 ... count {
+            nextPrefixId = nextPrefixId + 1L
+            prefixIds.Add(nextPrefixId)
+        }
+    }
+
+    private func ResetPrefixIds() {
+        nextPrefixId = nextPrefixId + 1L
+        prefixIds.Clear()
+        prefixIds.Add(nextPrefixId)
+    }
+
+    private func ClearSequenceAfterFailure() {
+        LlamaCppInterop.llama_memory_clear(memPtr, false)
+        position = 0
+        logitsValid = false
+        ResetPrefixIds()
     }
 
     private func EnsureNotDisposed() {
