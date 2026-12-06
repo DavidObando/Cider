@@ -425,6 +425,9 @@ public shared class LlamaRuntime {
         return LlamaCppInterop.NativeDirectory
     }
 
+    // Loaded native versions, library paths, and registered backend modules.
+    public func Identity() LlamaRuntimeIdentity -> LlamaCppInterop.RuntimeIdentity()
+
     private func Utf8(ptr nint) string {
         if ptr == IntPtr.Zero {
             return ""

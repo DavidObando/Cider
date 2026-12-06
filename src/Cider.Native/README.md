@@ -154,6 +154,26 @@ using let one = LlamaSession(path, device: LlamaDeviceOptions.Gpu("Vulkan1", gpu
 - `LlamaRuntime.Devices()`, `RegisteredBackends()`, `BackendLoadErrors()` and `Describe()` show what the
   process loaded, and why a bundled GPU module did not load. `cider-server --list-devices` prints the same.
 
+### Loaded runtime identity
+
+`LlamaRuntime.Identity()` reports the loaded `LlamaVersion`, `GgmlVersion` and `GgmlCommit`,
+the actual `LlamaLibraryPath`, `GgmlLibraryPath` and `GgmlBaseLibraryPath`, and the registered
+backend names and module paths. `ExpectedLlamaRelease` is the release expected by Cider;
+`LlamaBuild` is inferred from a known ggml commit and is `nil` for unknown commits. Missing exports
+or unresolved paths are also `nil`, and `BackendRegistryAvailable` distinguishes an unavailable
+registry from an empty one.
+
+Older tarball-built Alpine runtimes, including `0.1.52`, did not embed a commit and therefore
+return `nil` for `GgmlCommit` and `LlamaBuild`. New bundled Alpine builds embed the pinned source
+commit.
+
+The call initializes the runtime if necessary; call `LlamaRuntime.Initialize` with explicit
+configuration first when ambient runtime discovery is not allowed.
+
+The identity is a snapshot: capture it again after loading more backends. A source commit and
+library path are not a binary hash and do not prove that independently supplied libraries match;
+hosts should decide whether the available identity is sufficient for persistent caches.
+
 ### Explicit-configuration mode & logging hook
 
 Embedding hosts that forbid ambient environment variables, implicit `~/.ollama/models` discovery, silent GPU-to-CPU fallback, or `stderr` output can enable `ExplicitConfiguration = true` and attach an `ICiderLogger` (`DelegateCiderLogger`):
