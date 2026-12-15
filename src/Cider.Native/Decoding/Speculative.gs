@@ -67,6 +67,10 @@ public class LlamaDraftModel : ISpeculativeDraftSource {
     // llama-server's --spec-draft-p-min.
     public var MinProbability float32 = 0.0F
 
+    // Tokens the target held before TokenGenerator.Run began (a prompt evaluated beforehand): the history a
+    // draft sees starts with them. Run's history covers only what it evaluates itself.
+    public var Prefix[]int32 = []int32{}
+
     public init(draftSession LlamaSession) {
         if !draftSession.SupportsTruncation {
             throw ArgumentException(
@@ -83,18 +87,20 @@ public class LlamaDraftModel : ISpeculativeDraftSource {
         if maxTokens <= 0 || history.Count == 0 {
             return []int32{}
         }
+        let prefix = Prefix
+        let total = prefix.Length + history.Count
         if draft.Position != mirrored.Count {
             // Someone else used the draft session: start over.
             draft.Clear()
             mirrored.Clear()
         }
         var common = 0
-        let limit = Math.Min(mirrored.Count, history.Count)
-        while common < limit && mirrored[common] == history[common] {
+        let limit = Math.Min(mirrored.Count, total)
+        while common < limit && mirrored[common] == LlamaDraftModel.At(prefix, history, common) {
             common = common + 1
         }
         // Re-evaluate at least the pending token, so the draft starts from fresh logits.
-        if common == history.Count {
+        if common == total {
             common = common - 1
         }
         if common < mirrored.Count {
@@ -106,14 +112,14 @@ public class LlamaDraftModel : ISpeculativeDraftSource {
                 mirrored.RemoveRange(common, mirrored.Count - common)
             }
         }
-        let room = draft.ContextSize - history.Count - 1
+        let room = draft.ContextSize - total - 1
         let n = Math.Min(maxTokens, room)
         if n <= 0 {
             return []int32{}
         }
-        let tail = [history.Count - common]int32
+        let tail = [total - common]int32
         for i in 0 ... tail.Length {
-            tail[i] = history[common + i]
+            tail[i] = LlamaDraftModel.At(prefix, history, common + i)
         }
         draft.Evaluate(tail)
         mirrored.AddRange(tail)
@@ -136,6 +142,12 @@ public class LlamaDraftModel : ISpeculativeDraftSource {
     }
 
     shared {
+        private func At(prefix[]int32, history IReadOnlyList[int32], i int32) int32 -> if i < prefix.Length {
+            prefix[i]
+        } else {
+            history[i - prefix.Length]
+        }
+
         // The most likely token, and its softmax probability when withProbability (1 otherwise).
         internal func Top(logits[]float32, withProbability bool)(int32, float32) {
             var best = 0

@@ -499,7 +499,7 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
     public prop MaxDraftTokens int32 -> maxDraft
 
     // Drafts with the model's own MTP head (LlamaContextOptions.MtpDraft); nil when it was not loaded.
-    public prop MtpDraftSource ISpeculativeDraftSource? -> mtpSource
+    public prop MtpDraftSource LlamaMtpDraftSource? -> mtpSource
 
     // Makes restores bit-exact on models with sliding-window attention (see ADR-0027). libllama saves only
     // the cells inside the window for an SWA cache and places them again from the start of the cache on a

@@ -193,6 +193,33 @@ public class SpeculativeDecodingTests {
         Assert.Equal(0, engine.Evaluations)
     }
 
+    // A checkpoint settles the draft inside the callback; the token it was taken at still counts as accepted.
+    @Fact
+    public func CheckpointInsideADraft_CountsTheAcceptedToken() {
+        let engine = FakeSpeculativeEngine(16)
+        let source = ScriptedDraftSource()
+        source.WrongEvery = 0
+        let opts = SpeculativeDecodingTests.Opts(7, source)
+        opts.Strategy = SnapshotStrategy.Truncate
+        let result = TokenGenerator(engine, FakeSampler()).Run(
+            []int32{0},
+            opts,
+            step -> {
+                if step.Token == 2 {
+                    step.Generator.Checkpoint().Dispose()
+                }
+                StepAction.Continue
+            }
+        )
+        Assert.Equal([]int32{1, 2, 3, 4, 5, 6, 7}, result.Tokens)
+        Assert.Equal([]int32{0, 1, 2, 3, 4, 5, 6}, engine.Sequence.ToArray())
+        // The first draft (1-4) is accepted up to the checkpoint at 2, which drops 3-4; the second (3-6) is
+        // accepted whole, and the verification adds 7.
+        Assert.Equal(2, result.DraftRounds)
+        Assert.Equal(8, result.DraftedTokens)
+        Assert.Equal(6, result.AcceptedDraftTokens)
+    }
+
     @Fact
     public func StopInsideADraft_DropsTheRestOfIt() {
         for eog in[]bool{false, true} {

@@ -390,6 +390,11 @@ public class TokenGenerator {
                 let delta = utf8.Push(engine.TokenBytes(token))
                 text.Append(delta)
                 let eog = engine.IsEndOfGeneration(token)
+                // Counted before the callback, which may settle the draft (Checkpoint).
+                let matchesDraft = specActive && specIndex < specDraft.Length && token == specDraft[specIndex]
+                if matchesDraft {
+                    acceptedDrafts = acceptedDrafts + 1
+                }
 
                 var action = StepAction.Continue
                 if let callback = onStep {
@@ -400,20 +405,15 @@ public class TokenGenerator {
 
                 // Keep the verified draft going while the sampler agrees with it; otherwise drop the rest.
                 if specActive {
-                    let keep = specIndex < specDraft.Length &&
-                        token == specDraft[specIndex] &&
+                    let keep = matchesDraft &&
                         action.Kind == StepActionKind.Continue &&
                         !(eog && opts.StopAtEndOfGeneration) &&
                         outputTokens.Count < opts.MaxTokens &&
                         steps < maxSteps
                     if keep {
-                        acceptedDrafts = acceptedDrafts + 1
                         sequenceTokens.Add(token)
                         pending.Clear()
                     } else {
-                        if specIndex < specDraft.Length && token == specDraft[specIndex] {
-                            acceptedDrafts = acceptedDrafts + 1
-                        }
                         SettleSpeculation()
                     }
                 }

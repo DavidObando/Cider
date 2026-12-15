@@ -137,7 +137,7 @@ public shared class SpeculativeBench {
         )
         var draftSession LlamaSession? = nil
         try {
-            let source = if let dp = draftModelPath {
+            let source ISpeculativeDraftSource = if let dp = draftModelPath {
                 let ds = LlamaSession(dp, nGpuLayers: device.GpuLayers, nCtx: nCtx, device: device)
                 draftSession = ds
                 LlamaDraftModel(ds)
@@ -145,6 +145,10 @@ public shared class SpeculativeBench {
                 s.MtpDraftSource ?? throw InvalidOperationException("The model has no MTP head; pass --draft-model")
             }
             let prompt = s.Tokenize(text, true, true)
+            // Generate evaluates the prompt before Run, so the draft model needs it as its prefix.
+            if let dm = source as LlamaDraftModel {
+                dm.Prefix = prompt
+            }
             Console.WriteLine(
                 "- Model: `${System.IO.Path.GetFileName(modelPath)}`, backend `${s.BackendName}`, gpu layers ${device.GpuLayers}, prompt ${prompt.Length} tokens, draft max ${s.MaxDraftTokens}, source ${if draftModelPath == nil { "MTP head" } else { System.IO.Path.GetFileName(draftModelPath!!) }}"
             )

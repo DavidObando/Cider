@@ -454,13 +454,16 @@ internal class LlamaMtpDrafter {
 }
 
 // LlamaSession.MtpDraftSource: drafts with the session's MTP head under the session's lock.
-internal class LlamaMtpDraftSource : ISpeculativeDraftSource {
+// Drafts with the session's MTP head (LlamaSession.MtpDraftSource).
+public class LlamaMtpDraftSource : ISpeculativeDraftSource {
     private let session LlamaSession
 
     internal init(session LlamaSession) {
         this.session = session
     }
 
+    // Stop drafting when the MTP head's top token has a lower probability than this (0, the default and
+    // llama-server's, never stops early). Above 0 each draft step copies its logits to the host.
     public var MinProbability float32 = 0.0F
 
     public func Draft(history IReadOnlyList[int32], maxTokens int32)[]int32 {
