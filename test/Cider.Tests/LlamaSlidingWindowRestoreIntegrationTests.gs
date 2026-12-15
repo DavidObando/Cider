@@ -6,34 +6,50 @@ import System.Collections.Generic
 import System.IO
 import Xunit
 
+// Tests that decode on the committed fixture models. They run alone, so their CPU load does not slow the
+// timing-sensitive tests that run in parallel.
+@CollectionDefinition("LlamaFixtureModels", DisableParallelization: true)
+public class LlamaFixtureModelsCollection { }
+
 // Rewinds on models with sliding-window attention (#88, ADR-0027). The tests use raw token ids, so any
-// vocabulary works. By default they run on Fixtures/inkling2-random.gguf, a 3-layer inkling2 model with random
-// weights and a 32-token window (see Fixtures/README.md); set CIDER_TEST_SWA_MODEL to another GGUF with SWA
-// layers (gemma3, inkling2, ...) to run them on it. Pick the device with CIDER_LLAMA_BACKEND / CIDER_LLAMA_DEVICE.
-// Without LlamaSession.NormalizeOnCapture, the restore tests fail on this fixture on the CPU and on Vulkan.
+// vocabulary works. By default they run on the random-weight fixtures in Fixtures/ (see Fixtures/README.md):
+// inkling2 (hybrid, like Inkling 2 Mini) and gemma3 (pure attention), both with a 32-token window. Set
+// CIDER_TEST_SWA_MODEL to another GGUF with SWA layers to run them on it instead; the context grows with its
+// window. Pick the device with CIDER_LLAMA_BACKEND / CIDER_LLAMA_DEVICE. Without
+// LlamaSession.NormalizeOnCapture, the restore tests fail on these fixtures on the CPU and on Vulkan.
+@Collection("LlamaFixtureModels")
 public class LlamaSlidingWindowRestoreIntegrationTests {
     shared {
-        private func ModelPath() string? {
+        private func ModelPath(fixture string) string? {
             if !LlamaCppInterop.IsAvailable() {
                 return nil
             }
             let configured = Environment.GetEnvironmentVariable("CIDER_TEST_SWA_MODEL")
-            if let p = configured && p.Length > 0 {
-                return if File.Exists(p) {
-                    p
-                } else {
-                    nil
-                }
+            let path = if let p = configured && p.Length > 0 {
+                p
+            } else {
+                Path.Combine(AppContext.BaseDirectory, "Fixtures", fixture)
             }
-            let fixture = Path.Combine(AppContext.BaseDirectory, "Fixtures", "inkling2-random.gguf")
-            return if File.Exists(fixture) {
-                fixture
+            return if File.Exists(path) {
+                path
             } else {
                 nil
             }
         }
 
-        private func Open(path string) LlamaSession -> LlamaSession(path, nCtx: 8192U, nBatch: 64U, nThreads: 4)
+        // Past the window, so the snapshots hold only part of the sliding-window cache.
+        private func PromptLength(s LlamaSession) int32 -> Math.Max(600, s.SlidingWindow * 3)
+
+        // A context with room for the prompt and the tests' continuations (up to 160 tokens).
+        private func Open(path string) LlamaSession {
+            let s = LlamaSession(path, nCtx: 4096U, nBatch: 64U, nThreads: 4)
+            let needed = LlamaSlidingWindowRestoreIntegrationTests.PromptLength(s) + 256
+            if needed <= s.ContextSize {
+                return s
+            }
+            s.Dispose()
+            return LlamaSession(path, nCtx: uint32(needed), nBatch: 64U, nThreads: 4)
+        }
 
         // Deterministic token ids spread over the vocabulary.
         private func Tokens(vocab int32, n int32, seed int32)[]int32 {
@@ -70,17 +86,18 @@ public class LlamaSlidingWindowRestoreIntegrationTests {
         private func Describe(s LlamaSession) string -> "${s.BackendName}, n_swa ${s.SlidingWindow}"
     }
 
-    @Fact
-    public func Restores_RepeatTheDecodeAfterTheCaptureExactly() {
-        guard let path = LlamaSlidingWindowRestoreIntegrationTests.ModelPath() else {
+    @Theory
+    @InlineData("inkling2-random.gguf")
+    @InlineData("gemma3-random.gguf")
+    public func Restores_RepeatTheDecodeAfterTheCaptureExactly(fixture string) {
+        guard let path = LlamaSlidingWindowRestoreIntegrationTests.ModelPath(fixture) else {
             return
         }
         using let s = LlamaSlidingWindowRestoreIntegrationTests.Open(path)
         Assert.True(s.HasSlidingWindowAttention, "the model has no sliding-window attention")
         Assert.True(s.NormalizeOnCapture)
         let label = LlamaSlidingWindowRestoreIntegrationTests.Describe(s)
-        // Past the window, so the snapshot holds only part of the sliding-window cache.
-        let n = Math.Max(600, s.SlidingWindow * 3)
+        let n = LlamaSlidingWindowRestoreIntegrationTests.PromptLength(s)
         let prompt = LlamaSlidingWindowRestoreIntegrationTests.Tokens(s.VocabSize, n, 7)
         let last = prompt[n - 1]
         s.Evaluate(prompt[.. (n - 1)])
@@ -106,14 +123,16 @@ public class LlamaSlidingWindowRestoreIntegrationTests {
         }
     }
 
-    @Fact
-    public func LaterStart_RestoresBothCheckpointsExactly() {
-        guard let path = LlamaSlidingWindowRestoreIntegrationTests.ModelPath() else {
+    @Theory
+    @InlineData("inkling2-random.gguf")
+    @InlineData("gemma3-random.gguf")
+    public func LaterStart_RestoresBothCheckpointsExactly(fixture string) {
+        guard let path = LlamaSlidingWindowRestoreIntegrationTests.ModelPath(fixture) else {
             return
         }
         using let s = LlamaSlidingWindowRestoreIntegrationTests.Open(path)
         let label = LlamaSlidingWindowRestoreIntegrationTests.Describe(s)
-        let n = Math.Max(600, s.SlidingWindow * 3)
+        let n = LlamaSlidingWindowRestoreIntegrationTests.PromptLength(s)
         let prompt = LlamaSlidingWindowRestoreIntegrationTests.Tokens(s.VocabSize, n, 11)
         s.Evaluate(prompt[.. (n - 1)])
 
@@ -145,15 +164,17 @@ public class LlamaSlidingWindowRestoreIntegrationTests {
 
     // The issue's replica comparison: a second session decodes the same tokens in the same chunks without the
     // detour. A capture changes the cache layout, so the replica takes the same captures (and drops them).
-    @Fact
-    public func LaterStart_ContinuationMatchesAReplicaThatCapturesAtTheSamePoints() {
-        guard let path = LlamaSlidingWindowRestoreIntegrationTests.ModelPath() else {
+    @Theory
+    @InlineData("inkling2-random.gguf")
+    @InlineData("gemma3-random.gguf")
+    public func LaterStart_ContinuationMatchesAReplicaThatCapturesAtTheSamePoints(fixture string) {
+        guard let path = LlamaSlidingWindowRestoreIntegrationTests.ModelPath(fixture) else {
             return
         }
         using let s = LlamaSlidingWindowRestoreIntegrationTests.Open(path)
         using let replica = LlamaSlidingWindowRestoreIntegrationTests.Open(path)
         let label = LlamaSlidingWindowRestoreIntegrationTests.Describe(s)
-        let n = Math.Max(600, s.SlidingWindow * 3)
+        let n = LlamaSlidingWindowRestoreIntegrationTests.PromptLength(s)
         let prompt = LlamaSlidingWindowRestoreIntegrationTests.Tokens(s.VocabSize, n, 19)
 
         for session in[]LlamaSession{s, replica} {
@@ -186,13 +207,65 @@ public class LlamaSlidingWindowRestoreIntegrationTests {
         )
     }
 
+    // A capture or a restore leaves only the captured window in the sliding-window cache, so a truncation
+    // further back must be refused rather than decode without the history it needs.
     @Fact
-    public func Normalization_LeavesTheSequenceUnchanged() {
-        guard let path = LlamaSlidingWindowRestoreIntegrationTests.ModelPath() else {
+    public func Truncation_IsRefusedBeforeTheCapturedWindow() {
+        guard let path = LlamaSlidingWindowRestoreIntegrationTests.ModelPath("gemma3-random.gguf") else {
             return
         }
         using let s = LlamaSlidingWindowRestoreIntegrationTests.Open(path)
-        let n = Math.Max(600, s.SlidingWindow * 3)
+        if s.IsHybridOrRecurrent {
+            return
+        }
+        Assert.True(s.SupportsTruncation)
+        let n = LlamaSlidingWindowRestoreIntegrationTests.PromptLength(s)
+        let prompt = LlamaSlidingWindowRestoreIntegrationTests.Tokens(s.VocabSize, n, 23)
+        let early = n - s.SlidingWindow - 40
+
+        // Without a capture the full-size cache holds every position.
+        s.Evaluate(prompt)
+        Assert.True(s.TruncateTo(early))
+        s.Evaluate(prompt[early ..])
+        Assert.Equal(n, s.Position)
+
+        for part in[]SequenceStatePart{SequenceStatePart.PartialOnly, SequenceStatePart.Full} {
+            s.Clear()
+            s.Evaluate(prompt[.. (n - 1)])
+            let state = s.CaptureState(part)
+            s.Evaluate([]int32{prompt[n - 1]})
+            let atCapture = TestModel.Copy(s.GetLogits())
+            LlamaSlidingWindowRestoreIntegrationTests.Greedy(s, 40)
+            let pos = s.Position
+            Assert.False(s.TruncateTo(early), "truncated before the captured window ($part)")
+            Assert.Equal(pos, s.Position)
+            Assert.False(s.TruncateTo(n - 8), "truncated before the captured window ($part)")
+
+            // Back to the capture point itself is exact.
+            Assert.True(s.TruncateTo(n - 1))
+            s.Evaluate([]int32{prompt[n - 1]})
+            Assert.True(
+                atCapture.AsSpan().SequenceEqual(s.GetLogits().AsSpan()),
+                "logits after truncating to the capture ($part)"
+            )
+
+            // The same after a restore.
+            s.RestoreState(state)
+            Assert.False(s.TruncateTo(early))
+            s.Evaluate([]int32{prompt[n - 1]})
+            Assert.True(atCapture.AsSpan().SequenceEqual(s.GetLogits().AsSpan()))
+        }
+    }
+
+    @Theory
+    @InlineData("inkling2-random.gguf")
+    @InlineData("gemma3-random.gguf")
+    public func Normalization_LeavesTheSequenceUnchanged(fixture string) {
+        guard let path = LlamaSlidingWindowRestoreIntegrationTests.ModelPath(fixture) else {
+            return
+        }
+        using let s = LlamaSlidingWindowRestoreIntegrationTests.Open(path)
+        let n = LlamaSlidingWindowRestoreIntegrationTests.PromptLength(s)
         let prompt = LlamaSlidingWindowRestoreIntegrationTests.Tokens(s.VocabSize, n, 13)
         s.Evaluate(prompt)
         let logits = TestModel.Copy(s.GetLogits())
@@ -210,13 +283,15 @@ public class LlamaSlidingWindowRestoreIntegrationTests {
         Assert.True(first.Data.AsSpan().SequenceEqual(third.Data.AsSpan()))
     }
 
-    @Fact
-    public func Generator_RollbackReplaysTheSameTokens() {
-        guard let path = LlamaSlidingWindowRestoreIntegrationTests.ModelPath() else {
+    @Theory
+    @InlineData("inkling2-random.gguf")
+    @InlineData("gemma3-random.gguf")
+    public func Generator_RollbackReplaysTheSameTokens(fixture string) {
+        guard let path = LlamaSlidingWindowRestoreIntegrationTests.ModelPath(fixture) else {
             return
         }
         using let s = LlamaSlidingWindowRestoreIntegrationTests.Open(path)
-        let n = Math.Max(600, s.SlidingWindow * 3)
+        let n = LlamaSlidingWindowRestoreIntegrationTests.PromptLength(s)
         let prompt = LlamaSlidingWindowRestoreIntegrationTests.Tokens(s.VocabSize, n, 17)
         let opts = GenerationOptions()
         opts.MaxTokens = 24

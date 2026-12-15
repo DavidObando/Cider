@@ -308,6 +308,9 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     public prop Placement LlamaPlacement -> placement
 
     // Hybrid and recurrent models cannot truncate their state; rewind them with CaptureState/RestoreState.
+    // On a model with sliding-window attention, TruncateTo also returns false when the sliding-window cache no
+    // longer holds the positions the truncated sequence needs: after a CaptureState or RestoreState, only the
+    // window of that point is left, so truncation can only go back to that point or later.
     public prop IsHybridOrRecurrent bool -> recurrent
     public prop SupportsTruncation bool -> !recurrent
 
@@ -316,16 +319,18 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     public prop HasSlidingWindowAttention bool -> slidingWindow > 0
 
     // Makes restores bit-exact on models with sliding-window attention (see ADR-0027). libllama saves only
-    // the cells inside the window for an SWA cache and re-places them from the start of the cache on a
-    // restore, so a restored sequence has the same KV contents but a different cell layout than the live
-    // one it was captured from. GPU flash-attention kernels are not invariant to that layout, so the logits
-    // after a restore differed in the last bits from those after the capture (#88), and large models
-    // amplify the difference. With this on, CaptureState immediately writes the sliding-window and recurrent
-    // part back into the live sequence (a native partial get/set round trip), so the session continues from
-    // the same layout every later restore produces: decoding after a restore repeats decoding after the
-    // capture exactly. The cost is one partial state write per capture; a capture is then no longer
-    // numerically transparent (the session differs in the last bits from one that never captured).
-    // Defaults to HasSlidingWindowAttention; it has no effect on models without sliding-window attention.
+    // the cells inside the window for an SWA cache and places them again from the start of the cache on a
+    // restore, so a restored sequence has the same KV contents but a different cell layout than the live one
+    // it was captured from. Attention kernels (flash attention on the GPU, but also the CPU's) are not
+    // invariant to that layout, so the logits after a restore differed in the last bits from those after
+    // the capture (#88), and large models amplify the difference. With this on, CaptureState immediately
+    // writes the sliding-window and recurrent part back into the live sequence (a native partial get/set
+    // round trip), so the session continues from the layout every later restore produces: decoding after a
+    // restore repeats decoding after the capture exactly. The cost is one partial state write per capture.
+    // A capture is then no longer numerically transparent (the session differs in the last bits from one
+    // that never captured), and, as after a restore, the SWA cache keeps only the captured window, so
+    // TruncateTo cannot go back before it. Defaults to HasSlidingWindowAttention; it has no effect on models
+    // without sliding-window attention.
     public var NormalizeOnCapture bool = false
 
     // "llamacpp-cpu", "llamacpp-metal", "llamacpp-vulkan", "llamacpp-cuda", ...
@@ -420,6 +425,9 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             }
             if newPosition == position {
                 return true
+            }
+            if newPosition > 0 && slidingWindow > 0 && !SlidingWindowHolds(newPosition) {
+                return false
             }
             if LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, newPosition, -1) == uint8(0) {
                 return false
@@ -549,6 +557,15 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             logitsValid = false
             ResetPrefixIds()
         }
+    }
+
+    // Whether the sliding-window cache still holds the positions the token at newPosition attends to (those
+    // after newPosition - n_swa), so that truncating to newPosition is exact. A capture (NormalizeOnCapture)
+    // or a restore leaves only the window of that point in the SWA cache, and libllama keeps each sequence's
+    // positions contiguous from seq_pos_min, so the check is llama-server's (server_prompt::get_reuse).
+    private func SlidingWindowHolds(newPosition int32) bool {
+        let posMin = LlamaCppInterop.llama_memory_seq_pos_min(memPtr, 0)
+        return posMin >= 0 && posMin < Math.Max(0, newPosition - slidingWindow + 2)
     }
 
     private func ReadPartialState()[]uint8 {

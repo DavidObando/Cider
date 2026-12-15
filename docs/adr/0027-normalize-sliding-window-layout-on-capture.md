@@ -46,8 +46,16 @@ later captures. Prefix lineage and outstanding partial checkpoints stay valid: t
 `LlamaSession.NormalizeOnCapture` defaults to `HasSlidingWindowAttention` and can be turned off. Models
 without SWA are unaffected. `LlamaSession.SlidingWindow` exposes the window size.
 
-The tests run on a 1.4 MB random-weight `inkling2` fixture committed under `test/Cider.Tests/Fixtures`. On
-that fixture the restore tests fail without normalization on the CPU, so CI exercises them.
+After the round trip, or after any restore, the SWA cache holds only the captured window, not the history
+before it. On a model with SWA, `TruncateTo` therefore refuses (returns `false`) a truncation whose next
+token would attend to positions the SWA cache no longer holds. libllama keeps a sequence's positions
+contiguous from `llama_memory_seq_pos_min`, so the check is llama-server's: truncating to `p` needs
+`pos_min < max(0, p - n_swa + 2)`. Before this change, such a truncation after a restore succeeded and
+decoded without that history.
+
+The tests run on two random-weight fixtures committed under `test/Cider.Tests/Fixtures`: a hybrid
+`inkling2` (1.4 MB) and a pure-attention `gemma3` (0.9 MB). On them the restore tests fail without
+normalization on the CPU, so CI exercises them.
 
 ## Consequences
 
@@ -60,6 +68,11 @@ that fixture the restore tests fail without normalization on the CPU, so CI exer
 - Each capture on an SWA model costs an extra host-to-device write of the partial state. A full capture also
   costs an extra read. The partial state is the window cells of the SWA layers plus any recurrent state, not
   the whole KV cache.
+- On a pure-attention SWA model, a capture limits truncation: after it, a sequence can only be truncated
+  back to the capture point or later. To go further back, restore an earlier state.
+  `TokenGenerator`'s `Truncate` checkpoints take no state copies, so the limit does not affect them. If a
+  host captures state itself and a truncation then fails, the generator throws instead of decoding
+  without the history.
 - Non-SWA models keep their behavior and cost.
 - Verification:
   - Done: the random-weight fixtures on CPU, Vulkan and CUDA.
@@ -74,5 +87,8 @@ that fixture the restore tests fail without normalization on the CPU, so CI exer
 - **Disable flash attention for SWA models:** Rejected. It is slower and does not cover every backend: the
   CPU path differs too.
 - **`swa_full=false`:** Rejected. The window-sized cache shows the same difference.
+- **Normalize only where truncation is not used (hybrid models):** Rejected. State-copy rewinds on
+  pure-attention SWA models would stay inexact, and a plain restore already drops the earlier history.
+  With the truncation check, that loss becomes an explicit refusal.
 - **Normalize through `RestoreState(full)`:** Rejected, because a full restore resets prefix lineage and
   would invalidate outstanding partial checkpoints.
