@@ -973,21 +973,31 @@ public class LlamaLoadedModel {
             }
         }
 
+        public func Load(path string, options LlamaDeviceOptions?, contextParams LlamaContextParams) LlamaLoadedModel ->
+        LlamaLoadedModel.LoadPool(path, options, []LlamaContextParams{contextParams}, false)
+
+        // loadMtp: also load the model's MTP (NextN) layers (llama_model_params.load_mtp).
         public func Load(
             path string,
             options LlamaDeviceOptions?,
             contextParams LlamaContextParams,
-            loadMtp bool = false
+            loadMtp bool
         ) LlamaLoadedModel {
             return LlamaLoadedModel.LoadPool(path, options, []LlamaContextParams{contextParams}, loadMtp)
         }
+
+        public func LoadPool(
+            path string,
+            options LlamaDeviceOptions?,
+            contextParamsPerSlot[]LlamaContextParams
+        ) LlamaLoadedModel -> LlamaLoadedModel.LoadPool(path, options, contextParamsPerSlot, false)
 
         // loadMtp: also load the model's MTP (NextN) layers (llama_model_params.load_mtp).
         public func LoadPool(
             path string,
             options LlamaDeviceOptions?,
             contextParamsPerSlot[]LlamaContextParams,
-            loadMtp bool = false
+            loadMtp bool
         ) LlamaLoadedModel {
             let isExplicit = options?.ExplicitConfiguration ?? false
             let instLogger = options?.Logger

@@ -68,7 +68,9 @@ above 0, up to 16.
 - `LlamaSession.MtpDraftSource` drafts greedily from that input, chaining the head's own h, and removes
   its drafts from the MTP cache afterwards.
 - The head samples on the backend when it can, so a step reads back one token instead of the
-  vocabulary's logits. With `MinProbability > 0`, it samples on the host.
+  vocabulary's logits. With `LlamaMtpDraftSource.MinProbability > 0`, it samples on the host.
+- The target writes its h rows to a device buffer and the catch-up reads them there (llama.cpp's
+  `dev_rows`). Only the pending row comes to the host. Without that buffer, the rows are copied as before.
 
 **State.**
 
@@ -83,11 +85,15 @@ above 0, up to 16.
 **Draft models.** `LlamaDraftModel` drafts with a separate session on a model with the same vocabulary
 (llama.cpp's draft-simple).
 
+- A run's history covers only the tokens it evaluates. `Prefix` gives the tokens the target held before,
+  such as a prompt evaluated before `Run`.
+
 - It mirrors the target sequence by truncating to the common prefix, so it must support truncation.
 - Draft tokens outside the target's vocabulary are cut.
 
 `GenerationResult` reports `DraftRounds`, `DraftedTokens`, `AcceptedDraftTokens`, `DraftAcceptance` and
-`DraftMs`. `Cider.Bench --speculative` compares decode rates with and without drafts.
+`DraftMs`. A draft token counts as accepted when it matches the sampled token, even if the callback then
+ends the draft, for example with a checkpoint. `Cider.Bench --speculative` compares decode rates with and without drafts.
 
 ## Consequences
 
@@ -128,8 +134,8 @@ measurement used (acceptance 25-26%, as in llama.cpp):
 
 - **Rejection sampling with draft probabilities:** Rejected for now. Sample and match is exact for any
   sampler and keeps the grammar and mask semantics. llama.cpp also defaults to it (`probabilistic = false`).
-- **Keep the target's h rows on the device** (llama.cpp's `dev_rows`): Deferred. It saves copying a few KB
-  per step, while the round already costs within 5% of llama.cpp's.
+- **Copy the target's h rows to the host for the catch-up:** Kept only as the fallback. The device rows
+  avoid one host round trip per round, which helps on Vulkan.
 - **Checkpoints that keep a draft going:** Rejected. A checkpoint would have to describe a position inside an
   unconfirmed draft. Settling first keeps every checkpoint as it is without drafts, at the cost of one draft
   per checkpoint.

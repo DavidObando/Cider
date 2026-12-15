@@ -178,28 +178,31 @@ public class LlamaSpeculativeDecodingIntegrationTests {
         )
     }
 
+    // SwaFull = false: a rejected draft is trimmed from the window-sized SWA cache (the batch only reuses cells
+    // that left its first token's window), and rollbacks use state copies.
     @Theory
-    @InlineData("inkling2-random.gguf")
-    @InlineData("gemma3-random.gguf")
-    public func Drafts_LeaveTheTokensUnchanged(fixture string) {
+    @InlineData("inkling2-random.gguf", true)
+    @InlineData("gemma3-random.gguf", true)
+    @InlineData("inkling2-random.gguf", false)
+    @InlineData("gemma3-random.gguf", false)
+    public func Drafts_LeaveTheTokensUnchanged(fixture string, swaFull bool) {
         guard let path = LlamaSpeculativeDecodingIntegrationTests.FixturePath(fixture) else {
             return
         }
-        using let plain = LlamaSession(path, nCtx: 1024U, nBatch: 64U, nThreads: 4)
-        using let s = LlamaSession(
-            path,
-            nCtx: 1024U,
-            nBatch: 64U,
-            nThreads: 4,
-            context: LlamaSpeculativeDecodingIntegrationTests.DraftOptions(4)
-        )
+        let plainOptions = LlamaContextOptions()
+        plainOptions.SwaFull = swaFull
+        let options = LlamaSpeculativeDecodingIntegrationTests.DraftOptions(4)
+        options.SwaFull = swaFull
+        using let plain = LlamaSession(path, nCtx: 1024U, nBatch: 64U, nThreads: 4, context: plainOptions)
+        using let s = LlamaSession(path, nCtx: 1024U, nBatch: 64U, nThreads: 4, context: options)
+        Assert.Equal(!swaFull, s.ContextSettings.WindowSizedSwaCache)
         Assert.Equal(4, s.MaxDraftTokens)
         Assert.Null(s.MtpDraftSource)
         let prompt = LlamaSpeculativeDecodingIntegrationTests.FixtureTokens(s.VocabSize, 40)
         let reference = LlamaSpeculativeDecodingIntegrationTests.Greedy(plain, prompt, 64, nil)
         let source = ReplayDraftSource(reference.Tokens, prompt.Length, s.VocabSize)
         let drafted = LlamaSpeculativeDecodingIntegrationTests.Greedy(s, prompt, 64, SpeculativeOptions(source, 4))
-        Report(fixture, drafted)
+        Report("$fixture, SwaFull $swaFull", drafted)
         Assert.Equal(reference.Tokens, drafted.Tokens)
         Assert.True(drafted.AcceptedDraftTokens > 0)
         Assert.True(drafted.AcceptedDraftTokens < drafted.DraftedTokens, "no draft was rejected")
@@ -278,6 +281,45 @@ public class LlamaSpeculativeDecodingIntegrationTests {
         Assert.True(drafted.AcceptedDraftTokens > 0, "no MTP draft was accepted")
         Assert.True(drafted.AcceptedDraftTokens <= drafted.DraftedTokens)
         // The target holds the prompt and every output token but the last (pending) one.
+        Assert.Equal(prompt.Length + drafted.Tokens.Length - 1, s.Position)
+    }
+
+    // MTP drafts with a quantized KV cache and flash attention: the same tokens as without drafts on that cache.
+    @Fact
+    public func Mtp_WithAQuantizedCacheMatchesGenerationWithoutDrafts() {
+        guard let path = LlamaSpeculativeDecodingIntegrationTests.ModelPath("CIDER_TEST_HYBRID_MODEL") else {
+            return
+        }
+        let plainOptions = LlamaContextOptions.Quantized(LlamaCacheType.Q4_0)
+        let options = LlamaContextOptions.Mtp(3)
+        options.CacheTypeK = LlamaCacheType.Q4_0
+        options.CacheTypeV = LlamaCacheType.Q4_0
+        options.FlashAttention = LlamaFlashAttention.Enabled
+        using let plain = LlamaSession(
+            path,
+            nGpuLayers: 0,
+            nCtx: 2048U,
+            nBatch: 256U,
+            nThreads: 4,
+            context: plainOptions
+        )
+        using let s = LlamaSession(path, nGpuLayers: 0, nCtx: 2048U, nBatch: 256U, nThreads: 4, context: options)
+        Assert.Equal(LlamaCacheType.Q4_0, s.ContextSettings.CacheTypeV)
+        Assert.Equal(LlamaFlashAttention.Enabled, s.ContextSettings.FlashAttentionResolved)
+        Assert.Equal(3, s.MaxDraftTokens)
+        let prompt = s.Tokenize(LlamaSpeculativeDecodingIntegrationTests.PromptText, true, false)
+
+        let reference = LlamaSpeculativeDecodingIntegrationTests.Greedy(plain, prompt, 96, nil)
+        let drafted = LlamaSpeculativeDecodingIntegrationTests.Greedy(
+            s,
+            prompt,
+            96,
+            SpeculativeOptions(s.MtpDraftSource!!, 3)
+        )
+        Report("q4_0 plain", reference)
+        Report("q4_0 MTP drafts", drafted)
+        AssertSameUpToANearTie(plain, prompt, reference.Tokens, drafted.Tokens)
+        Assert.True(drafted.AcceptedDraftTokens > 0, "no MTP draft was accepted")
         Assert.Equal(prompt.Length + drafted.Tokens.Length - 1, s.Position)
     }
 

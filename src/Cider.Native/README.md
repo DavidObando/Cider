@@ -154,7 +154,10 @@ let ctx = LlamaContextOptions()
 ctx.MaxDraftTokens = 4
 using let target = LlamaSession(path, nGpuLayers: -1, context: ctx)
 using let small = LlamaSession(draftPath, nGpuLayers: -1)
-opts.Speculative = SpeculativeOptions(LlamaDraftModel(small), 4)
+let draftModel = LlamaDraftModel(small)
+// Tokens the target evaluated before Run (here none: Run evaluates the prompt).
+draftModel.Prefix = []int32{}
+opts.Speculative = SpeculativeOptions(draftModel, 4)
 ```
 
 - Each step evaluates the pending token and up to `MaxDraftTokens` drafts in one batch, then samples from
@@ -168,8 +171,11 @@ opts.Speculative = SpeculativeOptions(LlamaDraftModel(small), 4)
   recurrent-state snapshots (`n_rs_seq`), so a rejected draft rolls back without a state copy.
   `MtpDraft` also loads the MTP layers (`load_mtp`) and creates the head's own context; creating the
   session fails on a model without an MTP head. The head drafts greedily, on the backend when it can
-  (`llama_set_sampler`), so a draft step reads back one token. `LlamaSession.MaxDraftTokens` reports the
-  draft length the context can verify.
+  (`llama_set_sampler`), so a draft step reads back one token. `LlamaMtpDraftSource.MinProbability` (0 by
+  default, as in llama-server) ends a draft at a less likely token. `LlamaSession.MaxDraftTokens` reports
+  the draft length the context can verify.
+- A draft model sees the tokens `Run` evaluates. If the prompt was evaluated before `Run`, set
+  `LlamaDraftModel.Prefix` to it.
 - Checkpoints, rollbacks, `Stop` and the end of the run first drop the unverified rest of a draft, so
   `Checkpoint()` and the session's position look as they would without drafts. A full `CaptureState()`
   also carries the MTP head's cache, and a partial one its input, so drafting goes on after a restore. A

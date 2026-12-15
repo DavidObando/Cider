@@ -80,32 +80,38 @@ public shared class SpeculativeBench {
         if d == 0 {
             return
         }
-        // The same logits as row 0 of a verification batch of MaxDraftTokens + 1 tokens.
-        target.Clear()
-        target.Evaluate(prompt)
-        for i in 0 ... d - 1 {
-            target.Evaluate([]int32{reference[i]})
-        }
-        let batch = [target.MaxDraftTokens + 1]int32
-        for i in 0 ... batch.Length {
-            batch[i] = reference[Math.Min(d - 1 + i, reference.Length - 1)]
-        }
-        target.EvaluateForVerification(batch)
-        let row = target.GetVerificationLogits(0)
-        var maxDiff = 0.0
-        var best = 0
-        for i in 0 ... row.Length {
-            maxDiff = Math.Max(maxDiff, Math.Abs(float64(row[i] - logits[i])))
-            if row[i] > row[best] {
-                best = i
+        // Token d at each row k of a verification batch of MaxDraftTokens + 1 tokens (the batch starts at
+        // output token d - 1 - k): the row a drafted run took it from is one of them.
+        for k in 0 ... target.MaxDraftTokens + 1 {
+            if d - 1 - k < 0 {
+                break
             }
+            target.Clear()
+            target.Evaluate(prompt)
+            for i in 0 ... d - 1 - k {
+                target.Evaluate([]int32{reference[i]})
+            }
+            let batch = [target.MaxDraftTokens + 1]int32
+            for i in 0 ... batch.Length {
+                batch[i] = reference[Math.Min(d - 1 - k + i, reference.Length - 1)]
+            }
+            target.EvaluateForVerification(batch)
+            let row = target.GetVerificationLogits(k)
+            var maxDiff = 0.0
+            var best = 0
+            for i in 0 ... row.Length {
+                maxDiff = Math.Max(maxDiff, Math.Abs(float64(row[i] - logits[i])))
+                if row[i] > row[best] {
+                    best = i
+                }
+            }
+            let mineBatch = row[mine].ToString("F4")
+            let theirsBatch = row[theirs].ToString("F4")
+            let diff = maxDiff.ToString("F4")
+            Console.WriteLine(
+                "- Row $k of a verification batch: $mine (logit $mineBatch), $theirs (logit $theirsBatch), argmax $best; largest logit difference from the single-token evaluation $diff"
+            )
         }
-        let mineBatch = row[mine].ToString("F4")
-        let theirsBatch = row[theirs].ToString("F4")
-        let diff = maxDiff.ToString("F4")
-        Console.WriteLine(
-            "- In a verification batch: $mine (logit $mineBatch), $theirs (logit $theirsBatch), argmax $best; largest logit difference from the single-token evaluation $diff"
-        )
     }
 
     public func Run(
