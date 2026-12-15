@@ -100,14 +100,16 @@ ends the draft, for example with a checkpoint. `Cider.Bench --speculative` compa
 **Speed.** On Qwen3.5-0.8B Q8_0, greedy, 256 tokens, drafts of up to 4, the story prompt llama.cpp's
 measurement used (acceptance 25-26%, as in llama.cpp):
 
-| Backend | Without drafts | With MTP drafts | llama.cpp with drafts |
-| --- | ---: | ---: | ---: |
-| CUDA (RTX 4060 laptop, locally built module) | 210 tok/s | 162 tok/s | 177 tok/s (`llama-speculative-simple`) |
-| Vulkan (bundled runtime) | 195 tok/s | 79 tok/s | 80-85 tok/s (`llama-server`, same release) |
-| CPU | 38.5 tok/s | 20 tok/s | - |
+| Backend | Cider, no drafts | Cider, MTP drafts | llama-server, no drafts | llama-server, draft-mtp |
+| --- | ---: | ---: | ---: | ---: |
+| CUDA (RTX 4060 laptop, locally built module) | 210 tok/s | 162 tok/s | 198 tok/s | 154 tok/s |
+| Vulkan (same GPU, bundled runtime) | 195 tok/s | 95 tok/s | 187 tok/s | 100 tok/s |
+| CPU (i7-13800H) | 39.5 tok/s | 20.9 tok/s | 43.1 tok/s | 23.4 tok/s |
 
-- A round costs 12.4 ms on CUDA against llama.cpp's 11.9 ms.
-- On this small model and prompt, drafting is a loss in llama.cpp too. On a code prompt, the CPU reaches
+- llama-server is the same release (b12977), with `--spec-type draft-mtp --spec-draft-n-max 4`.
+- Each row was measured back to back. This laptop's GPU rates vary by up to 2x between runs as it heats,
+  so only rates within a row compare.
+- On this small model and prompt, drafting is a loss in llama-server too. On a code prompt, the CPU reaches
   71% acceptance and 1.22x the plain decode rate.
 - The speed criterion of issue #89, a 27B Qwen model on par with llama-server, was not measured: that
   machine was not available. `Cider.Bench --speculative` measures it.
@@ -116,12 +118,15 @@ measurement used (acceptance 25-26%, as in llama.cpp):
 
 - On the CPU, greedy runs with and without MTP drafts gave the same 96 and 256 tokens.
 - Batched kernels round differently from single-token ones:
-  - on the CPU with some quantized models;
-  - on CUDA and Vulkan, where logits differ by up to 0.22 between a batch of 5 and a single token.
-- So a greedy run can part from one without drafts at a near tie: margins of 0.014 on the CPU, 0.10 on CUDA
-  and 0.017 on Vulkan were observed. The drafted run then follows the verification batch's argmax.
-- llama.cpp's speculative decoding has the same property. The real-model tests accept a difference only
-  where the run without drafts had a margin below 0.05.
+  - on the CPU with some quantized models: up to 0.99 between a batch of 5 and a single token on Qwen3 0.6B
+    Q4_K_M;
+  - on CUDA and Vulkan, where logits differ by up to 0.22 on Qwen3.5-0.8B Q8_0.
+- So a greedy run can part from one without drafts at a near tie: margins of 0.014 and 0.27 on the CPU
+  (Qwen3 0.6B Q4_K_M), 0.10 on CUDA and 0.017 on Vulkan were observed. The drafted run then follows the
+  verification batch's argmax; the bench checks that the batch row the token came from gives it.
+- llama.cpp's speculative decoding has the same property. On the runs above, llama-server's output with
+  draft-mtp parts from its output without drafts on CUDA and Vulkan, and is identical on the CPU.
+- The real-model tests accept a difference only where the run without drafts had a margin below 0.05.
 
 **Other effects.**
 
