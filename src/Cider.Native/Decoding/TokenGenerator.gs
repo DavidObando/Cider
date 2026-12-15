@@ -358,7 +358,7 @@ public class TokenGenerator {
             if pending.Count == 0 {
                 throw InvalidOperationException("StateCopy checkpoints need a pending token")
             }
-            if let session = engine as LlamaSession && session.IsHybridOrRecurrent {
+            if let session = engine as LlamaSession && session.UsesPartialRollbackState {
                 session.CaptureState(SequenceStatePart.PartialOnly)
             } else {
                 engine.CaptureState()
