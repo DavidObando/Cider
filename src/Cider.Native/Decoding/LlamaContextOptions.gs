@@ -157,9 +157,10 @@ public class LlamaContextSettings {
     public let CacheTypeV LlamaCacheType
     // As requested.
     public let FlashAttention LlamaFlashAttention
-    // Enabled or Disabled when known before the context runs: Disabled and Enabled stay as requested, and
-    // Auto becomes Enabled for a quantized V cache. Auto otherwise: libllama then decides per device when it
-    // creates the context and logs the result ("Flash Attention enabled" or "... set to disabled").
+    // Enabled or Disabled when known before the context runs: Disabled and Enabled stay as requested, Auto
+    // becomes Enabled for a quantized V cache, and any request becomes Disabled on a model libllama runs
+    // without flash attention (Grok). Auto otherwise: libllama then decides per device when it creates the
+    // context and logs the result ("Flash Attention enabled" or "... set to disabled").
     public let FlashAttentionResolved LlamaFlashAttention
     // As requested; only models with sliding-window attention have an SWA cache.
     public let SwaFull bool
@@ -173,16 +174,17 @@ public class LlamaContextSettings {
         cacheTypeV LlamaCacheType,
         flashAttention LlamaFlashAttention,
         swaFull bool,
-        hasSlidingWindow bool
+        hasSlidingWindow bool,
+        modelForcesFlashAttentionOff bool = false
     ) {
         ContextSize = contextSize
         BatchSize = batchSize
         CacheTypeK = cacheTypeK
         CacheTypeV = cacheTypeV
         FlashAttention = flashAttention
-        FlashAttentionResolved = if flashAttention == LlamaFlashAttention.Auto && LlamaContextOptions.IsQuantized(
-            cacheTypeV
-        ) {
+        FlashAttentionResolved = if modelForcesFlashAttentionOff {
+            LlamaFlashAttention.Disabled
+        } else if flashAttention == LlamaFlashAttention.Auto && LlamaContextOptions.IsQuantized(cacheTypeV) {
             LlamaFlashAttention.Enabled
         } else {
             flashAttention
@@ -191,10 +193,18 @@ public class LlamaContextSettings {
         WindowSizedSwaCache = hasSlidingWindow && !swaFull
     }
 
+    shared {
+        // libllama turns flash attention off for Grok, whatever was asked (llama_init_from_model).
+        internal func ModelForcesFlashAttentionOff(architecture string?) bool -> architecture == "grok"
+    }
+
     public func Describe() string {
         let fa = if FlashAttention == LlamaFlashAttention.Auto &&
             FlashAttentionResolved == LlamaFlashAttention.Enabled {
             "on (auto, required by the quantized V cache)"
+        } else if FlashAttention != LlamaFlashAttention.Disabled &&
+            FlashAttentionResolved == LlamaFlashAttention.Disabled {
+            "off (not supported by the model)"
         } else {
             LlamaContextOptions.FlashAttentionName(FlashAttention)
         }

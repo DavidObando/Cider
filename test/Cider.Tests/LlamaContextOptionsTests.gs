@@ -1,5 +1,6 @@
 package Cider.Tests
 
+import Cider
 import Cider.Native
 import System
 import System.Collections.Generic
@@ -121,6 +122,49 @@ public class LlamaContextOptionsTests {
             false
         )
         Assert.False(plain.WindowSizedSwaCache)
+
+        // libllama runs Grok without flash attention, whatever was asked.
+        let grok = LlamaContextSettings(
+            4096,
+            512,
+            LlamaCacheType.F16,
+            LlamaCacheType.F16,
+            LlamaFlashAttention.Enabled,
+            true,
+            false,
+            LlamaContextSettings.ModelForcesFlashAttentionOff("grok")
+        )
+        Assert.Equal(LlamaFlashAttention.Enabled, grok.FlashAttention)
+        Assert.Equal(LlamaFlashAttention.Disabled, grok.FlashAttentionResolved)
+        Assert.Equal(
+            "n_ctx 4096, n_batch 512, K f16, V f16, flash attention off (not supported by the model)",
+            grok.Describe()
+        )
+        Assert.False(LlamaContextSettings.ModelForcesFlashAttentionOff("gemma3"))
+        Assert.False(LlamaContextSettings.ModelForcesFlashAttentionOff(nil))
+    }
+
+    // Callers compiled before the context options bind to these signatures.
+    @Fact
+    public func Session_KeepsTheSignaturesBeforeTheContextOptions() {
+        let types = []Type{
+            typeof(string),
+            typeof(int32),
+            typeof(uint32),
+            typeof(uint32),
+            typeof(int32),
+            typeof(string),
+            typeof(LlamaDeviceOptions),
+            typeof(int32),
+            typeof(bool),
+            typeof(ICiderLogger)
+        }
+        Assert.NotNull(typeof(LlamaSession).GetConstructor(types))
+        let tryCreate = typeof(LlamaSession).GetMethod("TryCreate", types)
+        Assert.NotNull(tryCreate)
+        Assert.Null(
+            tryCreate!!.Invoke(nil, []object? {"/nonexistent/model.gguf", -1, 4096U, 512U, 0, nil, nil, 0, false, nil})
+        )
     }
 }
 
@@ -218,6 +262,13 @@ public class LlamaContextOptionsIntegrationTests {
         Assert.Equal(LlamaFlashAttention.Auto, f16.ContextSettings.FlashAttention)
         Assert.Equal(LlamaCacheType.F16, f16.ContextSettings.CacheTypeV)
 
+        // libllama clamps n_batch to n_ctx; the settings report the clamped size.
+        using let small = LlamaSession(path, nCtx: 256U, nBatch: 512U, nThreads: 4)
+        Assert.Equal(256, small.ContextSettings.BatchSize)
+        Assert.StartsWith("n_ctx 256, n_batch 256,", small.ContextSettings.Describe())
+        small.Evaluate(LlamaContextOptionsIntegrationTests.Tokens(small.VocabSize, 256, 3))
+        Assert.Equal(256, small.Position)
+
         let prompt = LlamaContextOptionsIntegrationTests.Tokens(q.VocabSize, 300, 5)
         let (fullF16, logitsF16) = LlamaContextOptionsIntegrationTests.AssertExactRestores(f16, prompt)
         let (fullQ, logitsQ) = LlamaContextOptionsIntegrationTests.AssertExactRestores(q, prompt)
@@ -268,9 +319,12 @@ public class LlamaContextOptionsIntegrationTests {
         LlamaContextOptionsIntegrationTests.AssertExactRestores(s, prompt)
     }
 
-    @Fact
-    public func WindowSizedSwaCache_GeneratorRollsBackWithPartialState() {
-        guard let path = LlamaContextOptionsIntegrationTests.FixturePath() else {
+    // inkling2 is hybrid (its rollbacks were partial before); gemma3 is pure attention with SWA.
+    @Theory
+    @InlineData("inkling2-random.gguf")
+    @InlineData("gemma3-random.gguf")
+    public func WindowSizedSwaCache_GeneratorRollsBackWithPartialState(fixture string) {
+        guard let path = LlamaContextOptionsIntegrationTests.FixturePath(fixture) else {
             return
         }
         let options = LlamaContextOptions()
@@ -279,7 +333,6 @@ public class LlamaContextOptionsIntegrationTests {
         Assert.True(s.ContextSettings.WindowSizedSwaCache)
         Assert.False(s.SupportsTruncation)
         let prompt = LlamaContextOptionsIntegrationTests.Tokens(s.VocabSize, 900, 9)
-        LlamaContextOptionsIntegrationTests.AssertExactRestores(s, prompt)
 
         // State copies restore exactly, and the generator rolls back with them.
         LlamaContextOptionsIntegrationTests.AssertExactRestores(s, prompt)
@@ -309,7 +362,7 @@ public class LlamaContextOptionsIntegrationTests {
             step -> {
                 if step.OutputTokenCount == 4 && cp == nil {
                     cp = step.Generator.Checkpoint()
-                    Assert.True(cp.StateBytes > 0L)
+                    Assert.Equal(SequenceStatePart.PartialOnly, cp!!.State!!.Part)
                 }
                 if step.OutputTokenCount == 20 && rollbacks < 1 {
                     rollbacks = rollbacks + 1

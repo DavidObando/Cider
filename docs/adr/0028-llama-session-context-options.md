@@ -64,8 +64,12 @@ libllama reuses cells once they leave the window, so such a session cannot roll 
   failure after the model has loaded.
 - With `SwaFull = false`, rollbacks on SWA models need state copies. A host that truncates such a session
   itself must handle `TruncateTo` returning `false`.
-- The constructor's new parameter is trailing and optional, so source and binary callers that use named or
-  positional arguments up to `logger` are unaffected. `LlamaCppBackend` keeps libllama's defaults.
+- The constructor's and `TryCreate`'s new parameter is trailing and optional, so source callers are
+  unaffected. The previous ten-parameter signatures stay as overloads that pass `nil`, so callers compiled
+  against them still bind. `LlamaCppBackend` keeps libllama's defaults.
+- `ContextSettings` reports what libllama runs: `BatchSize` is `llama_n_batch` (clamped to `n_ctx` for
+  causal models), and `FlashAttentionResolved` is `Disabled` on Grok, where libllama turns flash attention
+  off whatever was asked.
 
 ## Alternatives considered
 

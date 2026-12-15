@@ -257,9 +257,10 @@ Console.WriteLine(s.ContextSettings) // "n_ctx 65536, n_batch 64, K q4_0, V q4_0
   `IQ4_NL`.
 - A quantized V cache needs flash attention. With `FlashAttention = Disabled`, the constructor throws
   `ArgumentException` before loading the model; `Auto` turns flash attention on.
-- `ContextSettings` reports the settings the context was created with. Flash attention under `Auto` is
-  resolved per device by libllama, which logs the result; `FlashAttentionResolved` stays `Auto` unless a
-  quantized V cache forces it on.
+- `ContextSettings` reports the settings the context was created with; `BatchSize` is libllama's, which
+  clamps it to the context size. Flash attention under `Auto` is resolved per device by libllama, which logs
+  the result; `FlashAttentionResolved` stays `Auto` unless a quantized V cache forces it on, and is
+  `Disabled` on Grok, which libllama runs without flash attention.
 - The startup diagnostic and the error for a context that cannot be created both include these settings.
 - `SwaFull = false` gives the sliding-window layers a window-sized cache, as llama-server does by default,
   which is much smaller at long contexts. Its cells are reused once they leave the window, so such a session

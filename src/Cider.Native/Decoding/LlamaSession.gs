@@ -161,7 +161,7 @@ public class LlamaSession : IDecodingEngine, IDisposable {
         }
 
         modelPath = validPath
-        batchSize = if nBatch > 0U {
+        let requestedBatch = if nBatch > 0U {
             int32(nBatch)
         } else {
             512
@@ -182,8 +182,8 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             } else {
                 4096U
             }
-            cParams.n_batch = uint32(batchSize)
-            cParams.n_ubatch = uint32(batchSize)
+            cParams.n_batch = uint32(requestedBatch)
+            cParams.n_ubatch = uint32(requestedBatch)
             cParams.n_seq_max = 1U
             cParams.no_perf = uint8(1)
             let (resolvedThreads, resolvedThreadsBatch) = LlamaCppBackend.ResolveSlotThreads(
@@ -216,6 +216,8 @@ public class LlamaSession : IDecodingEngine, IDisposable {
         try {
             memPtr = LlamaCppInterop.llama_get_memory(createdCtx)
             this.nCtx = int32(LlamaCppInterop.llama_n_ctx(createdCtx))
+            // libllama clamps n_batch to n_ctx for causal models.
+            batchSize = int32(LlamaCppInterop.llama_n_batch(createdCtx))
             vocabulary = LlamaVocabulary(LlamaCppInterop.llama_model_get_vocab(loadedModel))
             nVocab = vocabulary.Count
             recurrent = LlamaCppInterop.llama_model_is_hybrid(loadedModel) != uint8(0) ||
@@ -229,7 +231,10 @@ public class LlamaSession : IDecodingEngine, IDisposable {
                 contextOptions.CacheTypeV,
                 contextOptions.FlashAttention,
                 contextOptions.SwaFull,
-                slidingWindow > 0
+                slidingWindow > 0,
+                LlamaContextSettings.ModelForcesFlashAttentionOff(
+                    LlamaCppInterop.ReadModelMetaString(loadedModel, "general.architecture")
+                )
             )
             logits = [nVocab]float32
             batch = LlamaCppInterop.llama_batch_init(batchSize, 0, 1)
@@ -247,6 +252,34 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             scopeReg?.Dispose()
             rethrow
         }
+    }
+
+    // The signature before the context options, kept so callers compiled against it still bind.
+    public convenience init(
+        modelOrPath string,
+        nGpuLayers int32,
+        nCtx uint32,
+        nBatch uint32,
+        nThreads int32,
+        modelsRoot string?,
+        device LlamaDeviceOptions?,
+        threadsBatch int32,
+        explicitConfiguration bool,
+        logger ICiderLogger?
+    ) {
+        init(
+            modelOrPath,
+            nGpuLayers,
+            nCtx,
+            nBatch,
+            nThreads,
+            modelsRoot,
+            device,
+            threadsBatch,
+            explicitConfiguration,
+            logger,
+            nil
+        )
     }
 
     shared {
@@ -313,6 +346,33 @@ public class LlamaSession : IDecodingEngine, IDisposable {
                 return nil
             }
         }
+
+        // The signature before the context options, kept so callers compiled against it still bind.
+        public func TryCreate(
+            modelOrPath string,
+            nGpuLayers int32,
+            nCtx uint32,
+            nBatch uint32,
+            nThreads int32,
+            modelsRoot string?,
+            device LlamaDeviceOptions?,
+            threadsBatch int32,
+            explicitConfiguration bool,
+            logger ICiderLogger?
+        ) LlamaSession? -> LlamaSession
+            .TryCreate(
+            modelOrPath,
+            nGpuLayers,
+            nCtx,
+            nBatch,
+            nThreads,
+            modelsRoot,
+            device,
+            threadsBatch,
+            explicitConfiguration,
+            logger,
+            nil
+        )
     }
 
     public prop ModelPath string -> modelPath
