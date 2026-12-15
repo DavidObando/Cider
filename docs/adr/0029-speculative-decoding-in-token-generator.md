@@ -93,7 +93,8 @@ above 0, up to 16.
 
 `GenerationResult` reports `DraftRounds`, `DraftedTokens`, `AcceptedDraftTokens`, `DraftAcceptance` and
 `DraftMs`. A draft token counts as accepted when it matches the sampled token, even if the callback then
-ends the draft, for example with a checkpoint. `Cider.Bench --speculative` compares decode rates with and without drafts.
+ends the draft, for example with a checkpoint. `Cider.Bench --speculative` compares decode rates with and
+without drafts.
 
 ## Consequences
 
@@ -102,13 +103,22 @@ measurement used (acceptance 25-26%, as in llama.cpp):
 
 | Backend | Cider, no drafts | Cider, MTP drafts | llama-server, no drafts | llama-server, draft-mtp |
 | --- | ---: | ---: | ---: | ---: |
-| CUDA (RTX 4060 laptop, locally built module) | 210 tok/s | 162 tok/s | 198 tok/s | 154 tok/s |
-| Vulkan (same GPU, bundled runtime) | 195 tok/s | 95 tok/s | 187 tok/s | 100 tok/s |
+| CUDA (RTX 4060 laptop, locally built module) | 210 tok/s | 138 (132-149) tok/s | 212 tok/s | 160 (154-161) tok/s |
+| Vulkan (same GPU, bundled runtime) | 193 tok/s | 54 (53-78) tok/s | 193 tok/s | 88 (84-135) tok/s |
 | CPU (i7-13800H) | 39.5 tok/s | 20.9 tok/s | 43.1 tok/s | 23.4 tok/s |
 
 - llama-server is the same release (b12977), with `--spec-type draft-mtp --spec-draft-n-max 4`.
-- Each row was measured back to back. This laptop's GPU rates vary by up to 2x between runs as it heats,
-  so only rates within a row compare.
+- GPU rows: the median (range) of three rounds that alternate the two programs, both pinned to the
+  P-cores. Each figure is the faster of two runs. The CPU row is a single round, not pinned, with one
+  llama-server run.
+- Rates without drafts agree within 2% between runs. Rates with drafts vary between runs for both
+  programs, and together: the round in which llama-server drafted at 135 tok/s on Vulkan is the one where
+  Cider drafted at 78. Single Cider runs on CUDA reached 162 tok/s.
+- **Cider drafts more slowly than llama-server:** about 86% of its rate on CUDA and 60% on Vulkan. Both
+  decode the same batches per round (one verification, one catch-up, one step per draft token), with the
+  same synchronizations, so the gap is overhead around those decodes. Its source was not found. On a
+  larger model the target's verification takes a larger share of each round, so the gap should matter
+  less, but that was not measured.
 - On this small model and prompt, drafting is a loss in llama-server too. On a code prompt, the CPU reaches
   71% acceptance and 1.22x the plain decode rate.
 - The speed criterion of issue #89, a 27B Qwen model on par with llama-server, was not measured: that
@@ -142,7 +152,7 @@ measurement used (acceptance 25-26%, as in llama.cpp):
 - **Rejection sampling with draft probabilities:** Rejected for now. Sample and match is exact for any
   sampler and keeps the grammar and mask semantics. llama.cpp also defaults to it (`probabilistic = false`).
 - **Copy the target's h rows to the host for the catch-up:** Kept only as the fallback. The device rows
-  avoid one host round trip per round, which helps on Vulkan.
+  are what llama.cpp uses; on this laptop the difference was within the run-to-run variation.
 - **Checkpoints that keep a draft going:** Rejected. A checkpoint would have to describe a position inside an
   unconfirmed draft. Settling first keeps every checkpoint as it is without drafts, at the cost of one draft
   per checkpoint.
