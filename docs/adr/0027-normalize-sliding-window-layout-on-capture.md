@@ -1,0 +1,78 @@
+# ADR-0027: Normalize the sliding-window cache layout on capture
+
+- **Status**: Accepted
+- **Date**: 2026-12-14
+- **Phase**: Native decoding
+- **Related**: issue #88; [ADR-0021](0021-partial-hybrid-sequence-snapshots.md); [ADR-0022](0022-release-generation-checkpoints.md)
+
+## Context
+
+On models with sliding-window attention (SWA), the next-token logits after `LlamaSession.RestoreState`
+differed from the logits after the capture. On Inkling 2 Mini (`inkling2_loop`), the difference was 0.29 on
+CUDA and 0.0085 on Vulkan, for both partial and full restores. A rewound continuation could diverge from the
+original (#88). Pure-attention and hybrid models without SWA (`qwen35`, `qwen4exp`) restored exactly.
+
+The sequence state is not lossy. libllama's SWA cache writes only the cells inside the window, and a restore
+places them again from the start of the cache. The restored sequence has the same KV values and positions,
+but the cells sit at different indices and the attended length (`n_kv`, padded to 256) is shorter. Flash
+attention, and the other attention kernels on some backends, reduce over the cells in chunks, so the order of
+the floating-point reductions depends on the layout. The result differs in the last bits, and large models
+amplify that difference.
+
+A llama.cpp b12977 build with test fixtures confirmed this:
+
+- The fixture models were `inkling2`, `inkling2_loop` and `gemma3` with random weights.
+- The first compute node to differ after a restore is the layer's `FLASH_ATTN_EXT`: 512 KV cells before the
+  restore, 256 after.
+- The same fixtures through Cider's bundled runtime differ on the CPU and on Vulkan.
+- A `swa_full=false` cache differs in the same way.
+
+Cider ships the official llama.cpp binaries, so libllama cannot be changed here.
+
+## Decision
+
+On a model with SWA (`llama_model_n_swa > 0`), `LlamaSession.CaptureState` normalizes the live layout:
+
+- After reading the state, it writes the partial (sliding-window and recurrent) part straight back into the
+  live sequence, with `llama_state_seq_set_data_ext(PARTIAL_ONLY)`.
+- A partial capture writes back the data it just read. A full capture first reads the partial part.
+
+The round trip changes no KV value or position. It only gives the SWA cache the layout that every later
+restore of this capture produces. Decoding after a restore therefore repeats decoding after the capture
+exactly, for partial and full states, for repeated restores, and for rewinds to an earlier checkpoint after
+later captures. Prefix lineage and outstanding partial checkpoints stay valid: the round trip is not a
+`RestoreState`, so it does not reset lineage.
+
+`LlamaSession.NormalizeOnCapture` defaults to `HasSlidingWindowAttention` and can be turned off. Models
+without SWA are unaffected. `LlamaSession.SlidingWindow` exposes the window size.
+
+The tests run on a 1.4 MB random-weight `inkling2` fixture committed under `test/Cider.Tests/Fixtures`. On
+that fixture the restore tests fail without normalization on the CPU, so CI exercises them.
+
+## Consequences
+
+- Rewinds on SWA models are exact. Constrained generation can reject a statement, roll back and resample from
+  the same logits.
+- A capture is no longer numerically transparent on SWA models. After a capture, the session differs in the
+  last bits from a session that never captured, and on Inkling 2 Mini that can grow into a different greedy
+  continuation. A replica that has to match a rewinding session should capture at the same positions (it can
+  drop the states) and decode in the same chunks.
+- Each capture on an SWA model costs an extra host-to-device write of the partial state. A full capture also
+  costs an extra read. The partial state is the window cells of the SWA layers plus any recurrent state, not
+  the whole KV cache.
+- Non-SWA models keep their behavior and cost.
+- Verification:
+  - Done: the random-weight fixtures on CPU, Vulkan and CUDA.
+  - Not done: Inkling 2 Mini itself. Rerun the issue's snapshot check on it before relying on the fix there.
+
+## Alternatives considered
+
+- **Restore into the original layout:** Rejected, because libllama's state reader places cells and the
+  wrapper cannot choose their indices.
+- **Report SWA models as having inexact rewinds:** Rejected as the only remedy. Hosts would lose rollback on
+  these models, while a layout round trip makes rewinds exact.
+- **Disable flash attention for SWA models:** Rejected. It is slower and does not cover every backend: the
+  CPU path differs too.
+- **`swa_full=false`:** Rejected. The window-sized cache shows the same difference.
+- **Normalize through `RestoreState(full)`:** Rejected, because a full restore resets prefix lineage and
+  would invalidate outstanding partial checkpoints.
