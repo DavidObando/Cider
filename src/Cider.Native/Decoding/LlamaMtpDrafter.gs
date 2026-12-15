@@ -39,6 +39,11 @@ internal class LlamaMtpDrafter {
     // one token instead of the vocabulary's logits; attached unless a step needs the probabilities.
     private var backendSampler nint = IntPtr.Zero
     private var backendAttached bool = false
+    // The target's h rows stay on the device (llama.cpp's dev_rows): the catch-up reads them there, so the
+    // target's decode and the catch-up run back to back without the host waiting in between. devPendingRow is
+    // the free row the pending input is uploaded to.
+    private var devRows bool = false
+    private let devPendingRow int32
 
     internal init(ctx nint, target nint, model nint, maxDraft int32, nVocab int32) {
         this.ctx = ctx
@@ -59,6 +64,13 @@ internal class LlamaMtpDrafter {
         // The target outputs h for every token of a batch, the MTP context for its outputs only.
         LlamaCppInterop.llama_set_embeddings_nextn(target, true, false)
         LlamaCppInterop.llama_set_embeddings_nextn(ctx, true, true)
+        devPendingRow = int32(LlamaCppInterop.llama_n_batch(target))
+        devRows = LlamaCppInterop.llama_set_embeddings_nextn_dev(target, true) != uint8(0) &&
+            LlamaCppInterop.llama_set_ctx_state_src(ctx, target) != uint8(0)
+        if !devRows {
+            LlamaCppInterop.llama_set_ctx_state_src(ctx, IntPtr.Zero)
+            LlamaCppInterop.llama_set_embeddings_nextn_dev(target, false)
+        }
         let chain = LlamaCppInterop.llama_sampler_chain_init(LlamaCppInterop.llama_sampler_chain_default_params())
         if chain != IntPtr.Zero {
             LlamaCppInterop.llama_sampler_chain_add(chain, LlamaCppInterop.llama_sampler_init_greedy())
@@ -69,6 +81,9 @@ internal class LlamaMtpDrafter {
 
     // Whether draft steps run the greedy sampler on the backend.
     internal prop BackendSampling bool -> backendAttached
+
+    // Whether the target's h rows stay on the device.
+    internal prop DeviceRows bool -> devRows
 
     private func SetBackendSampling(on bool) {
         if on == backendAttached || backendSampler == IntPtr.Zero {
@@ -105,6 +120,10 @@ internal class LlamaMtpDrafter {
         }
         LlamaCppInterop.llama_batch_ext_clear(batchExt)
         let pendingPtr = Marshal.UnsafeAddrOfPinnedArrayElement(pendingH, 0)
+        if devRows {
+            CatchUpOnDevice(tokens, offset, count, startPos, pendingPtr)
+            return
+        }
         for k in 0 ... count {
             let idx = LlamaCppInterop.llama_batch_ext_add_token(batchExt, 0, tokens[offset + k])
             if idx < 0 {
@@ -145,6 +164,68 @@ internal class LlamaMtpDrafter {
         }
         alignedTo = startPos + count
         pendingKnown = true
+    }
+
+    // CatchUp with the target's h rows on the device: entry k reads row k - 1 of the target's last decode, and
+    // entry 0 the pending input, uploaded to the free row. Only the last row comes back to the host.
+    private func CatchUpOnDevice(tokens[]int32, offset int32, count int32, startPos int32, pendingPtr nint) {
+        if count > devPendingRow || LlamaCppInterop.llama_set_embeddings_nextn_rows(
+            target,
+            int64(devPendingRow),
+            1L,
+            pendingPtr
+        ) == uint8(0) {
+            alignedTo = -1
+            return
+        }
+        for k in 0 ... count {
+            let idx = LlamaCppInterop.llama_batch_ext_add_token(batchExt, 0, tokens[offset + k])
+            if idx < 0 {
+                alignedTo = -1
+                return
+            }
+            var pos = startPos + k
+            LlamaCppInterop.llama_batch_ext_set_pos(batchExt, idx, ref pos)
+            LlamaCppInterop.llama_batch_ext_set_output_logits(batchExt, idx, false)
+            let row = if k == 0 {
+                devPendingRow
+            } else {
+                k - 1
+            }
+            if LlamaCppInterop.llama_batch_ext_set_embd_state_row(batchExt, idx, row) == uint8(0) {
+                alignedTo = -1
+                return
+            }
+        }
+        if LlamaCppInterop.llama_process(ctx, LlamaCppInterop.LLAMA_PROCESS_TYPE_DECODE, batchExt) != 0 {
+            alignedTo = -1
+            return
+        }
+        // The rows stay readable on the device until the target's next decode, for a trim inside this batch.
+        Array.Copy(pendingH, preBatchH, nEmbd)
+        lastRowsStart = startPos
+        lastRowsCount = count
+        if !ReadDeviceRow(count - 1, pendingH) {
+            alignedTo = -1
+            return
+        }
+        alignedTo = startPos + count
+        pendingKnown = true
+    }
+
+    private func ReadDeviceRow(row int32, into[]float32) bool {
+        let handle = GCHandle.Alloc(into, GCHandleType.Pinned)
+        try {
+            return LlamaCppInterop.llama_get_embeddings_nextn_rows(
+                target,
+                int64(row),
+                1L,
+                handle.AddrOfPinnedObject()
+            ) !=
+            uint8(0)
+        } finally {
+            handle.Free()
+        }
     }
 
     // Greedy drafts of up to maxTokens tokens after pendingToken, which the target will evaluate at position.
@@ -216,7 +297,13 @@ internal class LlamaMtpDrafter {
         alignedTo = newPosition
         let row = newPosition - 1 - lastRowsStart
         if lastRowsStart >= 0 && row >= 0 && row < lastRowsCount {
-            Array.Copy(lastRows, row * nEmbd, pendingH, 0, nEmbd)
+            if devRows {
+                if !ReadDeviceRow(row, pendingH) {
+                    pendingKnown = false
+                }
+            } else {
+                Array.Copy(lastRows, row * nEmbd, pendingH, 0, nEmbd)
+            }
             lastRowsCount = row + 1
         } else if lastRowsStart >= 0 && newPosition == lastRowsStart {
             Array.Copy(preBatchH, pendingH, nEmbd)
@@ -349,6 +436,11 @@ internal class LlamaMtpDrafter {
         }
         disposed = true
         SetBackendSampling(false)
+        if devRows {
+            LlamaCppInterop.llama_set_ctx_state_src(ctx, IntPtr.Zero)
+            LlamaCppInterop.llama_set_embeddings_nextn_dev(target, false)
+            devRows = false
+        }
         if backendSampler != IntPtr.Zero {
             LlamaCppInterop.llama_sampler_free(backendSampler)
             backendSampler = IntPtr.Zero

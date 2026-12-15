@@ -92,8 +92,9 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
     private let maxDraft int32
     private var mtp LlamaMtpDrafter? = nil
     private let mtpSource LlamaMtpDraftSource?
-    private let verifyRows List[[]float32] = List[[]float32]()
-    private let verifyCopied List[bool] = List[bool]()
+    // The verification row last copied to the host (GetVerificationLogits reuses the array).
+    private var verifyRow[]float32 = []float32{}
+    private var verifyRowIndex int32 = -1
     // Rows of logits the last verification batch left in the context (0 once they are no longer valid).
     private var verifyCount int32 = 0
     private var lastBatchStart int32 = -1
@@ -784,15 +785,12 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
                 throw InvalidOperationException("llama_decode failed with code $status at pos $failedPosition")
             }
             mtp?.CatchUp(tokens, 0, n, position)
-            while verifyRows.Count < n {
-                verifyRows.Add([nVocab]float32)
-                verifyCopied.Add(false)
+            if verifyRow.Length != nVocab {
+                verifyRow = [nVocab]float32
             }
-            for i in 0 ... n {
-                verifyCopied[i] = false
-            }
+            verifyRowIndex = -1
             verifyCount = n
-            // GetLogits() is the last row; it is copied when asked for (EnsureLogits).
+            // GetLogits() is the last row kept; it is copied when asked for.
             logitsValid = false
             lastBatchStart = position
             position = position + n
@@ -809,15 +807,15 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
                     "No verification row $row (the last verification left $verifyCount)"
                 )
             }
-            if !verifyCopied[row] {
+            if verifyRowIndex != row {
                 let ptr = LlamaCppInterop.llama_get_logits_ith(ctxPtr, row)
                 if ptr == IntPtr.Zero {
                     throw InvalidOperationException("llama_get_logits_ith returned null")
                 }
-                Marshal.Copy(ptr, verifyRows[row], 0, nVocab)
-                verifyCopied[row] = true
+                Marshal.Copy(ptr, verifyRow, 0, nVocab)
+                verifyRowIndex = row
             }
-            return verifyRows[row]
+            return verifyRow
         }
     }
 

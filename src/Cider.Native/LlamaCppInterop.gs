@@ -1428,6 +1428,25 @@ public shared class LlamaCppInterop {
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_get_embeddings_nextn_ith(ctx nint, i int32) nint;
 
+    // h_nextn rows on the device (bool results as uint8): the target writes the rows of each decode to a device
+    // buffer [n_embd, n_batch + n_seq_max] (row n_batch + s is free for the caller), the MTP context reads batch
+    // state rows from it (llama_set_ctx_state_src, llama_batch_ext_set_embd_state_row), and only the rows asked
+    // for are copied to or from the host.
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_set_embeddings_nextn_dev(ctx nint, @MarshalAs(UnmanagedType.U1) value bool) uint8;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_get_embeddings_nextn_rows(ctx nint, row0 int64, nRows int64, output nint) uint8;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_set_embeddings_nextn_rows(ctx nint, row0 int64, nRows int64, data nint) uint8;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_set_ctx_state_src(ctx nint, src nint) uint8;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_batch_ext_set_embd_state_row(batch nint, idx int32, row int32) uint8;
+
     // Recurrent-state snapshots kept per sequence for rollback (llama_context_params.n_rs_seq).
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_n_rs_seq(ctx nint) uint32;

@@ -164,6 +164,12 @@ public shared class SpeculativeBench {
                 reference
             }
             SpeculativeBench.Row("no drafts", best, reference.Tokens)
+            // The prepared session (recurrent snapshots, MTP catch-up) without drafting.
+            SpeculativeBench.Row(
+                "prepared, no drafts",
+                SpeculativeBench.Generate(s, prompt, genTokens, nil),
+                reference.Tokens
+            )
             let a = SpeculativeBench.Generate(s, prompt, genTokens, SpeculativeOptions(source, draftMax))
             let b = SpeculativeBench.Generate(s, prompt, genTokens, SpeculativeOptions(source, draftMax))
             SpeculativeBench.Row(
