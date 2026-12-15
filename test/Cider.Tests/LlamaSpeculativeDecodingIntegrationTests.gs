@@ -1,0 +1,425 @@
+package Cider.Tests
+
+import Cider.Native
+import System
+import System.Collections.Generic
+import System.IO
+import Xunit
+import Xunit.Abstractions
+
+// Proposes a known continuation (a run without drafts), with every WrongEvery-th draft token wrong, so
+// verifications both accept and reject.
+public class ReplayDraftSource : ISpeculativeDraftSource {
+    private let reference[]int32
+    private let promptLength int32
+    private let vocab int32
+    // Coprime with a round (4 drafts and the token after them), so the wrong tokens fall inside drafts.
+    public var WrongEvery int32 = 7
+
+    public init(reference[]int32, promptLength int32, vocab int32) {
+        this.reference = reference
+        this.promptLength = promptLength
+        this.vocab = vocab
+    }
+
+    public func Draft(history IReadOnlyList[int32], maxTokens int32)[]int32 {
+        // history is the prompt and the output so far; the next output token has this index.
+        let next = history.Count - promptLength
+        let result = List[int32]()
+        for i in 0 ... maxTokens {
+            let j = next + i
+            if j < 0 || j >= reference.Length {
+                break
+            }
+            result.Add(
+                if WrongEvery > 0 && j % WrongEvery == WrongEvery - 1 {
+                    (reference[j] + 1) % vocab
+                } else {
+                    reference[j]
+                }
+            )
+        }
+        return result.ToArray()
+    }
+}
+
+// Speculative decoding on real models (#89, ADR-0029). The fixture tests run on the committed random-weight
+// models (Fixtures/README.md): inkling2 is hybrid, so rejected drafts roll back its recurrent state
+// (n_rs_seq), and gemma3 is pure attention. CIDER_TEST_HYBRID_MODEL must be a hybrid model with an MTP head
+// (Qwen3.5) for the MTP tests; CIDER_TEST_MODEL a pure-attention model for the draft-model test.
+@Collection("LlamaFixtureModels")
+public class LlamaSpeculativeDecodingIntegrationTests {
+    private let output ITestOutputHelper
+
+    public init(output ITestOutputHelper) {
+        this.output = output
+    }
+
+    shared {
+        private func ModelPath(variable string) string? {
+            let path = Environment.GetEnvironmentVariable(variable)
+            if let p = path && p.Length > 0 && File.Exists(p) && LlamaCppInterop.IsAvailable() {
+                return p
+            }
+            return nil
+        }
+
+        private func FixturePath(name string) string? {
+            let path = Path.Combine(AppContext.BaseDirectory, "Fixtures", name)
+            return if LlamaCppInterop.IsAvailable() && File.Exists(path) {
+                path
+            } else {
+                nil
+            }
+        }
+
+        private func FixtureTokens(vocab int32, n int32)[]int32 {
+            let tokens = [n]int32
+            var x = 2654435761U
+            for i in 0 ... n {
+                x = x * 1664525U + 1013904223U
+                tokens[i] = int32((x >> 8) % uint32(vocab))
+            }
+            return tokens
+        }
+
+        // Greedy run that checkpoints at output token 10 and, once, at token 30 rolls back to it with that
+        // checkpoint's next token denied.
+        private func RunWithRollback(
+            s LlamaSession,
+            prompt[]int32,
+            reference[]int32,
+            spec SpeculativeOptions?
+        ) GenerationResult {
+            s.Clear()
+            using let sampler = s.CreateSampler(SamplingOptions.Greedy())
+            let opts = GenerationOptions()
+            opts.MaxTokens = 48
+            opts.StopAtEndOfGeneration = false
+            opts.Speculative = spec
+            var cp GenerationCheckpoint? = nil
+            var rolledBack = false
+            return TokenGenerator(s, sampler).Run(
+                prompt,
+                opts,
+                step -> {
+                    if step.Step == 10 && cp == nil {
+                        cp = step.Generator.Checkpoint()
+                    } else if step.Step == 30 && !rolledBack {
+                        rolledBack = true
+                        step.Generator.Mask = TokenMask.DenyTokens(reference[11])
+                        return StepAction.RollbackTo(cp!!)
+                    } else {
+                        step.Generator.Mask = nil
+                    }
+                    StepAction.Continue
+                }
+            )
+        }
+
+        private let PromptText string = "Write a short Python function that returns the n-th Fibonacci number, then explain it in two sentences.\n\n```python\ndef fib(n):\n"
+
+        private func Greedy(s LlamaSession, prompt[]int32, maxTokens int32, spec SpeculativeOptions?) GenerationResult {
+            s.Clear()
+            using let sampler = s.CreateSampler(SamplingOptions.Greedy())
+            let opts = GenerationOptions()
+            opts.MaxTokens = maxTokens
+            opts.StopAtEndOfGeneration = false
+            opts.Speculative = spec
+            return TokenGenerator(s, sampler).Run(prompt, opts)
+        }
+
+        private func DraftOptions(n int32) LlamaContextOptions {
+            let o = LlamaContextOptions()
+            o.MaxDraftTokens = n
+            return o
+        }
+
+        // Index of the first difference, or -1.
+        private func FirstDifference(a[]int32, b[]int32) int32 {
+            for i in 0 ... Math.Min(a.Length, b.Length) {
+                if a[i] != b[i] {
+                    return i
+                }
+            }
+            return if a.Length == b.Length {
+                -1
+            } else {
+                Math.Min(a.Length, b.Length)
+            }
+        }
+    }
+
+    // Greedy runs with and without drafts give the same tokens, except that batched and single-token logits can
+    // differ in the last bits (quantized CPU kernels and GPU kernels differ by batch size), which flips a near
+    // tie. A divergence must therefore be a near tie in the run without drafts: a wrongly accepted draft would
+    // show a large margin.
+    private func AssertSameUpToANearTie(s LlamaSession, prompt[]int32, reference[]int32, other[]int32) {
+        let d = LlamaSpeculativeDecodingIntegrationTests.FirstDifference(reference, other)
+        if d < 0 {
+            return
+        }
+        Assert.True(d < Math.Min(reference.Length, other.Length), "the runs have different lengths")
+        s.Clear()
+        s.Evaluate(prompt)
+        for i in 0 ... d {
+            s.Evaluate([]int32{reference[i]})
+        }
+        let logits = s.GetLogits()
+        let margin = float64(logits[reference[d]] - logits[other[d]])
+        output.WriteLine("first difference at output token $d: margin $margin without drafts")
+        Assert.True(margin >= 0.0 && margin < 0.05, "the runs part at token $d by a logit margin of $margin")
+    }
+
+    private func Report(label string, r GenerationResult) {
+        let tps = float64(r.Tokens.Length) * 1000.0 / Math.Max(1.0, r.TotalMs)
+        output.WriteLine(
+            "$label: ${r.Tokens.Length} tokens in ${r.TotalMs:F0} ms (${tps:F1} tok/s), rounds ${r.DraftRounds}, drafted ${r.DraftedTokens}, accepted ${r.AcceptedDraftTokens} (${100.0 * r.DraftAcceptance:F1}%)"
+        )
+    }
+
+    @Theory
+    @InlineData("inkling2-random.gguf")
+    @InlineData("gemma3-random.gguf")
+    public func Drafts_LeaveTheTokensUnchanged(fixture string) {
+        guard let path = LlamaSpeculativeDecodingIntegrationTests.FixturePath(fixture) else {
+            return
+        }
+        using let plain = LlamaSession(path, nCtx: 1024U, nBatch: 64U, nThreads: 4)
+        using let s = LlamaSession(
+            path,
+            nCtx: 1024U,
+            nBatch: 64U,
+            nThreads: 4,
+            context: LlamaSpeculativeDecodingIntegrationTests.DraftOptions(4)
+        )
+        Assert.Equal(4, s.MaxDraftTokens)
+        Assert.Null(s.MtpDraftSource)
+        let prompt = LlamaSpeculativeDecodingIntegrationTests.FixtureTokens(s.VocabSize, 40)
+        let reference = LlamaSpeculativeDecodingIntegrationTests.Greedy(plain, prompt, 64, nil)
+        let source = ReplayDraftSource(reference.Tokens, prompt.Length, s.VocabSize)
+        let drafted = LlamaSpeculativeDecodingIntegrationTests.Greedy(s, prompt, 64, SpeculativeOptions(source, 4))
+        Report(fixture, drafted)
+        Assert.Equal(reference.Tokens, drafted.Tokens)
+        Assert.True(drafted.AcceptedDraftTokens > 0)
+        Assert.True(drafted.AcceptedDraftTokens < drafted.DraftedTokens, "no draft was rejected")
+        Assert.Equal(prompt.Length + drafted.Tokens.Length - 1, s.Position)
+
+        // Checkpoints and a rollback inside the run (a partial state copy on the hybrid model, truncation on
+        // the other) give the same tokens as without drafts.
+        let plainRollback = LlamaSpeculativeDecodingIntegrationTests.RunWithRollback(
+            plain,
+            prompt,
+            reference.Tokens,
+            nil
+        )
+        let rollbackSource = ReplayDraftSource(plainRollback.Tokens, prompt.Length, s.VocabSize)
+        let draftedRollback = LlamaSpeculativeDecodingIntegrationTests.RunWithRollback(
+            s,
+            prompt,
+            reference.Tokens,
+            SpeculativeOptions(rollbackSource, 4)
+        )
+        Assert.Equal(1, draftedRollback.Rollbacks)
+        Assert.Equal(plainRollback.Tokens, draftedRollback.Tokens)
+        Assert.True(draftedRollback.AcceptedDraftTokens > 0)
+    }
+
+    @Fact
+    public func MtpDraft_NeedsAModelWithAnMtpHead() {
+        guard let path = LlamaSpeculativeDecodingIntegrationTests.FixturePath("gemma3-random.gguf") else {
+            return
+        }
+        let ex = Assert.Throws[InvalidOperationException](
+            () -> LlamaSession(path, nCtx: 512U, nBatch: 64U, nThreads: 2, context: LlamaContextOptions.Mtp(3))
+        )
+        Assert.Contains("MTP", ex.Message)
+        Assert.Null(
+            LlamaSession.TryCreate(path, nCtx: 512U, nBatch: 64U, nThreads: 2, context: LlamaContextOptions.Mtp(3))
+        )
+    }
+
+    @Fact
+    public func Mtp_GreedyOutputMatchesGenerationWithoutDrafts() {
+        guard let path = LlamaSpeculativeDecodingIntegrationTests.ModelPath("CIDER_TEST_HYBRID_MODEL") else {
+            return
+        }
+        using let plain = LlamaSession(path, nGpuLayers: 0, nCtx: 2048U, nBatch: 256U, nThreads: 4)
+        using let s = LlamaSession(
+            path,
+            nGpuLayers: 0,
+            nCtx: 2048U,
+            nBatch: 256U,
+            nThreads: 4,
+            context: LlamaContextOptions.Mtp(3)
+        )
+        Assert.Equal(3, s.MaxDraftTokens)
+        Assert.NotNull(s.MtpDraftSource)
+        Assert.Equal(0, plain.MaxDraftTokens)
+        Assert.Null(plain.MtpDraftSource)
+        let prompt = s.Tokenize(LlamaSpeculativeDecodingIntegrationTests.PromptText, true, false)
+
+        let reference = LlamaSpeculativeDecodingIntegrationTests.Greedy(plain, prompt, 96, nil)
+        let noDrafts = LlamaSpeculativeDecodingIntegrationTests.Greedy(s, prompt, 96, nil)
+        let drafted = LlamaSpeculativeDecodingIntegrationTests.Greedy(
+            s,
+            prompt,
+            96,
+            SpeculativeOptions(s.MtpDraftSource!!, 3)
+        )
+        Report("plain", reference)
+        Report("n_rs_seq 3, no drafts", noDrafts)
+        Report("MTP drafts", drafted)
+        output.WriteLine(drafted.Text)
+
+        Assert.Equal(-1, LlamaSpeculativeDecodingIntegrationTests.FirstDifference(reference.Tokens, noDrafts.Tokens))
+        AssertSameUpToANearTie(plain, prompt, reference.Tokens, drafted.Tokens)
+        Assert.True(drafted.DraftRounds > 0)
+        Assert.True(drafted.AcceptedDraftTokens > 0, "no MTP draft was accepted")
+        Assert.True(drafted.AcceptedDraftTokens <= drafted.DraftedTokens)
+        // The target holds the prompt and every output token but the last (pending) one.
+        Assert.Equal(prompt.Length + drafted.Tokens.Length - 1, s.Position)
+    }
+
+    // A grammar, a mask set from the callback, a checkpoint and a rollback (a partial state copy on this hybrid
+    // model), and seeded sampling: the tokens are the same with and without MTP drafts.
+    @Fact
+    public func Mtp_ComposesWithGrammarMaskRollbackAndSeededSampling() {
+        guard let path = LlamaSpeculativeDecodingIntegrationTests.ModelPath("CIDER_TEST_HYBRID_MODEL") else {
+            return
+        }
+        using let s = LlamaSession(
+            path,
+            nGpuLayers: 0,
+            nCtx: 2048U,
+            nBatch: 256U,
+            nThreads: 4,
+            context: LlamaContextOptions.Mtp(4)
+        )
+        let prompt = s.Tokenize(
+            "<|im_start|>user\nList three fruits as JSON.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+            true,
+            true
+        )
+        let grammar = "root ::= \"{\\\"fruits\\\": [\" item (\", \" item)* \"]}\"\nitem ::= \"\\\"\" [a-z ]+ \"\\\"\""
+        let configs = []SamplingOptions{
+            SamplingOptions.Greedy().WithGrammar(grammar),
+            SamplingOptions.WithTemperature(0.8F, 1234U, 40, 0.95F)
+        }
+        for config in configs {
+            let runs = List[GenerationResult]()
+            for drafting in[]bool{false, true} {
+                s.Clear()
+                using let sampler = s.CreateSampler(config)
+                let opts = GenerationOptions()
+                opts.MaxTokens = 40
+                opts.StopAtEndOfGeneration = true
+                if drafting {
+                    opts.Speculative = SpeculativeOptions(s.MtpDraftSource!!, 4)
+                }
+                var cp GenerationCheckpoint? = nil
+                var denied = -1
+                var rolledBack = false
+                runs.Add(
+                    TokenGenerator(s, sampler).Run(
+                        prompt,
+                        opts,
+                        step -> {
+                            if step.Step == 3 && cp == nil {
+                                cp = step.Generator.Checkpoint()
+                            } else if step.Step == 4 && denied < 0 {
+                                denied = step.Token
+                            } else if step.Step == 9 && !rolledBack {
+                                rolledBack = true
+                                step.Generator.Mask = TokenMask.DenyTokens(denied)
+                                return StepAction.RollbackTo(cp!!)
+                            } else {
+                                step.Generator.Mask = nil
+                            }
+                            StepAction.Continue
+                        }
+                    )
+                )
+            }
+            Report("without drafts", runs[0])
+            Report("with drafts", runs[1])
+            output.WriteLine(runs[1].Text)
+            Assert.Equal(1, runs[0].Rollbacks)
+            Assert.Equal(runs[0].Tokens, runs[1].Tokens)
+            Assert.Equal(runs[0].Text, runs[1].Text)
+            Assert.True(runs[1].DraftRounds > 0)
+        }
+    }
+
+    // A full state carries the MTP head's cache and input, so drafting goes on after a restore; a partial state
+    // keeps the head's input, and the head's cache stays in the session like the attention KV.
+    @Fact
+    public func Mtp_DraftsAfterRestoringAState() {
+        guard let path = LlamaSpeculativeDecodingIntegrationTests.ModelPath("CIDER_TEST_HYBRID_MODEL") else {
+            return
+        }
+        using let s = LlamaSession(
+            path,
+            nGpuLayers: 0,
+            nCtx: 2048U,
+            nBatch: 256U,
+            nThreads: 4,
+            context: LlamaContextOptions.Mtp(3)
+        )
+        let prompt = s.Tokenize(LlamaSpeculativeDecodingIntegrationTests.PromptText, true, false)
+        for part in[]SequenceStatePart{SequenceStatePart.Full, SequenceStatePart.PartialOnly} {
+            s.Clear()
+            s.Evaluate(prompt[.. (prompt.Length - 1)])
+            let state = s.CaptureState(part)
+            let runs = List[GenerationResult]()
+            for i in 0 ... 2 {
+                s.RestoreState(state)
+                using let sampler = s.CreateSampler(SamplingOptions.Greedy())
+                let opts = GenerationOptions()
+                opts.MaxTokens = 32
+                opts.StopAtEndOfGeneration = false
+                opts.Speculative = SpeculativeOptions(s.MtpDraftSource!!, 3)
+                runs.Add(TokenGenerator(s, sampler).Run([]int32{prompt[prompt.Length - 1]}, opts))
+            }
+            Report("$part restore", runs[1])
+            Assert.Equal(runs[0].Tokens, runs[1].Tokens)
+            Assert.Equal(runs[0].DraftedTokens, runs[1].DraftedTokens)
+            Assert.Equal(runs[0].AcceptedDraftTokens, runs[1].AcceptedDraftTokens)
+            Assert.True(runs[1].AcceptedDraftTokens > 0, "no draft accepted after a $part restore")
+        }
+        // A full state carries the head's cache.
+        s.Clear()
+        s.Evaluate(prompt)
+        Assert.True(s.CaptureState().SizeBytes > s.CaptureState(SequenceStatePart.PartialOnly).SizeBytes)
+    }
+
+    // A separate draft model (here a second session on the same model, so nearly every draft is accepted).
+    @Fact
+    public func DraftModel_GreedyOutputMatchesGenerationWithoutDrafts() {
+        guard let path = LlamaSpeculativeDecodingIntegrationTests.ModelPath("CIDER_TEST_MODEL") else {
+            return
+        }
+        using let s = LlamaSession(
+            path,
+            nGpuLayers: 0,
+            nCtx: 1024U,
+            nBatch: 128U,
+            nThreads: 4,
+            context: LlamaSpeculativeDecodingIntegrationTests.DraftOptions(4)
+        )
+        if !s.SupportsTruncation {
+            return
+        }
+        using let draftSession = LlamaSession(path, nGpuLayers: 0, nCtx: 1024U, nBatch: 128U, nThreads: 4)
+        let draft = LlamaDraftModel(draftSession)
+        let prompt = s.Tokenize("The quick brown fox jumps over the lazy dog. The quick brown fox", true, false)
+        let reference = LlamaSpeculativeDecodingIntegrationTests.Greedy(s, prompt, 48, nil)
+        let drafted = LlamaSpeculativeDecodingIntegrationTests.Greedy(s, prompt, 48, SpeculativeOptions(draft, 4))
+        Report("draft model", drafted)
+        AssertSameUpToANearTie(s, prompt, reference.Tokens, drafted.Tokens)
+        Assert.True(drafted.DraftAcceptance > 0.5, "acceptance ${drafted.DraftAcceptance}")
+        // The draft session follows the sequence across runs (it truncates to the common prefix).
+        let again = LlamaSpeculativeDecodingIntegrationTests.Greedy(s, prompt, 48, SpeculativeOptions(draft, 4))
+        Assert.Equal(drafted.Tokens, again.Tokens)
+    }
+}

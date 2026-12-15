@@ -18,6 +18,9 @@ public class SequenceState {
     public let Part SequenceStatePart
     internal let Owner object?
     internal let PrefixId int64
+    // The MTP head's input state at Position and, for a full state, its cache (speculative sessions only).
+    internal var DraftPending[]float32 = []float32{}
+    internal var DraftCache[]uint8 = []uint8{}
 
     public init(position int32, data[]uint8) {
         Position = position
@@ -35,7 +38,8 @@ public class SequenceState {
         PrefixId = prefixId
     }
 
-    public prop SizeBytes int64 -> int64(Data.Length)
+    public prop SizeBytes int64 ->
+    int64(Data.Length) + int64(DraftCache.Length) + 4L * int64(DraftPending.Length)
 }
 
 // What a token generator needs from a model: evaluate tokens, expose the next-token logits, rewind
@@ -68,7 +72,7 @@ public interface IDecodingEngine {
 // Unlike LlamaCppBackend (single-pass scoring), a session keeps its KV cache between calls and
 // supports rewinding it, either by truncation (llama_memory_seq_rm, pure-attention models) or by a
 // host copy of the sequence state (llama_state_seq_get/set_data, any model).
-public class LlamaSession : IDecodingEngine, IDisposable {
+public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
     private let syncRoot object = Object()
     private let modelPath string
     private let gpuLayers int32
@@ -85,6 +89,14 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     private let slidingWindow int32
     private let contextSettings LlamaContextSettings
     private let logits[]float32
+    private let maxDraft int32
+    private var mtp LlamaMtpDrafter? = nil
+    private let mtpSource LlamaMtpDraftSource?
+    private let verifyRows List[[]float32] = List[[]float32]()
+    private let verifyCopied List[bool] = List[bool]()
+    // Rows of logits the last verification batch left in the context (0 once they are no longer valid).
+    private var verifyCount int32 = 0
+    private var lastBatchStart int32 = -1
     private let lineageOwner object = Object()
     private let prefixIds List[int64] = List[int64]{0L}
     private var nextPrefixId int64 = 0L
@@ -168,6 +180,7 @@ public class LlamaSession : IDecodingEngine, IDisposable {
         }
 
         var loaded LlamaLoadedModel
+        var targetParams LlamaContextParams
         try {
             LlamaCppInterop.EnsureBackendInitialized(
                 isExplicit,
@@ -197,7 +210,8 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             cParams.n_threads = resolvedThreads
             cParams.n_threads_batch = resolvedThreadsBatch
             cParams = contextOptions.ApplyTo(cParams)
-            loaded = LlamaLoadedModel.Load(validPath, options, cParams)
+            targetParams = cParams
+            loaded = LlamaLoadedModel.Load(validPath, options, cParams, contextOptions.MtpDraft)
         } catch (Exception) {
             scopeReg?.Dispose()
             rethrow
@@ -238,8 +252,17 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             )
             logits = [nVocab]float32
             batch = LlamaCppInterop.llama_batch_init(batchSize, 0, 1)
+            maxDraft = LlamaSession.ResolveMaxDraft(contextOptions.MaxDraftTokens, createdCtx, recurrent, batchSize)
+            mtpSource = if contextOptions.MtpDraft {
+                mtp = LlamaSession.CreateMtpDrafter(loadedModel, createdCtx, targetParams, placement, maxDraft, nVocab)
+                LlamaMtpDraftSource(this)
+            } else {
+                nil
+            }
             logRegistration = scopeReg
         } catch (Exception) {
+            mtp?.Dispose()
+            mtp = nil
             if createdCtx != IntPtr.Zero {
                 LlamaCppInterop.llama_free(createdCtx)
             }
@@ -283,6 +306,66 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     }
 
     shared {
+        // The longest draft the context can verify and roll back: a hybrid or recurrent model keeps that many
+        // recurrent-state snapshots (n_rs_seq), and a verification is one batch.
+        private func ResolveMaxDraft(requested int32, ctx nint, recurrent bool, batchSize int32) int32 {
+            if requested <= 0 {
+                return 0
+            }
+            var n = Math.Min(requested, batchSize - 1)
+            if recurrent {
+                n = Math.Min(n, int32(LlamaCppInterop.llama_n_rs_seq(ctx)))
+            }
+            return Math.Max(0, n)
+        }
+
+        // The MTP context: the same model, LLAMA_CONTEXT_TYPE_MTP, paired with the target (ctx_other).
+        private func CreateMtpDrafter(
+            model nint,
+            target nint,
+            targetParams LlamaContextParams,
+            placement LlamaPlacement,
+            maxDraft int32,
+            nVocab int32
+        ) LlamaMtpDrafter {
+            if LlamaCppInterop.llama_model_n_layer_nextn(model) <= 0 {
+                throw InvalidOperationException(
+                    "The model has no MTP (NextN) head, so it cannot draft for itself; set MtpDraft = false or use a LlamaDraftModel"
+                )
+            }
+            if maxDraft <= 0 {
+                throw InvalidOperationException("The context cannot roll back drafts (n_rs_seq is 0)")
+            }
+            var d = targetParams
+            d.ctx_type = LlamaCppInterop.LLAMA_CONTEXT_TYPE_MTP
+            d.ctx_other = target
+            d.n_rs_seq = 0U
+            d.n_ctx = LlamaCppInterop.llama_n_ctx(target)
+            if !placement.LlamaChoosesDevices && !placement.UsesGpu {
+                d.offload_kqv = uint8(0)
+                d.op_offload = uint8(0)
+            }
+            let ctx = LlamaCppInterop.llama_init_from_model(model, d)
+            if ctx == IntPtr.Zero {
+                throw InvalidOperationException(
+                    "llama_init_from_model failed for the MTP draft context (${LlamaContextOptions.Describe(d)})"
+                )
+            }
+            try {
+                if LlamaCppInterop.llama_get_memory(ctx) == LlamaCppInterop.llama_get_memory(target) {
+                    // An MTP context that shares the target's cache (as Gemma 4 assistants do) needs no catch-up
+                    // and must not trim it; the drafter only handles a cache of its own.
+                    throw InvalidOperationException(
+                        "The MTP draft context shares the target's KV cache, which Cider does not support"
+                    )
+                }
+                return LlamaMtpDrafter(ctx, target, model, maxDraft, nVocab)
+            } catch (Exception) {
+                LlamaCppInterop.llama_free(ctx)
+                rethrow
+            }
+        }
+
         private func ReadSlidingWindow(model nint) int32 {
             try {
                 return Math.Max(0, LlamaCppInterop.llama_model_n_swa(model))
@@ -410,6 +493,13 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     // KV cache types, flash attention and SWA cache size this session's context was created with.
     public prop ContextSettings LlamaContextSettings -> contextSettings
 
+    // Longest draft this session can verify (ISpeculativeTarget); 0 unless LlamaContextOptions.MaxDraftTokens
+    // prepared it for speculative decoding.
+    public prop MaxDraftTokens int32 -> maxDraft
+
+    // Drafts with the model's own MTP head (LlamaContextOptions.MtpDraft); nil when it was not loaded.
+    public prop MtpDraftSource ISpeculativeDraftSource? -> mtpSource
+
     // Makes restores bit-exact on models with sliding-window attention (see ADR-0027). libllama saves only
     // the cells inside the window for an SWA cache and places them again from the start of the cache on a
     // restore, so a restored sequence has the same KV contents but a different cell layout than the live one
@@ -433,15 +523,22 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     public func GetPosition() int32 -> position
 
     public func GetLogits()[]float32 {
-        if !logitsValid {
-            throw InvalidOperationException(
-                "No logits: evaluate at least one token after creating or rewinding the session"
-            )
+        lock syncRoot {
+            if !logitsValid && verifyCount > 0 && position > lastBatchStart {
+                // After a verification: the logits after the last token kept, copied when asked for.
+                Array.Copy(GetVerificationLogits(position - 1 - lastBatchStart), logits, nVocab)
+                logitsValid = true
+            }
+            if !logitsValid {
+                throw InvalidOperationException(
+                    "No logits: evaluate at least one token after creating or rewinding the session"
+                )
+            }
+            return logits
         }
-        return logits
     }
 
-    public prop HasLogits bool -> logitsValid
+    public prop HasLogits bool -> logitsValid || (verifyCount > 0 && position > lastBatchStart)
 
     public func Tokenize(text string, addSpecial bool = false, parseSpecial bool = true)[]int32 ->
     vocabulary.Tokenize(text, addSpecial, parseSpecial)
@@ -494,8 +591,11 @@ public class LlamaSession : IDecodingEngine, IDisposable {
                     ClearSequenceAfterFailure()
                     throw InvalidOperationException("llama_decode failed with code $status at pos $failedPosition")
                 }
+                mtp?.CatchUp(tokens, offset, chunkLen, position + offset)
                 offset = offset + chunkLen
             }
+            lastBatchStart = -1
+            verifyCount = 0
             position = position + total
             AppendPrefixIds(total)
             let ptr = LlamaCppInterop.llama_get_logits_ith(ctxPtr, -1)
@@ -527,6 +627,8 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             position = newPosition
             prefixIds.RemoveRange(newPosition + 1, prefixIds.Count - newPosition - 1)
             logitsValid = false
+            verifyCount = 0
+            mtp?.Trim(newPosition)
             return true
         }
     }
@@ -573,7 +675,14 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             } else {
                 nil
             }
-            return SequenceState(position, data, part, owner, prefixIds[position])
+            let state = SequenceState(position, data, part, owner, prefixIds[position])
+            if let drafter = mtp {
+                state.DraftPending = drafter.CapturePending()
+                if part == SequenceStatePart.Full {
+                    state.DraftCache = drafter.CaptureCache()
+                }
+            }
+            return state
         }
     }
 
@@ -598,10 +707,13 @@ public class LlamaSession : IDecodingEngine, IDisposable {
                 ResetPrefixIds()
             }
             logitsValid = false
+            lastBatchStart = -1
+            verifyCount = 0
             if state.Data.Length == 0 {
                 if partial {
                     throw InvalidOperationException("Partial state is empty")
                 }
+                mtp?.Clear()
                 return
             }
             let handle = GCHandle.Alloc(state.Data, GCHandleType.Pinned)
@@ -634,9 +746,139 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             position = state.Position
             if partial {
                 prefixIds.RemoveRange(position + 1, prefixIds.Count - position - 1)
+                mtp?.RestorePending(position, state.DraftPending)
             } else {
                 AppendPrefixIds(position)
+                mtp?.RestoreCache(position, state.DraftCache, state.DraftPending)
             }
+        }
+    }
+
+    // ISpeculativeTarget: evaluates the pending token and a draft in one batch, with the logits after each.
+    // Rows are copied to the host only when GetVerificationLogits asks for them.
+    public func EvaluateForVerification(tokens[]int32) {
+        lock syncRoot {
+            EnsureNotDisposed()
+            let n = tokens.Length
+            if n == 0 || n > maxDraft + 1 {
+                throw ArgumentOutOfRangeException(
+                    "tokens",
+                    "A verification evaluates 1 to ${maxDraft + 1} tokens (MaxDraftTokens + 1)"
+                )
+            }
+            if position + n > nCtx {
+                throw InvalidOperationException("Context overflow: ${position + n} tokens exceed n_ctx=$nCtx")
+            }
+            batch.n_tokens = n
+            for i in 0 ... n {
+                Marshal.WriteInt32(batch.token, i * 4, tokens[i])
+                Marshal.WriteInt32(batch.pos, i * 4, position + i)
+                Marshal.WriteInt32(batch.n_seq_id, i * 4, 1)
+                Marshal.WriteInt32(Marshal.ReadIntPtr(batch.seq_id, i * IntPtr.Size), 0, 0)
+                Marshal.WriteByte(batch.logits, i, uint8(1))
+            }
+            let status = LlamaCppInterop.llama_decode(ctxPtr, batch)
+            if status != 0 {
+                let failedPosition = position
+                ClearSequenceAfterFailure()
+                throw InvalidOperationException("llama_decode failed with code $status at pos $failedPosition")
+            }
+            mtp?.CatchUp(tokens, 0, n, position)
+            while verifyRows.Count < n {
+                verifyRows.Add([nVocab]float32)
+                verifyCopied.Add(false)
+            }
+            for i in 0 ... n {
+                verifyCopied[i] = false
+            }
+            verifyCount = n
+            // GetLogits() is the last row; it is copied when asked for (EnsureLogits).
+            logitsValid = false
+            lastBatchStart = position
+            position = position + n
+            AppendPrefixIds(n)
+        }
+    }
+
+    public func GetVerificationLogits(row int32)[]float32 {
+        lock syncRoot {
+            EnsureNotDisposed()
+            if row < 0 || row >= verifyCount {
+                throw ArgumentOutOfRangeException(
+                    "row",
+                    "No verification row $row (the last verification left $verifyCount)"
+                )
+            }
+            if !verifyCopied[row] {
+                let ptr = LlamaCppInterop.llama_get_logits_ith(ctxPtr, row)
+                if ptr == IntPtr.Zero {
+                    throw InvalidOperationException("llama_get_logits_ith returned null")
+                }
+                Marshal.Copy(ptr, verifyRows[row], 0, nVocab)
+                verifyCopied[row] = true
+            }
+            return verifyRows[row]
+        }
+    }
+
+    // ISpeculativeTarget: drops the rejected end of the last verification, positions [newPosition, end).
+    // Unlike TruncateTo, this works on hybrid and recurrent models (within MaxDraftTokens positions).
+    public func TrimVerified(newPosition int32) {
+        lock syncRoot {
+            EnsureNotDisposed()
+            if newPosition == position {
+                return
+            }
+            if lastBatchStart < 0 || newPosition < lastBatchStart || newPosition > position {
+                throw ArgumentOutOfRangeException(
+                    "newPosition",
+                    "must lie inside the last verification batch [$lastBatchStart, $position]"
+                )
+            }
+            if LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, newPosition, -1) == uint8(0) {
+                ClearSequenceAfterFailure()
+                throw InvalidOperationException(
+                    "llama_memory_seq_rm could not drop the rejected draft (position $newPosition)"
+                )
+            }
+            position = newPosition
+            prefixIds.RemoveRange(newPosition + 1, prefixIds.Count - newPosition - 1)
+            logitsValid = false
+            // The rows of the tokens kept stay readable (GetLogits is the last of them).
+            verifyCount = newPosition - lastBatchStart
+            mtp?.Trim(newPosition)
+        }
+    }
+
+    // ISpeculativeTarget: the MTP head's input state at the current position, for a truncation checkpoint.
+    public func CaptureDraftState() object? {
+        lock syncRoot {
+            EnsureNotDisposed()
+            return mtp?.CapturePending()
+        }
+    }
+
+    public func RestoreDraftState(state object?) {
+        lock syncRoot {
+            EnsureNotDisposed()
+            if let drafter = mtp {
+                if let h = state as []float32 {
+                    drafter.RestorePending(position, h)
+                } else {
+                    drafter.RestorePending(position, []float32{})
+                }
+            }
+        }
+    }
+
+    internal func DraftWithMtp(pendingToken int32, maxTokens int32, minProbability float32)[]int32 {
+        lock syncRoot {
+            EnsureNotDisposed()
+            guard let drafter = mtp else {
+                return []int32{}
+            }
+            let n = Math.Min(Math.Min(maxTokens, maxDraft), nCtx - position - 1)
+            return drafter.Draft(pendingToken, position, n, minProbability)
         }
     }
 
@@ -647,7 +889,10 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             LlamaCppInterop.llama_memory_clear(memPtr, false)
             position = 0
             logitsValid = false
+            lastBatchStart = -1
+            verifyCount = 0
             ResetPrefixIds()
+            mtp?.Clear()
         }
     }
 
@@ -720,7 +965,10 @@ public class LlamaSession : IDecodingEngine, IDisposable {
         LlamaCppInterop.llama_memory_clear(memPtr, false)
         position = 0
         logitsValid = false
+        lastBatchStart = -1
+        verifyCount = 0
         ResetPrefixIds()
+        mtp?.Clear()
     }
 
     private func EnsureNotDisposed() {
@@ -741,6 +989,9 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             }
             disposed = true
             LlamaCppInterop.llama_batch_free(batch)
+            // The MTP context refers to the target context (ctx_other), so it goes first.
+            mtp?.Dispose()
+            mtp = nil
             if ctxPtr != IntPtr.Zero {
                 LlamaCppInterop.llama_free(ctxPtr)
                 ctxPtr = IntPtr.Zero

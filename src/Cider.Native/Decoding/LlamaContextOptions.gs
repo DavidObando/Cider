@@ -33,11 +33,18 @@ public enum LlamaFlashAttention {
 // truncation is refused once the window it needs is gone (TruncateTo returns false), SupportsTruncation is
 // false, and TokenGenerator rolls back with partial state copies instead, which hold the window. It has no
 // effect on models without sliding-window attention.
+//
+// Speculative decoding (ADR-0029): MaxDraftTokens > 0 prepares the session to verify drafts of up to that many
+// tokens. On a hybrid or recurrent model, the context then keeps that many recurrent-state snapshots
+// (n_rs_seq), so a rejected draft can be rolled back. MtpDraft also loads the model's MTP (NextN) head and
+// creates its draft context, so LlamaSession.MtpDraftSource can propose the drafts (llama.cpp's draft-mtp).
 public class LlamaContextOptions {
     public var CacheTypeK LlamaCacheType = LlamaCacheType.F16
     public var CacheTypeV LlamaCacheType = LlamaCacheType.F16
     public var FlashAttention LlamaFlashAttention = LlamaFlashAttention.Auto
     public var SwaFull bool = true
+    public var MaxDraftTokens int32 = 0
+    public var MtpDraft bool = false
 
     public func Clone() LlamaContextOptions {
         let copy = LlamaContextOptions()
@@ -45,6 +52,8 @@ public class LlamaContextOptions {
         copy.CacheTypeV = CacheTypeV
         copy.FlashAttention = FlashAttention
         copy.SwaFull = SwaFull
+        copy.MaxDraftTokens = MaxDraftTokens
+        copy.MtpDraft = MtpDraft
         return copy
     }
 
@@ -56,6 +65,16 @@ public class LlamaContextOptions {
             FlashAttention != LlamaFlashAttention.Enabled &&
             FlashAttention != LlamaFlashAttention.Disabled {
             throw ArgumentException("Unknown FlashAttention value $FlashAttention.", "FlashAttention")
+        }
+        if MaxDraftTokens < 0 || MaxDraftTokens > LlamaContextOptions.MaxDraftLimit {
+            throw ArgumentOutOfRangeException(
+                "MaxDraftTokens",
+                MaxDraftTokens,
+                "MaxDraftTokens must be in [0, ${LlamaContextOptions.MaxDraftLimit}]"
+            )
+        }
+        if MtpDraft && MaxDraftTokens == 0 {
+            throw ArgumentException("MtpDraft needs MaxDraftTokens > 0.", "MtpDraft")
         }
         if LlamaContextOptions.IsQuantized(CacheTypeV) && FlashAttention == LlamaFlashAttention.Disabled {
             throw ArgumentException(
@@ -76,10 +95,23 @@ public class LlamaContextOptions {
         } else {
             uint8(0)
         }
+        result.n_rs_seq = uint32(MaxDraftTokens)
         return result
     }
 
     shared {
+        // Longest draft a session can be prepared for.
+        public let MaxDraftLimit int32 = 16
+
+        // MTP drafting with drafts of up to maxDraftTokens (llama-server's --spec-type draft-mtp
+        // --spec-draft-n-max N).
+        public func Mtp(maxDraftTokens int32 = 4) LlamaContextOptions {
+            let o = LlamaContextOptions()
+            o.MaxDraftTokens = maxDraftTokens
+            o.MtpDraft = true
+            return o
+        }
+
         // K and V of the same type, flash attention on (llama-server's --cache-type-k/-v T --flash-attn on).
         public func Quantized(type LlamaCacheType) LlamaContextOptions {
             let o = LlamaContextOptions()
@@ -136,7 +168,17 @@ public class LlamaContextOptions {
             } else {
                 "window-sized"
             }
-            return "n_ctx ${p.n_ctx}, n_batch ${p.n_batch}, K $k, V $v, flash attention $fa, SWA cache $swa"
+            let drafts = if p.n_rs_seq > 0U {
+                ", ${p.n_rs_seq} recurrent snapshots for drafts"
+            } else {
+                ""
+            }
+            let kind = if p.ctx_type == LlamaCppInterop.LLAMA_CONTEXT_TYPE_MTP {
+                ", MTP draft context"
+            } else {
+                ""
+            }
+            return "n_ctx ${p.n_ctx}, n_batch ${p.n_batch}, K $k, V $v, flash attention $fa, SWA cache $swa$drafts$kind"
         }
 
         internal func ToCacheType(code int32) LlamaCacheType -> LlamaCacheType(code)

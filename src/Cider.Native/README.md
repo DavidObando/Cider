@@ -136,6 +136,50 @@ Dispose a checkpoint as soon as it is no longer needed: this releases its copied
 `StateBytes` to zero, and makes further rollback to it invalid. Remaining checkpoints are disposed
 at the end of `Run`.
 
+### Speculative decoding
+
+`TokenGenerator` can verify draft tokens with the target model (ADR-0029). The session must be prepared
+for drafts when it is created, and the run names the draft source:
+
+```gsharp
+// Models with an MTP head (Qwen3.5, Qwen3.6 and others): the model drafts for itself.
+using let session = LlamaSession(path, nGpuLayers: -1, context: LlamaContextOptions.Mtp(3))
+let opts = GenerationOptions()
+opts.Speculative = SpeculativeOptions(session.MtpDraftSource!!, 3)
+let result = TokenGenerator(session, sampler).Run(prompt, opts, onStep)
+Console.WriteLine("drafted ${result.DraftedTokens}, accepted ${result.AcceptedDraftTokens} in ${result.DraftRounds} rounds")
+
+// Or a smaller model with the same vocabulary (pure attention, so it can mirror the sequence).
+let ctx = LlamaContextOptions()
+ctx.MaxDraftTokens = 4
+using let target = LlamaSession(path, nGpuLayers: -1, context: ctx)
+using let small = LlamaSession(draftPath, nGpuLayers: -1)
+opts.Speculative = SpeculativeOptions(LlamaDraftModel(small), 4)
+```
+
+- Each step evaluates the pending token and up to `MaxDraftTokens` drafts in one batch, then samples from
+  the logits after each, in order, through the run's sampler, grammar and `Mask`. Every sampled token goes
+  to the callback as usual. A draft token is kept while it equals the sampled token; the rest of the
+  draft is dropped (`TrimVerified`). The tokens generated are the ones the target alone would sample, with
+  any sampler, except where batched and single-token logits differ in their last bits. The CPU's quantized
+  kernels and the GPU kernels differ by batch size, so a greedy run can part from a run without drafts at
+  a near tie (for example a logit margin of 0.01-0.2).
+- `LlamaContextOptions.MaxDraftTokens` (at most 16) makes a hybrid or recurrent model keep that many
+  recurrent-state snapshots (`n_rs_seq`), so a rejected draft rolls back without a state copy.
+  `MtpDraft` also loads the MTP layers (`load_mtp`) and creates the head's own context; creating the
+  session fails on a model without an MTP head. The head drafts greedily, on the backend when it can
+  (`llama_set_sampler`), so a draft step reads back one token. `LlamaSession.MaxDraftTokens` reports the
+  draft length the context can verify.
+- Checkpoints, rollbacks, `Stop` and the end of the run first drop the unverified rest of a draft, so
+  `Checkpoint()` and the session's position look as they would without drafts. A full `CaptureState()`
+  also carries the MTP head's cache, and a partial one its input, so drafting goes on after a restore. A
+  full state captured without MTP turns MTP drafting off until `Clear()`.
+- `GenerationResult.DraftRounds`, `DraftedTokens`, `AcceptedDraftTokens`, `DraftAcceptance` and `DraftMs`
+  report the drafting. `dotnet run --project bench/Cider.Bench -c Release -- --speculative <model.gguf>
+  [--draft-max 4] [--draft-model <gguf>] --gpu-layers -1` compares decode rates with and without drafts.
+- Drafting pays off when drafts are accepted often and the target is large. On a 0.8B model at 25%
+  acceptance it is slower than plain decoding, in llama-server as well.
+
 ## GPU backends
 
 `Cider.Native.Runtime.<rid>` bundles the official llama.cpp `b12977` (v1.1.1) release libraries. llama.cpp loads each

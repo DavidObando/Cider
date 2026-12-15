@@ -63,6 +63,10 @@ public class GenerationOptions {
     // Stop after an end-of-generation token (the token is kept in Tokens but renders no text).
     public var StopAtEndOfGeneration bool = true
     public var Strategy SnapshotStrategy = SnapshotStrategy.Auto
+    // Speculative decoding (ADR-0029): drafts are verified by the engine, which must be an ISpeculativeTarget
+    // prepared for drafts (LlamaContextOptions.MaxDraftTokens > 0). The tokens generated are the ones the
+    // engine alone would sample, except where batched and single-token logits differ in the last bits.
+    public var Speculative SpeculativeOptions? = nil
 }
 
 // One sampled token, passed to the step callback after the token is accepted by the sampler and
@@ -99,6 +103,8 @@ public class GenerationCheckpoint : IDisposable {
     internal var State SequenceState?
     internal let RunId int64
     internal var Invalidated bool = false
+    // The draft source's state at KvPosition, for a truncation checkpoint of a speculative run.
+    internal var DraftState object? = nil
 
     internal init(
         kvPosition int32,
@@ -162,6 +168,19 @@ public class GenerationResult {
     public var RollbackMs float64 = 0.0
     public var CheckpointMs float64 = 0.0
     public var TotalMs float64 = 0.0
+    // Speculative decoding: verification batches, the draft tokens proposed for them, and how many of those
+    // the sampler accepted. Each verification also yields one token that was not drafted.
+    public var DraftRounds int32 = 0
+    public var DraftedTokens int32 = 0
+    public var AcceptedDraftTokens int32 = 0
+    public var DraftMs float64 = 0.0
+
+    // Share of drafted tokens that were accepted (0 when nothing was drafted).
+    public prop DraftAcceptance float64 -> if DraftedTokens > 0 {
+        float64(AcceptedDraftTokens) / float64(DraftedTokens)
+    } else {
+        0.0
+    }
 }
 
 // Streaming token generation over an IDecodingEngine and an ITokenSampler.
@@ -190,6 +209,15 @@ public class TokenGenerator {
     private var running bool = false
     private var checkpointTicks int64 = 0L
     private var basePosition int32 = 0
+    // The speculative step in progress: the target evaluated pending token t at specBase and the draft after
+    // it; verification row i gives the token at specBase + 1 + i. specIndex is the row of the token emitted
+    // last. Tokens emitted from it are pending as usual, but the target already holds the draft after them
+    // until SettleSpeculation trims it.
+    private var specTarget ISpeculativeTarget? = nil
+    private var specActive bool = false
+    private var specBase int32 = 0
+    private var specIndex int32 = 0
+    private var specDraft[]int32 = []int32{}
 
     public init(engine IDecodingEngine, sampler ITokenSampler) {
         this.engine = engine
@@ -224,6 +252,26 @@ public class TokenGenerator {
             opts.MaxTokens * 8
         }
         strategy = ResolveStrategy(opts.Strategy)
+        let spec = opts.Speculative
+        let draftSource = spec?.Source
+        var draftLimit = 0
+        specTarget = nil
+        if let source = draftSource {
+            guard let target = engine as ISpeculativeTarget else {
+                throw InvalidOperationException(
+                    "Speculative decoding needs an engine that implements ISpeculativeTarget"
+                )
+            }
+            if target.MaxDraftTokens <= 0 {
+                throw InvalidOperationException(
+                    "The engine is not prepared for speculative decoding (set LlamaContextOptions.MaxDraftTokens)"
+                )
+            }
+            draftLimit = Math.Min(spec?.MaxDraftTokens ?? 0, target.MaxDraftTokens)
+            specTarget = target
+        }
+        let minDraft = Math.Max(1, spec?.MinDraftTokens ?? 0)
+        specActive = false
         running = true
         runId = runId + 1L
         outputTokens.Clear()
@@ -241,6 +289,10 @@ public class TokenGenerator {
         var sampleTicks = 0L
         var callbackTicks = 0L
         var rollbackTicks = 0L
+        var draftTicks = 0L
+        var draftRounds = 0
+        var drafted = 0
+        var acceptedDrafts = 0
         var steps = 0
         var rollbacks = 0
         var stop = StopReason.MaxTokens
@@ -259,17 +311,70 @@ public class TokenGenerator {
                     stop = StopReason.StepLimit
                     break
                 }
-                if pending.Count > 0 {
-                    let t0 = Stopwatch.GetTimestamp()
-                    let batch = pending.ToArray()
-                    engine.Evaluate(batch)
-                    sequenceTokens.AddRange(batch)
-                    pending.Clear()
-                    evalTicks = evalTicks + (Stopwatch.GetTimestamp() - t0)
+                // A draft accepted by the last step: the target already evaluated it.
+                if specActive {
+                    specIndex = specIndex + 1
+                } else if pending.Count > 0 {
+                    var verified = false
+                    if pending.Count == 1 && draftLimit > 0 {
+                        // Room for the drafts and the token after them.
+                        let room = Math.Min(
+                            Math.Min(draftLimit, opts.MaxTokens - outputTokens.Count - 1),
+                            maxSteps - steps - 1
+                        )
+                        if room >= minDraft {
+                            let td = Stopwatch.GetTimestamp()
+                            sequenceTokens.Add(pending[0])
+                            let draft = draftSource!!.Draft(sequenceTokens, room)
+                            sequenceTokens.RemoveAt(sequenceTokens.Count - 1)
+                            draftTicks = draftTicks + (Stopwatch.GetTimestamp() - td)
+                            // A draft model with a larger vocabulary cannot propose tokens the target lacks.
+                            var usable = Math.Min(draft.Length, room)
+                            let vocab = engine.GetVocabSize()
+                            for k in 0 ... usable {
+                                if draft[k] < 0 || draft[k] >= vocab {
+                                    usable = k
+                                    break
+                                }
+                            }
+                            if usable >= minDraft {
+                                let n = usable
+                                let batch = [n + 1]int32
+                                batch[0] = pending[0]
+                                Array.Copy(draft, 0, batch, 1, n)
+                                let t0 = Stopwatch.GetTimestamp()
+                                specBase = engine.GetPosition()
+                                specTarget!!.EvaluateForVerification(batch)
+                                specDraft = [n]int32
+                                Array.Copy(draft, specDraft, n)
+                                specIndex = 0
+                                specActive = true
+                                sequenceTokens.Add(pending[0])
+                                pending.Clear()
+                                evalTicks = evalTicks + (Stopwatch.GetTimestamp() - t0)
+                                draftRounds = draftRounds + 1
+                                drafted = drafted + n
+                                verified = true
+                            }
+                        }
+                    }
+                    if !verified {
+                        let t0 = Stopwatch.GetTimestamp()
+                        let batch = pending.ToArray()
+                        engine.Evaluate(batch)
+                        sequenceTokens.AddRange(batch)
+                        pending.Clear()
+                        evalTicks = evalTicks + (Stopwatch.GetTimestamp() - t0)
+                    }
                 }
 
                 let t1 = Stopwatch.GetTimestamp()
-                let token = sampler.Sample(engine.GetLogits(), Mask)
+                let stepLogits = if specActive {
+                    specTarget!!.GetVerificationLogits(specIndex)
+                } else {
+                    engine.GetLogits()
+                }
+                let token = sampler.Sample(stepLogits, Mask)
                 if token >= 0 {
                     sampler.Accept(token)
                 }
@@ -293,6 +398,26 @@ public class TokenGenerator {
                     callbackTicks = callbackTicks + (Stopwatch.GetTimestamp() - t2)
                 }
 
+                // Keep the verified draft going while the sampler agrees with it; otherwise drop the rest.
+                if specActive {
+                    let keep = specIndex < specDraft.Length &&
+                        token == specDraft[specIndex] &&
+                        action.Kind == StepActionKind.Continue &&
+                        !(eog && opts.StopAtEndOfGeneration) &&
+                        outputTokens.Count < opts.MaxTokens &&
+                        steps < maxSteps
+                    if keep {
+                        acceptedDrafts = acceptedDrafts + 1
+                        sequenceTokens.Add(token)
+                        pending.Clear()
+                    } else {
+                        if specIndex < specDraft.Length && token == specDraft[specIndex] {
+                            acceptedDrafts = acceptedDrafts + 1
+                        }
+                        SettleSpeculation()
+                    }
+                }
+
                 if action.Kind == StepActionKind.Stop {
                     stop = StopReason.Callback
                     break
@@ -314,6 +439,18 @@ public class TokenGenerator {
                 }
             }
         } finally {
+            if specActive {
+                // An exception left a draft in the target: drop it, keeping the evaluated sequence.
+                specActive = false
+                try {
+                    let kept = specBase + specIndex + if pending.Count == 0 {
+                        1
+                    } else {
+                        0
+                    }
+                    specTarget?.TrimVerified(Math.Min(kept, engine.GetPosition()))
+                } catch (Exception) { }
+            }
             running = false
             for cp in checkpoints {
                 cp.Dispose()
@@ -334,6 +471,10 @@ public class TokenGenerator {
         result.CallbackMs = float64(callbackTicks) * msPerTick
         result.RollbackMs = float64(rollbackTicks) * msPerTick
         result.CheckpointMs = float64(checkpointTicks) * msPerTick
+        result.DraftMs = float64(draftTicks) * msPerTick
+        result.DraftRounds = draftRounds
+        result.DraftedTokens = drafted
+        result.AcceptedDraftTokens = acceptedDrafts
         result.TotalMs = total.Elapsed.TotalMilliseconds
         return result
     }
@@ -344,8 +485,10 @@ public class TokenGenerator {
             throw InvalidOperationException("Checkpoint() is only valid during Run")
         }
         let t0 = Stopwatch.GetTimestamp()
+        SettleSpeculation()
         // Keep at least one token pending so a restore re-creates the logits by evaluating it.
         var kvPos = engine.GetPosition()
+        let hadPending = pending.Count > 0
         var pend = pending.ToArray()
         if pend.Length == 0 {
             if sequenceTokens.Count == 0 {
@@ -376,6 +519,9 @@ public class TokenGenerator {
             state,
             runId
         )
+        if state == nil && hadPending {
+            cp.DraftState = specTarget?.CaptureDraftState()
+        }
         checkpoints.Add(cp)
         checkpointTicks = checkpointTicks + (Stopwatch.GetTimestamp() - t0)
         return cp
@@ -400,6 +546,8 @@ public class TokenGenerator {
             engine.RestoreState(state)
         } else if !engine.TruncateTo(cp.KvPosition) {
             throw InvalidOperationException("Engine cannot truncate its sequence; use SnapshotStrategy.StateCopy")
+        } else if let target = specTarget {
+            target.RestoreDraftState(cp.DraftState)
         }
         let keepSequence = cp.KvPosition - basePosition
         if keepSequence >= 0 && keepSequence < sequenceTokens.Count {
@@ -411,6 +559,16 @@ public class TokenGenerator {
         text.Length = cp.TextLength
         utf8.Restore(cp.Utf8)
         sampler.RestoreState(cp.SamplerState)
+    }
+
+    // Ends the speculative step: the target drops the draft after the token emitted last, which stays pending
+    // as in a step without drafts. Checkpoints and the end of a step call it.
+    private func SettleSpeculation() {
+        if !specActive {
+            return
+        }
+        specActive = false
+        specTarget!!.TrimVerified(specBase + 1 + specIndex)
     }
 
     private func HasEngineLogits() bool {

@@ -76,6 +76,14 @@ public struct LlamaContextParams {
     public var ctx_other nint
 }
 
+// Sequential C struct matching struct llama_embd in llama.h (24 bytes on 64-bit): rows of float embeddings.
+@StructLayout(LayoutKind.Sequential)
+public struct LlamaEmbd {
+    public var data nint
+    public var n_rows nuint
+    public var n_embd nuint
+}
+
 // Sequential C struct matching struct llama_batch in llama.h (1.1.1, 64-bit ARM64/x86_64, 56 bytes).
 @StructLayout(LayoutKind.Sequential)
 public struct LlamaBatch {
@@ -146,6 +154,8 @@ public shared class LlamaCppInterop {
     public const LLAMA_TOKEN_NULL int32 = -1
     public const LLAMA_PROCESS_TYPE_ENCODE int32 = 0
     public const LLAMA_PROCESS_TYPE_DECODE int32 = 1
+    public const LLAMA_CONTEXT_TYPE_DEFAULT int32 = 0
+    public const LLAMA_CONTEXT_TYPE_MTP int32 = 1
     public const LLAMA_STATE_SEQ_FLAGS_NONE uint32 = 0U
     public const LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY uint32 = 1U
     public const LLAMA_STATE_SEQ_FLAGS_ON_DEVICE uint32 = 2U
@@ -1402,6 +1412,38 @@ public shared class LlamaCppInterop {
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_process(ctx nint, processType int32, batch nint) int32;
+
+    // The "state" embedding of entry idx (for an MTP context: the target's hidden state); libllama copies it.
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_batch_ext_set_embd_state(batch nint, idx int32, embd LlamaEmbd) uint8;
+
+    // Whether the context outputs the hidden states the MTP head takes (h_nextn); masked: only for outputs.
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_set_embeddings_nextn(
+        ctx nint,
+        @MarshalAs(UnmanagedType.U1) value bool,
+        @MarshalAs(UnmanagedType.U1) masked bool
+    );
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_get_embeddings_nextn_ith(ctx nint, i int32) nint;
+
+    // Recurrent-state snapshots kept per sequence for rollback (llama_context_params.n_rs_seq).
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_n_rs_seq(ctx nint) uint32;
+
+    // Backend sampling [experimental in llama.h]: attaches a sampler chain that runs in the graph, so only the
+    // sampled token is read back (bool result as uint8). Pass smpl = 0 to detach.
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_set_sampler(ctx nint, seqId int32, smpl nint) uint8;
+
+    // Token sampled by the attached backend sampler for output i (-1 = last); LLAMA_TOKEN_NULL (-1) if none.
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_get_sampled_token_ith(ctx nint, i int32) int32;
+
+    // Number of trained MTP (NextN) heads in the model (0 when it has none).
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_model_n_layer_nextn(model nint) int32;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_get_logits_ith(ctx nint, i int32) nint;

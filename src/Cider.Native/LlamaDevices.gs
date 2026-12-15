@@ -894,11 +894,12 @@ public class LlamaLoadedModel {
             }
         }
 
-        private func TryLoadPool(path string, placement LlamaPlacement, contextParamsPerSlot[]LlamaContextParams)(
-            model nint,
-            contexts[]nint,
-            error string
-        ) {
+        private func TryLoadPool(
+            path string,
+            placement LlamaPlacement,
+            contextParamsPerSlot[]LlamaContextParams,
+            loadMtp bool = false
+        )(model nint, contexts[]nint, error string) {
             let slotCount = contextParamsPerSlot.Length
             if slotCount < 1 {
                 throw ArgumentOutOfRangeException(
@@ -909,6 +910,9 @@ public class LlamaLoadedModel {
             }
 
             var mParams = LlamaCppInterop.llama_model_default_params()
+            if loadMtp {
+                mParams.load_mtp = uint8(1)
+            }
             let n = placement.Devices.Length
             // NULL-terminated ggml_backend_dev_t list. An empty list (just the terminator) keeps the
             // model off every GPU; llama.cpp copies the list during the load.
@@ -969,14 +973,21 @@ public class LlamaLoadedModel {
             }
         }
 
-        public func Load(path string, options LlamaDeviceOptions?, contextParams LlamaContextParams) LlamaLoadedModel {
-            return LlamaLoadedModel.LoadPool(path, options, []LlamaContextParams{contextParams})
+        public func Load(
+            path string,
+            options LlamaDeviceOptions?,
+            contextParams LlamaContextParams,
+            loadMtp bool = false
+        ) LlamaLoadedModel {
+            return LlamaLoadedModel.LoadPool(path, options, []LlamaContextParams{contextParams}, loadMtp)
         }
 
+        // loadMtp: also load the model's MTP (NextN) layers (llama_model_params.load_mtp).
         public func LoadPool(
             path string,
             options LlamaDeviceOptions?,
-            contextParamsPerSlot[]LlamaContextParams
+            contextParamsPerSlot[]LlamaContextParams,
+            loadMtp bool = false
         ) LlamaLoadedModel {
             let isExplicit = options?.ExplicitConfiguration ?? false
             let instLogger = options?.Logger
@@ -988,7 +999,12 @@ public class LlamaLoadedModel {
             )
             try {
                 let placement = LlamaRuntime.Select(options)
-                let (model, contexts, error) = LlamaLoadedModel.TryLoadPool(path, placement, contextParamsPerSlot)
+                let (model, contexts, error) = LlamaLoadedModel.TryLoadPool(
+                    path,
+                    placement,
+                    contextParamsPerSlot,
+                    loadMtp
+                )
                 if model != IntPtr.Zero {
                     let (actualThreads, actualThreadsBatch) = LlamaCppInterop.ReadContextThreadCounts(
                         contexts[0],
@@ -1024,7 +1040,7 @@ public class LlamaLoadedModel {
                     []LlamaDeviceInfo{},
                     reason
                 )
-                let (model2, contexts2, error2) = LlamaLoadedModel.TryLoadPool(path, cpu, contextParamsPerSlot)
+                let (model2, contexts2, error2) = LlamaLoadedModel.TryLoadPool(path, cpu, contextParamsPerSlot, loadMtp)
                 if model2 == IntPtr.Zero {
                     LlamaLogDispatcher.EmitCiderDiagnostic(
                         CiderLogLevel.Error,
