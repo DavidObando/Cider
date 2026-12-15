@@ -83,6 +83,7 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     private let nCtx int32
     private let recurrent bool
     private let slidingWindow int32
+    private let contextSettings LlamaContextSettings
     private let logits[]float32
     private let lineageOwner object = Object()
     private let prefixIds List[int64] = List[int64]{0L}
@@ -102,8 +103,11 @@ public class LlamaSession : IDecodingEngine, IDisposable {
         device LlamaDeviceOptions? = nil,
         threadsBatch int32 = 0,
         explicitConfiguration bool = false,
-        logger ICiderLogger? = nil
+        logger ICiderLogger? = nil,
+        context LlamaContextOptions? = nil
     ) {
+        let contextOptions = context?.Clone() ?? LlamaContextOptions()
+        contextOptions.Validate()
         if nThreads < 0 {
             throw ArgumentOutOfRangeException("nThreads", nThreads, "nThreads must be >= 0")
         }
@@ -192,6 +196,7 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             )
             cParams.n_threads = resolvedThreads
             cParams.n_threads_batch = resolvedThreadsBatch
+            cParams = contextOptions.ApplyTo(cParams)
             loaded = LlamaLoadedModel.Load(validPath, options, cParams)
         } catch (Exception) {
             scopeReg?.Dispose()
@@ -217,6 +222,15 @@ public class LlamaSession : IDecodingEngine, IDisposable {
                 LlamaCppInterop.llama_model_is_recurrent(loadedModel) != uint8(0)
             slidingWindow = LlamaSession.ReadSlidingWindow(loadedModel)
             NormalizeOnCapture = slidingWindow > 0
+            contextSettings = LlamaContextSettings(
+                this.nCtx,
+                batchSize,
+                contextOptions.CacheTypeK,
+                contextOptions.CacheTypeV,
+                contextOptions.FlashAttention,
+                contextOptions.SwaFull,
+                slidingWindow > 0
+            )
             logits = [nVocab]float32
             batch = LlamaCppInterop.llama_batch_init(batchSize, 0, 1)
             logRegistration = scopeReg
@@ -255,10 +269,18 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             device LlamaDeviceOptions? = nil,
             threadsBatch int32 = 0,
             explicitConfiguration bool = false,
-            logger ICiderLogger? = nil
+            logger ICiderLogger? = nil,
+            context LlamaContextOptions? = nil
         ) LlamaSession? {
             if nThreads < 0 || threadsBatch < 0 {
                 return nil
+            }
+            if let c = context {
+                try {
+                    c.Validate()
+                } catch (ArgumentException) {
+                    return nil
+                }
             }
             let isExplicit = explicitConfiguration || (device?.ExplicitConfiguration ?? false)
             if isExplicit {
@@ -284,7 +306,8 @@ public class LlamaSession : IDecodingEngine, IDisposable {
                     device,
                     threadsBatch,
                     explicitConfiguration,
-                    logger
+                    logger,
+                    context
                 )
             } catch (Exception) {
                 return nil
@@ -310,13 +333,22 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     // Hybrid and recurrent models cannot truncate their state; rewind them with CaptureState/RestoreState.
     // On a model with sliding-window attention, TruncateTo also returns false when the sliding-window cache no
     // longer holds the positions the truncated sequence needs: after a CaptureState or RestoreState, only the
-    // window of that point is left, so truncation can only go back to that point or later.
+    // window of that point is left, so truncation can only go back to that point or later. A window-sized
+    // SWA cache (LlamaContextOptions.SwaFull false) also reuses cells once they leave the window, so such a
+    // session does not support truncation as its rollback mode.
     public prop IsHybridOrRecurrent bool -> recurrent
-    public prop SupportsTruncation bool -> !recurrent
+    public prop SupportsTruncation bool -> !recurrent && !contextSettings.WindowSizedSwaCache
+
+    // Whether rollbacks should use partial state copies (CaptureState(PartialOnly)): the recurrent and
+    // sliding-window state is not recoverable by truncation, while the ordinary attention KV is.
+    public prop UsesPartialRollbackState bool -> recurrent || contextSettings.WindowSizedSwaCache
 
     // Sliding-window size of the model's SWA attention layers (llama_model_n_swa); 0 when it has none.
     public prop SlidingWindow int32 -> slidingWindow
     public prop HasSlidingWindowAttention bool -> slidingWindow > 0
+
+    // KV cache types, flash attention and SWA cache size this session's context was created with.
+    public prop ContextSettings LlamaContextSettings -> contextSettings
 
     // Makes restores bit-exact on models with sliding-window attention (see ADR-0027). libllama saves only
     // the cells inside the window for an SWA cache and places them again from the start of the cache on a

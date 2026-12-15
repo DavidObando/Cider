@@ -954,7 +954,10 @@ public class LlamaLoadedModel {
                         return (
                             IntPtr.Zero,
                             []nint{},
-                            "llama_init_from_model failed for '$path' (context slot $s of $slotCount)"
+                            "llama_init_from_model failed for '$path' (context slot $s of $slotCount; ${LlamaContextOptions.Describe(cParams)}). " +
+                                "libllama's log (stderr, or an attached logger) has the cause; the usual one is a KV cache that does not fit in device memory: " +
+                                "lower n_ctx, quantize the KV cache (LlamaContextOptions.CacheTypeK/CacheTypeV, with flash attention), " +
+                                "or, on a sliding-window model, use a window-sized SWA cache (SwaFull = false)"
                         )
                     }
                     created[s] = ctx
@@ -996,7 +999,7 @@ public class LlamaLoadedModel {
                     LlamaLogDispatcher.EmitCiderDiagnostic(
                         CiderLogLevel.Info,
                         "Cider.Native",
-                        "Loaded GGUF model '$path' (${finalPlacement.Describe()})",
+                        "Loaded GGUF model '$path' (${finalPlacement.Describe()}; ${LlamaContextOptions.Describe(contextParamsPerSlot[0])})",
                         instLogger,
                         isExplicit
                     )

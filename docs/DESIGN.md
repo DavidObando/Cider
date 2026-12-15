@@ -365,7 +365,7 @@ use a separate layer in `Cider.Native`. It does not change `LlamaCppBackend` or 
 
 | Type | Role |
 |---|---|
-| `LlamaSession` | One model and context driving `seq_id 0`. `Evaluate(tokens)`, `GetLogits()`, `TruncateTo(pos)` (`llama_memory_seq_rm`), `CaptureState()` / `RestoreState()` (`llama_state_seq_get/set_data_ext`), `Clear()`. Implements `IDecodingEngine`. |
+| `LlamaSession` | One model and context driving `seq_id 0`. `Evaluate(tokens)`, `GetLogits()`, `TruncateTo(pos)` (`llama_memory_seq_rm`), `CaptureState()` / `RestoreState()` (`llama_state_seq_get/set_data_ext`), `Clear()`. Implements `IDecodingEngine`. `LlamaContextOptions` sets the KV cache types, flash attention and SWA cache size (ADR-0028). |
 | `LlamaVocabulary` | `Tokenize`, `TokenToPiece` (raw bytes), `Detokenize`, `IsEndOfGeneration`, `IsControl`, `AllPieces()` (every token's bytes, for building masks). |
 | `Utf8PieceDecoder` | Turns piece bytes into text, holding back incomplete multi-byte characters. Invalid bytes become U+FFFD. |
 | `SamplingOptions` | Greedy (`Temperature <= 0`) or top-k → top-p → min-p → temperature → `dist(seed)`; optional GBNF `Grammar`. |

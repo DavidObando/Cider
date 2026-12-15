@@ -240,6 +240,35 @@ Console.WriteLine(backend.DescribeDiagnostics()) // "cpu, threads 2, threads_bat
 - Effective native counts queried from `llama_n_threads` / `llama_n_threads_batch` are exposed via `Threads`,
   `ThreadsBatch`, `Placement.Threads`, `Placement.ThreadsBatch`, `Placement.Describe()`, and `DescribeDiagnostics()`.
 
+### KV cache type, flash attention and SWA cache size
+
+`LlamaSession` takes an optional `context: LlamaContextOptions` for the context settings llama-server
+exposes as `--cache-type-k`, `--cache-type-v`, `--flash-attn` and `--swa-full`. The defaults are
+libllama's: f16 K and V, flash attention `Auto`, and a full-size sliding-window cache.
+
+```gsharp
+// llama-server --cache-type-k q4_0 --cache-type-v q4_0 --flash-attn on
+using let s = LlamaSession(path, nCtx: 65536U, nBatch: 64U,
+    context: LlamaContextOptions.Quantized(LlamaCacheType.Q4_0))
+Console.WriteLine(s.ContextSettings) // "n_ctx 65536, n_batch 64, K q4_0, V q4_0, flash attention on"
+```
+
+- `CacheTypeK` and `CacheTypeV` take `F32`, `F16`, `BF16`, `Q8_0`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0` or
+  `IQ4_NL`.
+- A quantized V cache needs flash attention. With `FlashAttention = Disabled`, the constructor throws
+  `ArgumentException` before loading the model; `Auto` turns flash attention on.
+- `ContextSettings` reports the settings the context was created with. Flash attention under `Auto` is
+  resolved per device by libllama, which logs the result; `FlashAttentionResolved` stays `Auto` unless a
+  quantized V cache forces it on.
+- The startup diagnostic and the error for a context that cannot be created both include these settings.
+- `SwaFull = false` gives the sliding-window layers a window-sized cache, as llama-server does by default,
+  which is much smaller at long contexts. Its cells are reused once they leave the window, so such a session
+  cannot be rolled back by truncation: `SupportsTruncation` is `false`, `TokenGenerator`'s `Auto` strategy
+  uses partial state copies, and `TruncateTo` returns `false` for a position whose window is gone. It has no
+  effect on models without sliding-window attention.
+- Full and partial `CaptureState`/`RestoreState` stay exact with a quantized cache, and full snapshots shrink
+  with it.
+
 ### CUDA
 
 CUDA is not bundled: llama.cpp's `ggml-cuda` module is 160–600 MB and needs NVIDIA's cuBLAS (another
