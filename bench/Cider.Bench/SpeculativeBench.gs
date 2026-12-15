@@ -69,7 +69,9 @@ public shared class SpeculativeBench {
         for i in 0 ... d {
             plain.Evaluate([]int32{reference[i]})
         }
-        let logits = plain.GetLogits()
+        // A copy: GetLogits returns the session's buffer, which the next evaluation overwrites.
+        let logits = [plain.VocabSize]float32
+        Array.Copy(plain.GetLogits(), logits, logits.Length)
         let mine = reference[d]
         let theirs = other[d]
         let mineLogit = logits[mine].ToString("F4")
@@ -111,6 +113,32 @@ public shared class SpeculativeBench {
             Console.WriteLine(
                 "- Row $k of a verification batch: $mine (logit $mineBatch), $theirs (logit $theirsBatch), argmax $best; largest logit difference from the single-token evaluation $diff"
             )
+            if k == target.MaxDraftTokens {
+                // The same batch through the plain session's ordinary Evaluate: its last row is row k. If it
+                // matches the verification row, the difference from the single-token evaluation is libllama's.
+                plain.Clear()
+                plain.Evaluate(prompt)
+                for i in 0 ... d - 1 - k {
+                    plain.Evaluate([]int32{reference[i]})
+                }
+                plain.Evaluate(batch)
+                let ordinary = plain.GetLogits()
+                var vsRow = 0.0
+                var vsSingle = 0.0
+                var ordBest = 0
+                for i in 0 ... ordinary.Length {
+                    vsRow = Math.Max(vsRow, Math.Abs(float64(ordinary[i] - row[i])))
+                    vsSingle = Math.Max(vsSingle, Math.Abs(float64(ordinary[i] - logits[i])))
+                    if ordinary[i] > ordinary[ordBest] {
+                        ordBest = i
+                    }
+                }
+                let a = vsRow.ToString("F4")
+                let b = vsSingle.ToString("F4")
+                Console.WriteLine(
+                    "- Ordinary Evaluate of the same ${batch.Length} tokens, last row: argmax $ordBest; largest difference from verification row $k $a, from the single-token evaluation $b"
+                )
+            }
         }
     }
 

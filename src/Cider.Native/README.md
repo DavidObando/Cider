@@ -164,9 +164,9 @@ opts.Speculative = SpeculativeOptions(draftModel, 4)
   the logits after each, in order, through the run's sampler, grammar and `Mask`. Every sampled token goes
   to the callback as usual. A draft token is kept while it equals the sampled token; the rest of the
   draft is dropped (`TrimVerified`). The tokens generated are the ones the target alone would sample, with
-  any sampler, except where batched and single-token logits differ in their last bits. The CPU's quantized
-  kernels and the GPU kernels differ by batch size, so a greedy run can part from a run without drafts at
-  a near tie (for example a logit margin of 0.01-0.2).
+  any sampler, except that libllama's batched and single-token logits differ: by up to 0.22 on the GPU,
+  and by about 1.0 with Q4_K_M weights on the CPU. A greedy run can therefore part from a run without
+  drafts where two tokens are close (margins of 0.01-0.3 were seen), as llama-server's does.
 - `LlamaContextOptions.MaxDraftTokens` (at most 16) makes a hybrid or recurrent model keep that many
   recurrent-state snapshots (`n_rs_seq`), so a rejected draft rolls back without a state copy.
   `MtpDraft` also loads the MTP layers (`load_mtp`) and creates the head's own context; creating the

@@ -38,8 +38,8 @@ libllama b12977 provides the pieces llama-server uses:
 - A draft token is kept while it equals the sampled token (sample and match). At the first difference, the
   rest of the draft is dropped with `TrimVerified`, and the sampled token becomes the pending token.
 - The tokens are therefore the ones the target alone would sample, with any sampler, including seeded
-  stochastic ones: each token draws from the sampler once, as before. The exception is that batched and
-  single-token logits can differ in their last bits.
+  stochastic ones: each token draws from the sampler once, as before. The exception is that libllama's
+  batched and single-token logits differ (see Exactness below).
 - Logits rows are copied to the host only when sampled.
 - Drafts are bounded by the target's `MaxDraftTokens`, the remaining `MaxTokens` and `MaxSteps`, and the
   target's vocabulary.
@@ -126,7 +126,9 @@ measurement used (acceptance 25-26%, as in llama.cpp):
   verification batch's argmax; the bench checks that the batch row the token came from gives it.
 - llama.cpp's speculative decoding has the same property. On the runs above, llama-server's output with
   draft-mtp parts from its output without drafts on CUDA and Vulkan, and is identical on the CPU.
-- The real-model tests accept a difference only where the run without drafts had a margin below 0.05.
+- A verification row equals an ordinary batched `Evaluate` of the same tokens exactly, so the difference is
+  libllama's. The real-model tests accept a difference only where the drafted token is the argmax of a
+  verification row that can have produced it; a wrongly accepted draft fails that check.
 
 **Other effects.**
 

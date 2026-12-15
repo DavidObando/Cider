@@ -150,25 +150,54 @@ public class LlamaSpeculativeDecodingIntegrationTests {
         }
     }
 
-    // Greedy runs with and without drafts give the same tokens, except that batched and single-token logits can
-    // differ in the last bits (quantized CPU kernels and GPU kernels differ by batch size), which flips a near
-    // tie. A divergence must therefore be a near tie in the run without drafts: a wrongly accepted draft would
-    // show a large margin.
-    private func AssertSameUpToANearTie(s LlamaSession, prompt[]int32, reference[]int32, other[]int32) {
+    // Greedy runs with and without drafts give the same tokens, except that libllama's batched and single-token
+    // logits differ (by up to 0.22 on the GPU and about 1.0 with Q4_K_M on the CPU), which can flip a close
+    // pair of tokens. At the first difference, the drafted token must therefore be the argmax of a
+    // verification row that can have produced it: row k of a batch that starts k tokens before it. A wrongly
+    // accepted or misplaced draft gives a token that no such row picks.
+    private func AssertSameUpToBatchNumerics(target LlamaSession, prompt[]int32, reference[]int32, other[]int32) {
         let d = LlamaSpeculativeDecodingIntegrationTests.FirstDifference(reference, other)
         if d < 0 {
             return
         }
         Assert.True(d < Math.Min(reference.Length, other.Length), "the runs have different lengths")
-        s.Clear()
-        s.Evaluate(prompt)
-        for i in 0 ... d {
-            s.Evaluate([]int32{reference[i]})
+        // The first token comes from the prompt's evaluation, which drafting does not change.
+        Assert.True(d > 0, "the runs differ at the first token")
+        let rows = target.MaxDraftTokens + 1
+        for k in 0 ... rows {
+            let start = d - 1 - k
+            if start < 0 {
+                break
+            }
+            target.Clear()
+            target.Evaluate(prompt)
+            if start > 0 {
+                let before = [start]int32
+                Array.Copy(reference, before, start)
+                target.Evaluate(before)
+            }
+            // Row k sees the batch's first k + 1 tokens; the rest only fill the batch to its drafted size.
+            let batch = [rows]int32
+            for i in 0 ... rows {
+                batch[i] = other[Math.Min(start + i, other.Length - 1)]
+            }
+            target.EvaluateForVerification(batch)
+            let row = target.GetVerificationLogits(k)
+            var best = 0
+            for i in 1 ... row.Length {
+                if row[i] > row[best] {
+                    best = i
+                }
+            }
+            let margin = float64(row[reference[d]] - row[other[d]])
+            output.WriteLine(
+                "first difference at output token $d: row $k picks $best (reference minus drafted logit $margin)"
+            )
+            if best == other[d] {
+                return
+            }
         }
-        let logits = s.GetLogits()
-        let margin = float64(logits[reference[d]] - logits[other[d]])
-        output.WriteLine("first difference at output token $d: margin $margin without drafts")
-        Assert.True(margin >= 0.0 && margin < 0.05, "the runs part at token $d by a logit margin of $margin")
+        Assert.Fail("the runs part at token $d, and no verification row picks the drafted token ${other[d]}")
     }
 
     private func Report(label string, r GenerationResult) {
@@ -276,12 +305,12 @@ public class LlamaSpeculativeDecodingIntegrationTests {
         output.WriteLine(drafted.Text)
 
         Assert.Equal(-1, LlamaSpeculativeDecodingIntegrationTests.FirstDifference(reference.Tokens, noDrafts.Tokens))
-        AssertSameUpToANearTie(plain, prompt, reference.Tokens, drafted.Tokens)
         Assert.True(drafted.DraftRounds > 0)
         Assert.True(drafted.AcceptedDraftTokens > 0, "no MTP draft was accepted")
         Assert.True(drafted.AcceptedDraftTokens <= drafted.DraftedTokens)
         // The target holds the prompt and every output token but the last (pending) one.
         Assert.Equal(prompt.Length + drafted.Tokens.Length - 1, s.Position)
+        AssertSameUpToBatchNumerics(s, prompt, reference.Tokens, drafted.Tokens)
     }
 
     // MTP drafts with a quantized KV cache and flash attention: the same tokens as without drafts on that cache.
@@ -318,9 +347,9 @@ public class LlamaSpeculativeDecodingIntegrationTests {
         )
         Report("q4_0 plain", reference)
         Report("q4_0 MTP drafts", drafted)
-        AssertSameUpToANearTie(plain, prompt, reference.Tokens, drafted.Tokens)
         Assert.True(drafted.AcceptedDraftTokens > 0, "no MTP draft was accepted")
         Assert.Equal(prompt.Length + drafted.Tokens.Length - 1, s.Position)
+        AssertSameUpToBatchNumerics(s, prompt, reference.Tokens, drafted.Tokens)
     }
 
     // A grammar, a mask set from the callback, a checkpoint and a rollback (a partial state copy on this hybrid
@@ -458,8 +487,15 @@ public class LlamaSpeculativeDecodingIntegrationTests {
         let reference = LlamaSpeculativeDecodingIntegrationTests.Greedy(s, prompt, 48, nil)
         let drafted = LlamaSpeculativeDecodingIntegrationTests.Greedy(s, prompt, 48, SpeculativeOptions(draft, 4))
         Report("draft model", drafted)
-        AssertSameUpToANearTie(s, prompt, reference.Tokens, drafted.Tokens)
+        AssertSameUpToBatchNumerics(s, prompt, reference.Tokens, drafted.Tokens)
         Assert.True(drafted.DraftAcceptance > 0.5, "acceptance ${drafted.DraftAcceptance}")
+        // The check fails for a token no verification row picks.
+        let wrong = [reference.Tokens.Length]int32
+        Array.Copy(reference.Tokens, wrong, wrong.Length)
+        wrong[10] = (wrong[10] + 1) % s.VocabSize
+        Assert.ThrowsAny[Xunit.Sdk.XunitException](
+            () -> AssertSameUpToBatchNumerics(s, prompt, reference.Tokens, wrong)
+        )
         // The draft session follows the sequence across runs (it truncates to the common prefix).
         let again = LlamaSpeculativeDecodingIntegrationTests.Greedy(s, prompt, 48, SpeculativeOptions(draft, 4))
         Assert.Equal(drafted.Tokens, again.Tokens)
