@@ -229,6 +229,16 @@ public class LlamaSlidingWindowRestoreIntegrationTests {
         s.Evaluate(prompt[early ..])
         Assert.Equal(n, s.Position)
 
+        // A sequence shorter than the window can be truncated anywhere (its cache starts at position 0).
+        s.Clear()
+        s.Evaluate(prompt[.. 10])
+        let short = TestModel.Copy(s.GetLogits())
+        Assert.True(s.TruncateTo(5), "truncated a 10-token sequence inside the first window")
+        s.Evaluate(prompt[5 .. 10])
+        Assert.True(short.AsSpan().SequenceEqual(s.GetLogits().AsSpan()), "logits after a short truncation")
+        Assert.True(s.TruncateTo(1))
+        Assert.True(s.TruncateTo(0))
+
         for part in[]SequenceStatePart{SequenceStatePart.PartialOnly, SequenceStatePart.Full} {
             s.Clear()
             s.Evaluate(prompt[.. (n - 1)])

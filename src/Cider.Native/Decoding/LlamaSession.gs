@@ -562,10 +562,11 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     // Whether the sliding-window cache still holds the positions the token at newPosition attends to (those
     // after newPosition - n_swa), so that truncating to newPosition is exact. A capture (NormalizeOnCapture)
     // or a restore leaves only the window of that point in the SWA cache, and libllama keeps each sequence's
-    // positions contiguous from seq_pos_min, so the check is llama-server's (server_prompt::get_reuse).
+    // positions contiguous from seq_pos_min, so the check is llama-server's (server_prompt::get_reuse and its
+    // checkpoint search): a cache that still starts at position 0 holds everything before newPosition.
     private func SlidingWindowHolds(newPosition int32) bool {
         let posMin = LlamaCppInterop.llama_memory_seq_pos_min(memPtr, 0)
-        return posMin >= 0 && posMin < Math.Max(0, newPosition - slidingWindow + 2)
+        return posMin == 0 || (posMin > 0 && posMin < Math.Max(0, newPosition - slidingWindow + 2))
     }
 
     private func ReadPartialState()[]uint8 {
