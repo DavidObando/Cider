@@ -41,8 +41,10 @@ libllama b12977 provides the pieces llama-server uses:
   stochastic ones: each token draws from the sampler once, as before. The exception is that libllama's
   batched and single-token logits differ (see Exactness below).
 - Logits rows are copied to the host only when sampled.
-- Drafts are bounded by the target's `MaxDraftTokens`, the remaining `MaxTokens` and `MaxSteps`, and the
-  target's vocabulary.
+- Drafts are bounded by the target's `MaxDraftTokens` and remaining context, the remaining `MaxTokens`
+  and `MaxSteps`, and the target's vocabulary. A run that fits without drafts therefore fits with them.
+- An exception inside a draft, for example from the callback, leaves the target as it would without
+  drafts: the tokens before the current one evaluated, the current one pending.
 
 **Settling.** While a draft is being consumed, the target holds tokens that have not been confirmed yet.
 
