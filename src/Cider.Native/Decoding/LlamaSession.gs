@@ -252,7 +252,6 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
                 )
             )
             logits = [nVocab]float32
-            batch = LlamaCppInterop.llama_batch_init(batchSize, 0, 1)
             maxDraft = LlamaSession.ResolveMaxDraft(contextOptions.MaxDraftTokens, createdCtx, recurrent, batchSize)
             mtpSource = if contextOptions.MtpDraft {
                 mtp = LlamaSession.CreateMtpDrafter(loadedModel, createdCtx, targetParams, placement, maxDraft, nVocab)
@@ -260,6 +259,8 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
             } else {
                 nil
             }
+            // Last: nothing after it can fail, so the catch below never has to free it.
+            batch = LlamaCppInterop.llama_batch_init(batchSize, 0, 1)
             logRegistration = scopeReg
         } catch (Exception) {
             mtp?.Dispose()

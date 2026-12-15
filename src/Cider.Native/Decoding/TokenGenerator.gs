@@ -144,6 +144,7 @@ public class GenerationCheckpoint : IDisposable {
         }
         Invalidated = true
         State = nil
+        DraftState = nil
         let samplerState = SamplerState
         SamplerState = nil
         samplerState?.Dispose()
@@ -317,10 +318,14 @@ public class TokenGenerator {
                 } else if pending.Count > 0 {
                     var verified = false
                     if pending.Count == 1 && draftLimit > 0 {
-                        // Room for the drafts and the token after them.
+                        // Room for the drafts and the token after them, and for the pending token and the
+                        // drafts in the target's context (a draft that does not fit is not verified).
                         let room = Math.Min(
-                            Math.Min(draftLimit, opts.MaxTokens - outputTokens.Count - 1),
-                            maxSteps - steps - 1
+                            Math.Min(
+                                Math.Min(draftLimit, opts.MaxTokens - outputTokens.Count - 1),
+                                maxSteps - steps - 1
+                            ),
+                            specTarget!!.ContextSize - engine.GetPosition() - 1
                         )
                         if room >= minDraft {
                             let td = Stopwatch.GetTimestamp()
@@ -440,14 +445,12 @@ public class TokenGenerator {
             }
         } finally {
             if specActive {
-                // An exception left a draft in the target: drop it, keeping the evaluated sequence.
+                // An exception left a draft in the target: drop it, keeping the evaluated sequence (the
+                // batch's first token and the drafts accepted before row specIndex; a token sampled from
+                // that row is pending, as without drafts).
                 specActive = false
                 try {
-                    let kept = specBase + specIndex + if pending.Count == 0 {
-                        1
-                    } else {
-                        0
-                    }
+                    let kept = specBase + specIndex + 1
                     specTarget?.TrimVerified(Math.Min(kept, engine.GetPosition()))
                 } catch (Exception) { }
             }

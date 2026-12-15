@@ -20,6 +20,11 @@ public interface ISpeculativeTarget {
         get;
     }
 
+    // Tokens the target can hold: a verification must fit after the current position.
+    prop ContextSize int32 {
+        get;
+    }
+
     // Evaluates tokens (the pending token followed by a draft) in one batch, keeping the logits after each.
     func EvaluateForVerification(tokens[]int32);
 

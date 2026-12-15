@@ -33,6 +33,8 @@ public class FakeSpeculativeEngine : IDecodingEngine, ISpeculativeTarget {
     }
 
     public prop MaxDraftTokens int32 -> MaxDraft
+    public var Capacity int32 = 1 << 20
+    public prop ContextSize int32 -> Capacity
 
     public func GetVocabSize() int32 -> Vocab
 
@@ -55,6 +57,7 @@ public class FakeSpeculativeEngine : IDecodingEngine, ISpeculativeTarget {
 
     public func EvaluateForVerification(tokens[]int32) {
         Assert.InRange(tokens.Length, 1, MaxDraft + 1)
+        Assert.True(Sequence.Count + tokens.Length <= Capacity, "the verification overflows the context")
         lastBatchStart = Sequence.Count
         rows.Clear()
         for t in tokens {
@@ -193,6 +196,62 @@ public class SpeculativeDecodingTests {
         Assert.Equal(0, engine.Evaluations)
     }
 
+    // A draft that would overflow the target's context is shortened, so a run that fits without drafts fits
+    // with them.
+    @Fact
+    public func Drafts_FitTheTargetsContext() {
+        let engine = FakeSpeculativeEngine(16)
+        engine.Capacity = 4
+        let source = ScriptedDraftSource()
+        source.WrongEvery = 0
+        let result = TokenGenerator(engine, FakeSampler()).Run(
+            []int32{0},
+            SpeculativeDecodingTests.Opts(40, source),
+            step -> if step.Token == 4 {
+                StepAction.Stop
+            } else {
+                StepAction.Continue
+            }
+        )
+        Assert.Equal([]int32{1, 2, 3, 4}, result.Tokens)
+        Assert.Equal(StopReason.Callback, result.Reason)
+        // The prompt token and three drafts fill the context.
+        Assert.Equal(3, result.DraftedTokens)
+        Assert.Equal([]int32{0, 1, 2, 3}, engine.Sequence.ToArray())
+    }
+
+    // A callback that throws inside a draft leaves the target as it would without drafts: the token it threw
+    // at is pending, the tokens before it are evaluated.
+    @Fact
+    public func ExceptionInsideADraft_KeepsTheEvaluatedSequence() {
+        for spec in[]bool{false, true} {
+            let engine = FakeSpeculativeEngine(16)
+            let source = ScriptedDraftSource()
+            source.WrongEvery = 0
+            let opts = SpeculativeDecodingTests.Opts(
+                40,
+                if spec {
+                    source
+                } else {
+                    nil
+                }
+            )
+            Assert.Throws[InvalidOperationException](
+                () -> TokenGenerator(engine, FakeSampler()).Run(
+                    []int32{0},
+                    opts,
+                    step -> {
+                        if step.Token == 3 {
+                            throw InvalidOperationException("callback failed")
+                        }
+                        StepAction.Continue
+                    }
+                )
+            )
+            Assert.Equal([]int32{0, 1, 2}, engine.Sequence.ToArray())
+        }
+    }
+
     // A checkpoint settles the draft inside the callback; the token it was taken at still counts as accepted.
     @Fact
     public func CheckpointInsideADraft_CountsTheAcceptedToken() {
@@ -206,7 +265,11 @@ public class SpeculativeDecodingTests {
             opts,
             step -> {
                 if step.Token == 2 {
-                    step.Generator.Checkpoint().Dispose()
+                    let cp = step.Generator.Checkpoint()
+                    Assert.NotNull(cp.DraftState)
+                    // A disposed checkpoint lets go of the draft source's state.
+                    cp.Dispose()
+                    Assert.Null(cp.DraftState)
                 }
                 StepAction.Continue
             }

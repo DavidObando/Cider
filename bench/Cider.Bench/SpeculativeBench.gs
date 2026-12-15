@@ -142,6 +142,35 @@ public shared class SpeculativeBench {
         }
     }
 
+    private func Where(p LlamaPlacement) string -> if p.UsesGpu {
+        "GPU"
+    } else if let reason = p.FallbackReason {
+        "CPU ($reason)"
+    } else {
+        "CPU"
+    }
+
+    // The runs without drafts, on a session of their own that is gone before the prepared one loads, so a large
+    // model never has two copies in memory.
+    private func PlainRuns(modelPath string, device LlamaDeviceOptions, nCtx uint32, text string, genTokens int32)(
+        prompt[]int32,
+        best GenerationResult,
+        reference GenerationResult,
+        placement string
+    ) {
+        using let plain = LlamaSession(modelPath, nGpuLayers: device.GpuLayers, nCtx: nCtx, device: device)
+        let prompt = plain.Tokenize(text, true, true)
+        SpeculativeBench.Generate(plain, prompt, 16, nil)
+        let reference = SpeculativeBench.Generate(plain, prompt, genTokens, nil)
+        let reference2 = SpeculativeBench.Generate(plain, prompt, genTokens, nil)
+        let best = if reference2.TotalMs < reference.TotalMs {
+            reference2
+        } else {
+            reference
+        }
+        return (prompt, best, reference, SpeculativeBench.Where(plain.Placement))
+    }
+
     public func Run(
         modelPath string,
         device LlamaDeviceOptions,
@@ -161,7 +190,13 @@ public shared class SpeculativeBench {
             o.MaxDraftTokens = draftMax
             o
         }
-        using let plain = LlamaSession(modelPath, nGpuLayers: device.GpuLayers, nCtx: nCtx, device: device)
+        let (prompt, best, reference, plainPlacement) = SpeculativeBench.PlainRuns(
+            modelPath,
+            device,
+            nCtx,
+            text,
+            genTokens
+        )
         using let s = LlamaSession(
             modelPath,
             nGpuLayers: device.GpuLayers,
@@ -178,7 +213,6 @@ public shared class SpeculativeBench {
             } else {
                 s.MtpDraftSource ?? throw InvalidOperationException("The model has no MTP head; pass --draft-model")
             }
-            let prompt = s.Tokenize(text, true, true)
             // Generate evaluates the prompt before Run, so the draft model needs it as its prefix.
             if let dm = source as LlamaDraftModel {
                 dm.Prefix = prompt
@@ -186,21 +220,18 @@ public shared class SpeculativeBench {
             Console.WriteLine(
                 "- Model: `${System.IO.Path.GetFileName(modelPath)}`, backend `${s.BackendName}`, gpu layers ${device.GpuLayers}, prompt ${prompt.Length} tokens, draft max ${s.MaxDraftTokens}, source ${if draftModelPath == nil { "MTP head" } else { System.IO.Path.GetFileName(draftModelPath!!) }}"
             )
+            let preparedPlacement = SpeculativeBench.Where(s.Placement)
+            Console.WriteLine("- Placement: without drafts $plainPlacement, prepared $preparedPlacement")
+            if plainPlacement != preparedPlacement {
+                Console.WriteLine("- WARNING: the two sessions run on different devices; the rates do not compare")
+            }
             Console.WriteLine()
             Console.WriteLine(
                 "| Run | Tokens | Decode ms | tok/s | Rounds | Drafted | Accepted | Acceptance | Same tokens | Eval / draft / sample ms |"
             )
             Console.WriteLine("|---|---:|---:|---:|---:|---:|---:|---:|---|---|")
             // Warm-up, then each configuration twice; the faster run is reported.
-            SpeculativeBench.Generate(plain, prompt, 16, nil)
             SpeculativeBench.Generate(s, prompt, 16, SpeculativeOptions(source, draftMax))
-            let reference = SpeculativeBench.Generate(plain, prompt, genTokens, nil)
-            let reference2 = SpeculativeBench.Generate(plain, prompt, genTokens, nil)
-            let best = if reference2.TotalMs < reference.TotalMs {
-                reference2
-            } else {
-                reference
-            }
             SpeculativeBench.Row("no drafts", best, reference.Tokens)
             // The prepared session (recurrent snapshots, MTP catch-up) without drafting.
             SpeculativeBench.Row(
@@ -220,7 +251,8 @@ public shared class SpeculativeBench {
                 reference.Tokens
             )
             Console.WriteLine()
-            SpeculativeBench.ExplainDifference(plain, s, prompt, reference.Tokens, a.Tokens)
+            // The prepared session also gives the single-token logits (its MTP head does not change them).
+            SpeculativeBench.ExplainDifference(s, s, prompt, reference.Tokens, a.Tokens)
         } finally {
             draftSession?.Dispose()
         }

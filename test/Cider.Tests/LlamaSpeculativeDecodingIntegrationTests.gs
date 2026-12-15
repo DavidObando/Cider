@@ -152,17 +152,37 @@ public class LlamaSpeculativeDecodingIntegrationTests {
 
     // Greedy runs with and without drafts give the same tokens, except that libllama's batched and single-token
     // logits differ (by up to 0.22 on the GPU and about 1.0 with Q4_K_M on the CPU), which can flip a close
-    // pair of tokens. At the first difference, the drafted token must therefore be the argmax of a
-    // verification row that can have produced it: row k of a batch that starts k tokens before it. A wrongly
+    // pair of tokens. At each difference, the drafted token must therefore be the argmax of a verification row
+    // that can have produced it: row k of a batch that starts k tokens before it. The run without drafts is
+    // then generated again from the drafted tokens up to there, and the rest is compared with it. A wrongly
     // accepted or misplaced draft gives a token that no such row picks.
     private func AssertSameUpToBatchNumerics(target LlamaSession, prompt[]int32, reference[]int32, other[]int32) {
-        let d = LlamaSpeculativeDecodingIntegrationTests.FirstDifference(reference, other)
-        if d < 0 {
-            return
+        Assert.Equal(reference.Length, other.Length)
+        var expected = reference
+        var divergences = 0
+        while true {
+            let d = LlamaSpeculativeDecodingIntegrationTests.FirstDifference(expected, other)
+            if d < 0 {
+                return
+            }
+            // The first token comes from the prompt's evaluation, which drafting does not change.
+            Assert.True(d > 0, "the runs differ at the first token")
+            divergences = divergences + 1
+            Assert.True(divergences <= 8, "more than 8 differences")
+            AssertSomeVerificationRowPicks(target, prompt, other, d)
+            // Without drafts from the drafted tokens 0..d on.
+            let head = [prompt.Length + d + 1]int32
+            Array.Copy(prompt, head, prompt.Length)
+            Array.Copy(other, 0, head, prompt.Length, d + 1)
+            let rest = LlamaSpeculativeDecodingIntegrationTests.Greedy(target, head, other.Length - d - 1, nil)
+            let next = [other.Length]int32
+            Array.Copy(other, next, d + 1)
+            Array.Copy(rest.Tokens, 0, next, d + 1, rest.Tokens.Length)
+            expected = next
         }
-        Assert.True(d < Math.Min(reference.Length, other.Length), "the runs have different lengths")
-        // The first token comes from the prompt's evaluation, which drafting does not change.
-        Assert.True(d > 0, "the runs differ at the first token")
+    }
+
+    private func AssertSomeVerificationRowPicks(target LlamaSession, prompt[]int32, other[]int32, d int32) {
         let rows = target.MaxDraftTokens + 1
         for k in 0 ... rows {
             let start = d - 1 - k
@@ -173,7 +193,7 @@ public class LlamaSpeculativeDecodingIntegrationTests {
             target.Evaluate(prompt)
             if start > 0 {
                 let before = [start]int32
-                Array.Copy(reference, before, start)
+                Array.Copy(other, before, start)
                 target.Evaluate(before)
             }
             // Row k sees the batch's first k + 1 tokens; the rest only fill the batch to its drafted size.
@@ -189,10 +209,7 @@ public class LlamaSpeculativeDecodingIntegrationTests {
                     best = i
                 }
             }
-            let margin = float64(row[reference[d]] - row[other[d]])
-            output.WriteLine(
-                "first difference at output token $d: row $k picks $best (reference minus drafted logit $margin)"
-            )
+            output.WriteLine("difference at output token $d: row $k picks $best (drafted ${other[d]})")
             if best == other[d] {
                 return
             }
@@ -489,13 +506,15 @@ public class LlamaSpeculativeDecodingIntegrationTests {
         Report("draft model", drafted)
         AssertSameUpToBatchNumerics(s, prompt, reference.Tokens, drafted.Tokens)
         Assert.True(drafted.DraftAcceptance > 0.5, "acceptance ${drafted.DraftAcceptance}")
-        // The check fails for a token no verification row picks.
-        let wrong = [reference.Tokens.Length]int32
-        Array.Copy(reference.Tokens, wrong, wrong.Length)
-        wrong[10] = (wrong[10] + 1) % s.VocabSize
-        Assert.ThrowsAny[Xunit.Sdk.XunitException](
-            () -> AssertSameUpToBatchNumerics(s, prompt, reference.Tokens, wrong)
-        )
+        // The check fails for a token no verification row picks, also after a difference it accepts.
+        for at in[]int32{10, 40} {
+            let wrong = [drafted.Tokens.Length]int32
+            Array.Copy(drafted.Tokens, wrong, wrong.Length)
+            wrong[at] = (wrong[at] + 1) % s.VocabSize
+            Assert.ThrowsAny[Xunit.Sdk.XunitException](
+                () -> AssertSameUpToBatchNumerics(s, prompt, reference.Tokens, wrong)
+            )
+        }
         // The draft session follows the sequence across runs (it truncates to the common prefix).
         let again = LlamaSpeculativeDecodingIntegrationTests.Greedy(s, prompt, 48, SpeculativeOptions(draft, 4))
         Assert.Equal(drafted.Tokens, again.Tokens)
