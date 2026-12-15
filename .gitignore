@@ -49,4 +49,5 @@ __pycache__/
 # Local model weights / caches
 models/
 *.gguf
+!test/Cider.Tests/Fixtures/*.gguf
 *.safetensors

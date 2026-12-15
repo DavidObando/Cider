@@ -1262,6 +1262,10 @@ public shared class LlamaCppInterop {
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_model_is_hybrid(model nint) uint8;
 
+    // Sliding-window size of the model's SWA layers (0 when it has none).
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    public func llama_model_n_swa(model nint) int32;
+
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_model_n_embd(model nint) int32;
 

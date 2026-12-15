@@ -82,6 +82,7 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     private let nVocab int32
     private let nCtx int32
     private let recurrent bool
+    private let slidingWindow int32
     private let logits[]float32
     private let lineageOwner object = Object()
     private let prefixIds List[int64] = List[int64]{0L}
@@ -214,6 +215,8 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             nVocab = vocabulary.Count
             recurrent = LlamaCppInterop.llama_model_is_hybrid(loadedModel) != uint8(0) ||
                 LlamaCppInterop.llama_model_is_recurrent(loadedModel) != uint8(0)
+            slidingWindow = LlamaSession.ReadSlidingWindow(loadedModel)
+            NormalizeOnCapture = slidingWindow > 0
             logits = [nVocab]float32
             batch = LlamaCppInterop.llama_batch_init(batchSize, 0, 1)
             logRegistration = scopeReg
@@ -233,6 +236,14 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     }
 
     shared {
+        private func ReadSlidingWindow(model nint) int32 {
+            try {
+                return Math.Max(0, LlamaCppInterop.llama_model_n_swa(model))
+            } catch (EntryPointNotFoundException) {
+                return 0
+            }
+        }
+
         // Returns nil instead of throwing when libllama or the model is unavailable.
         public func TryCreate(
             modelOrPath string,
@@ -297,8 +308,30 @@ public class LlamaSession : IDecodingEngine, IDisposable {
     public prop Placement LlamaPlacement -> placement
 
     // Hybrid and recurrent models cannot truncate their state; rewind them with CaptureState/RestoreState.
+    // On a model with sliding-window attention, TruncateTo also returns false when the sliding-window cache no
+    // longer holds the positions the truncated sequence needs: after a CaptureState or RestoreState, only the
+    // window of that point is left, so truncation can only go back to that point or later.
     public prop IsHybridOrRecurrent bool -> recurrent
     public prop SupportsTruncation bool -> !recurrent
+
+    // Sliding-window size of the model's SWA attention layers (llama_model_n_swa); 0 when it has none.
+    public prop SlidingWindow int32 -> slidingWindow
+    public prop HasSlidingWindowAttention bool -> slidingWindow > 0
+
+    // Makes restores bit-exact on models with sliding-window attention (see ADR-0027). libllama saves only
+    // the cells inside the window for an SWA cache and places them again from the start of the cache on a
+    // restore, so a restored sequence has the same KV contents but a different cell layout than the live one
+    // it was captured from. Attention kernels (flash attention on the GPU, but also the CPU's) are not
+    // invariant to that layout, so the logits after a restore differed in the last bits from those after
+    // the capture (#88), and large models amplify the difference. With this on, CaptureState immediately
+    // writes the sliding-window and recurrent part back into the live sequence (a native partial get/set
+    // round trip), so the session continues from the layout every later restore produces: decoding after a
+    // restore repeats decoding after the capture exactly. The cost is one partial state write per capture.
+    // A capture is then no longer numerically transparent (the session differs in the last bits from one
+    // that never captured), and, as after a restore, the SWA cache keeps only the captured window, so
+    // TruncateTo cannot go back before it. Defaults to HasSlidingWindowAttention; it has no effect on models
+    // without sliding-window attention.
+    public var NormalizeOnCapture bool = false
 
     // "llamacpp-cpu", "llamacpp-metal", "llamacpp-vulkan", "llamacpp-cuda", ...
     public prop BackendName string -> "llamacpp-${placement.BackendLabel}"
@@ -393,6 +426,9 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             if newPosition == position {
                 return true
             }
+            if newPosition > 0 && slidingWindow > 0 && !SlidingWindowHolds(newPosition) {
+                return false
+            }
             if LlamaCppInterop.llama_memory_seq_rm(memPtr, 0, newPosition, -1) == uint8(0) {
                 return false
             }
@@ -432,6 +468,13 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             )
             if written != size {
                 throw InvalidOperationException("llama_state_seq_get_data_ext wrote $written of $size bytes")
+            }
+            if NormalizeOnCapture && slidingWindow > 0 && position > 0 {
+                if part == SequenceStatePart.PartialOnly {
+                    WritePartialStateBack(data)
+                } else {
+                    WritePartialStateBack(ReadPartialState())
+                }
             }
             let owner = if part == SequenceStatePart.PartialOnly {
                 lineageOwner
@@ -513,6 +556,58 @@ public class LlamaSession : IDecodingEngine, IDisposable {
             position = 0
             logitsValid = false
             ResetPrefixIds()
+        }
+    }
+
+    // Whether the sliding-window cache still holds the positions the token at newPosition attends to (those
+    // after newPosition - n_swa), so that truncating to newPosition is exact. A capture (NormalizeOnCapture)
+    // or a restore leaves only the window of that point in the SWA cache, and libllama keeps each sequence's
+    // positions contiguous from seq_pos_min, so the check is llama-server's (server_prompt::get_reuse and its
+    // checkpoint search): a cache that still starts at position 0 holds everything before newPosition.
+    private func SlidingWindowHolds(newPosition int32) bool {
+        let posMin = LlamaCppInterop.llama_memory_seq_pos_min(memPtr, 0)
+        return posMin == 0 || (posMin > 0 && posMin < Math.Max(0, newPosition - slidingWindow + 2))
+    }
+
+    private func ReadPartialState()[]uint8 {
+        let flags = LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY
+        let size = LlamaCppInterop.llama_state_seq_get_size_ext(ctxPtr, 0, flags)
+        if size == nuint(0) || size > nuint(Int32.MaxValue) {
+            throw InvalidOperationException("llama_state_seq_get_size_ext returned invalid partial size $size")
+        }
+        let data = GC.AllocateUninitializedArray[uint8](int32(size), pinned: true)
+        let written = LlamaCppInterop.llama_state_seq_get_data_ext(
+            ctxPtr,
+            Marshal.UnsafeAddrOfPinnedArrayElement(data, 0),
+            size,
+            0,
+            flags
+        )
+        if written != size {
+            throw InvalidOperationException("llama_state_seq_get_data_ext wrote $written of $size partial bytes")
+        }
+        return data
+    }
+
+    // Writes a partial state just read from this sequence back into it (NormalizeOnCapture). The KV contents
+    // and positions do not change, so the prefix lineage and every live checkpoint stay valid; only the cell
+    // layout of the sliding-window cache becomes the one a restore produces.
+    private func WritePartialStateBack(data[]uint8) {
+        let handle = GCHandle.Alloc(data, GCHandleType.Pinned)
+        try {
+            let read = LlamaCppInterop.llama_state_seq_set_data_ext(
+                ctxPtr,
+                handle.AddrOfPinnedObject(),
+                nuint(data.Length),
+                0,
+                LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY
+            )
+            if read != nuint(data.Length) {
+                ClearSequenceAfterFailure()
+                throw InvalidOperationException("llama_state_seq_set_data_ext rejected the captured partial state")
+            }
+        } finally {
+            handle.Free()
         }
     }
 

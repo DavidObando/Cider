@@ -119,6 +119,16 @@ its captured prefix remains intact; clearing, branching before that prefix, or r
 snapshot invalidates it. `TokenGenerator` uses partial state automatically for hybrid/recurrent
 sessions with `StateCopy` or `Auto`.
 
+On models with sliding-window attention (`LlamaSession.HasSlidingWindowAttention`), `CaptureState`
+also writes the sliding-window part back into the live sequence (`NormalizeOnCapture`, on by
+default). libllama restores sliding-window cells in a different cache layout than the live one, and
+GPU and CPU attention kernels are not invariant to that layout. With normalization, decoding after a
+restore repeats decoding after the capture exactly. A capture then changes the session's last-bit
+numerics, so a replica that must match a rewinding session should capture at the same positions
+(ADR-0027). After a capture or a restore, the sliding-window cache holds only that point's window,
+so `TruncateTo` refuses (returns `false`) to truncate further back; restore an earlier state
+instead.
+
 To run the model-gated generation tests, set `CIDER_TEST_MODEL` to a Qwen3 GGUF and
 `CIDER_TEST_HYBRID_MODEL` to a Qwen3.5 GGUF before running `dotnet test`.
 
