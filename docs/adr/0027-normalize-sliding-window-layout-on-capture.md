@@ -50,8 +50,9 @@ After the round trip, or after any restore, the SWA cache holds only the capture
 before it. On a model with SWA, `TruncateTo` therefore refuses (returns `false`) a truncation whose next
 token would attend to positions the SWA cache no longer holds. libllama keeps a sequence's positions
 contiguous from `llama_memory_seq_pos_min`, so the check is llama-server's: truncating to `p` needs
-`pos_min < max(0, p - n_swa + 2)`. Before this change, such a truncation after a restore succeeded and
-decoded without that history.
+`pos_min < max(0, p - n_swa + 2)`, or `pos_min == 0` (a cache that still starts at position 0 holds every
+earlier position, as llama-server's checkpoint search also accepts). Before this change, such a truncation
+after a restore succeeded and decoded without that history.
 
 The tests run on two random-weight fixtures committed under `test/Cider.Tests/Fixtures`: a hybrid
 `inkling2` (1.4 MB) and a pure-attention `gemma3` (0.9 MB). On them the restore tests fail without
