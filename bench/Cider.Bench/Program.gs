@@ -159,6 +159,9 @@ func PrintBenchUsage() {
         "  --decoding <model.gguf>        Run token generation, grammar, and snapshot/rollback benchmarks"
     )
     Console.WriteLine(
+        "  --speculative <model.gguf>     Decode rate with and without speculative decoding (MTP head, or --draft-model <gguf>; --draft-max N, --gen-tokens N)"
+    )
+    Console.WriteLine(
         "  --embedding-batch <model.gguf> Compare per-row vs multi-sequence embedding throughput (--embedding-rows, --embedding-rounds)"
     )
     Console.WriteLine("  --skip-live | --micro-only     Run only core pipeline + SelectiveLmHead microbenchmarks")
@@ -191,11 +194,23 @@ func Main(args[]string) {
     var decodingGpuLayers = 0
     var decodingBackend = "auto"
     var decodingDevice string? = nil
+    var speculativeModel = ""
+    var draftModel string? = nil
+    var draftMax = 4
+    var genTokens = 256
 
     for i in 0 ... args.Length {
         let arg = args[i]
         if arg == "--decoding" && i + 1 < args.Length {
             decodingModel = args[i + 1]
+        } else if arg == "--speculative" && i + 1 < args.Length {
+            speculativeModel = args[i + 1]
+        } else if arg == "--draft-model" && i + 1 < args.Length {
+            draftModel = args[i + 1]
+        } else if arg == "--draft-max" && i + 1 < args.Length {
+            draftMax = Int32.Parse(args[i + 1])
+        } else if arg == "--gen-tokens" && i + 1 < args.Length {
+            genTokens = Int32.Parse(args[i + 1])
         } else if arg == "--embedding-batch" && i + 1 < args.Length {
             embeddingBatchModel = args[i + 1]
         } else if arg == "--embedding-rows" && i + 1 < args.Length {
@@ -225,6 +240,15 @@ func Main(args[]string) {
         device.Device = decodingDevice
         device.GpuLayers = decodingGpuLayers
         EmbeddingBatchBench.Run(embeddingBatchModel, device, embeddingRows, embeddingRounds, embeddingThreads)
+        return
+    }
+
+    if speculativeModel.Length > 0 {
+        let device = LlamaDeviceOptions()
+        device.Backend = decodingBackend
+        device.Device = decodingDevice
+        device.GpuLayers = decodingGpuLayers
+        SpeculativeBench.Run(speculativeModel, device, draftMax, genTokens, draftModel, nil)
         return
     }
 

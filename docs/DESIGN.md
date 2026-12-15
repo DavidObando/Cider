@@ -371,7 +371,7 @@ use a separate layer in `Cider.Native`. It does not change `LlamaCppBackend` or 
 | `SamplingOptions` | Greedy (`Temperature <= 0`) or top-k → top-p → min-p → temperature → `dist(seed)`; optional GBNF `Grammar`. |
 | `LlamaSampler` | `ITokenSampler` over llama.cpp's sampler chain. Each step fills a pinned `llama_token_data` array from the logits, applies the `TokenMask` while filling, then the grammar sampler, then the selection chain. |
 | `TokenMask` | Allow list, deny list, sparse biases and a dense bias vector, applied before any sampler (including the grammar). |
-| `TokenGenerator` | Streaming loop with a per-step callback that can stop, take checkpoints, roll back to a checkpoint, and change the mask. |
+| `TokenGenerator` | Streaming loop with a per-step callback that can stop, take checkpoints, roll back to a checkpoint, and change the mask. `GenerationOptions.Speculative` verifies drafts from an `ISpeculativeDraftSource` (the model's MTP head, `LlamaSession.MtpDraftSource`, or a `LlamaDraftModel`) on an `ISpeculativeTarget` (ADR-0029). |
 
 **Design decisions.**
 
