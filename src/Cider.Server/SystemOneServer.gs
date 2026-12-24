@@ -92,6 +92,7 @@ public class SystemOneServer : IDisposable {
     }
 
     public prop CurrentInflight int32 -> Volatile.Read(in currentInflight)
+    internal prop CurrentDispatched int64 -> Volatile.Read(in currentDispatched)
 
     // Starts a background HttpListener on http://127.0.0.1:<port>/ (pass port = 0 for an ephemeral port).
     public func Start(port int32 = 0) int32 {
