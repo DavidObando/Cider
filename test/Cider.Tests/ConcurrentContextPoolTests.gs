@@ -5,6 +5,7 @@ import Cider.Native
 import Cider.Server
 import System
 import System.Collections.Generic
+import System.Runtime.InteropServices
 import System.Threading
 import System.Threading.Tasks
 import Xunit
@@ -81,6 +82,29 @@ internal class BarrierConcurrentBackend : ILogitBackend {
 }
 
 public class ConcurrentContextPoolTests {
+    @Fact
+    public func NativePoll_ObservesDeadlineWithoutTimerAndResetsOnRelease() {
+        let slots = ConcurrentContextPoolTests.MakeSlots(2)
+        try {
+            let poll = Marshal.GetDelegateForFunctionPointer[LlamaAbortCallback](LlamaCppBackend.AbortCallbackPtr)
+            let ctrl = slots[0].AbortControl
+            let (_, reg) = ctrl.BeginRequest(CancellationToken.None, () -> false)
+            try {
+                ctrl.SetDeadline(DateTimeOffset.MaxValue)
+                Assert.Equal(uint8(0), poll(ctrl.AbortFlagPtr))
+                ctrl.SetDeadline(DateTimeOffset.MinValue)
+                Assert.Equal(0, ctrl.ReadAbortFlag())
+                Assert.Equal(uint8(1), poll(ctrl.AbortFlagPtr))
+                Assert.Equal(uint8(0), poll(slots[1].AbortControl.AbortFlagPtr))
+            } finally {
+                ctrl.EndRequest(reg)
+            }
+            Assert.Equal(uint8(0), poll(ctrl.AbortFlagPtr))
+        } finally {
+            ConcurrentContextPoolTests.FreeSlots(slots)
+        }
+    }
+
     shared {
         private func MakeSlots(count int32)[]MockPoolSlot {
             let slots = [count]MockPoolSlot

@@ -3,7 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-11-24
 - **Phase**: Core / Native / Server
-- **Related**: issue #18; [ADR-0001](0001-single-pass-logit-readout-and-primitives.md); [ADR-0002](0002-single-sequence-prefix-reuse-over-batched-decode.md)
+- **Related**: issue #18; [ADR-0001](0001-single-pass-logit-readout-and-primitives.md); [ADR-0002](0002-single-sequence-prefix-reuse-over-batched-decode.md); [ADR-0031](0031-native-deadline-polling.md)
 
 ## Context
 

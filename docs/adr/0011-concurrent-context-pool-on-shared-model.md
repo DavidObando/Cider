@@ -3,7 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-11-24
 - **Phase**: Native / Server
-- **Related**: `docs/DESIGN.md` §3.2; issue #21; [ADR-0002](0002-single-sequence-prefix-reuse-over-batched-decode.md); [ADR-0008](0008-decision-cancellation-deadlines-and-native-abort.md); [ADR-0009](0009-cross-request-prefix-reuse-and-state-first-layout.md); [ADR-0010](0010-state-token-budgeting-and-truncation.md)
+- **Related**: `docs/DESIGN.md` §3.2; issue #21; [ADR-0002](0002-single-sequence-prefix-reuse-over-batched-decode.md); [ADR-0008](0008-decision-cancellation-deadlines-and-native-abort.md); [ADR-0009](0009-cross-request-prefix-reuse-and-state-first-layout.md); [ADR-0031](0031-native-deadline-polling.md); [ADR-0010](0010-state-token-budgeting-and-truncation.md)
 
 ## Context
 

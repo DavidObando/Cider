@@ -133,6 +133,12 @@ public class LlamaCancellationIntegrationTests {
         let zeroOutcome = await client.TryDecideAsync(baselineReq, TimeSpan.Zero)
         Assert.Equal(DecisionStatus.DeadlineExceeded, zeroOutcome.Status)
 
+        // No DecisionClient timer: an expired batch must stop on the slot itself, even on a warm cache hit.
+        let expired = PromptPlanner.Plan(baselineReq)
+        expired.EffectiveDeadline = DateTimeOffset.UtcNow.AddSeconds(-1.0)
+        Assert.Throws[OperationCanceledException](() -> backend.ScoreBatch(expired, baselineReq))
+        LlamaCancellationIntegrationTests.AssertExactMatch(baselineResp, await client.DecideAsync(baselineReq))
+
         // 2. Single-batch mid-prefix cancellation INSIDE a single llama_decode call via native abort_callback.
         // Synchronize directly on OnNativeAbortCallbackPoll so we prove llama_decode itself aborted
         // natively (rather than a managed check before or after llama_decode).

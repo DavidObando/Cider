@@ -6,20 +6,36 @@ import System.Runtime.InteropServices
 import System.Threading
 import System.Threading.Tasks
 
-// Per-slot native abort flag (4-byte unmanaged int32) and monotonic request generation counter
+// Per-slot native abort flag, aligned UTC deadline and monotonic request generation counter
 // so cancelling or timing out a decision on one context slot aborts only that slot without
 // affecting concurrent sibling slots sharing the same loaded model.
 public class SlotAbortControl {
+    private const DeadlineOffset = 8
     private var abortFlagPtr nint = IntPtr.Zero
     private var activeRequestGen int64 = 0L
 
     public init() {
-        abortFlagPtr = Marshal.AllocHGlobal(4)
+        abortFlagPtr = Marshal.AllocHGlobal(16)
         Marshal.WriteInt32(abortFlagPtr, 0)
+        Marshal.WriteInt64(abortFlagPtr, DeadlineOffset, -1L)
         Interlocked.MemoryBarrier()
     }
 
     public prop AbortFlagPtr nint -> abortFlagPtr
+
+    // Only the slot owner sets the deadline, outside native decode. The timer can be delayed
+    // by thread pool saturation, but a native worker can still check expiry at each poll.
+    internal func SetDeadline(deadline DateTimeOffset?) {
+        Marshal.WriteInt64(abortFlagPtr, DeadlineOffset, deadline?.UtcTicks ?? -1L)
+        Interlocked.MemoryBarrier()
+    }
+
+    shared {
+        internal func DeadlineExpired(ptr nint) bool {
+            let ticks = Marshal.ReadInt64(ptr, DeadlineOffset)
+            return ticks >= 0L && DateTimeOffset.UtcNow.UtcTicks >= ticks
+        }
+    }
 
     // Begins a cancellable native request scope on this slot: advances the generation counter,
     // clears the abort flag, rechecks disposal (preventing a lost Dispose signal), and binds
@@ -51,6 +67,7 @@ public class SlotAbortControl {
     public func EndRequest(registration CancellationTokenRegistration) {
         Interlocked.Increment(ref activeRequestGen)
         registration.Dispose()
+        SetDeadline(nil)
     }
 
     public func SignalAbort() {
@@ -78,7 +95,7 @@ public class SlotAbortControl {
         return Marshal.ReadInt32(ptr)
     }
 
-    // Frees the 4-byte unmanaged abort flag memory. Must be called only after native abort callbacks
+    // Frees the unmanaged abort control. Must be called only after native abort callbacks
     // have been detached and the owning llama_context has been freed.
     public func FreeNative() nint {
         let ptr = abortFlagPtr
