@@ -1,8 +1,8 @@
 # Cider.NET
 
-**Low-level System One decision model library (`Choice`, `Score`, `Noul`) for .NET, written in [G#](https://github.com/DavidObando/gsharp).**
+**System One decisions, calibration, and embedding interfaces for .NET.**
 
-`Cider.NET` evaluates structured or unstructured application state against bounded, typed questions in a **single prefill forward pass**, reading next-token logits over permitted option labels to return calibrated probability distributions and confidence scores without autoregressive text generation.
+`Cider.NET` is the core of [Cider](https://github.com/DavidObando/Cider). Ask typed questions (`Choice`, `Score`, `Noul`) about application state and get probabilities and confidence scores without generating or parsing an answer. You can fit calibration profiles from labeled examples and use `IEmbeddingBackend` and `EmbeddingMath` to work with vectors.
 
 ## Installation
 
@@ -10,7 +10,7 @@
 dotnet add package Cider.NET
 ```
 
-For in-process GGUF weight loading (`libllama` Metal/CPU P/Invoke and pure-G# selective LM-head projection), also install [`Cider.Native`](https://www.nuget.org/packages/Cider.Native/).
+For in-process decisions, token generation, or embeddings from local GGUF models, use [`Cider.Native`](https://www.nuget.org/packages/Cider.Native/) and the [runtime package for your platform](https://github.com/DavidObando/Cider/tree/main/src/Cider.Native.Runtime).
 
 ## Quick Start (G#)
 

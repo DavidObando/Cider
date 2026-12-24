@@ -1,6 +1,9 @@
 # Cider.Server
 
-**Drop-in Jev-compatible `POST /v1/systemone` and `POST /v1/classifier` HTTP server tool for .NET, powered by [`Cider.NET`](https://www.nuget.org/packages/Cider.NET/) and [`Cider.Native`](https://www.nuget.org/packages/Cider.Native/).**
+**Serve Jev-compatible decisions and OpenAI-compatible embeddings over HTTP or local IPC.**
+
+`cider-server` is an optional .NET tool for applications that want to call Cider from another process.
+For token generation and per-token callbacks, use [`Cider.Native`](https://github.com/DavidObando/Cider/tree/main/src/Cider.Native#generate) in-process.
 
 ## Installation
 
@@ -100,6 +103,49 @@ under `--enforce-model-id`); when `--embedding-model` specifies a distinct ID, `
 and `--enforce-model-id` validates `/v1/embeddings` against `--embedding-model`. When `--embedding-gguf` is omitted,
 `POST /v1/embeddings` delegates to the active backend if it implements `IEmbeddingBackend` (e.g. `llamacpp` or
 `deterministic`) and returns `501` otherwise.
+
+## Ask three questions in one request
+
+With the `llamacpp` server above listening on port 8080, send one support ticket as shared state.
+`choice` selects a team, `score` rates urgency against an ordered rubric, and `noul` estimates the
+probability that the customer requested a refund.
+
+```sh
+curl -s http://127.0.0.1:8080/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "qwen3:0.6b",
+    "state": "Hi, I was charged twice on invoice #912 and my Stripe webhook is returning HTTP 500. Please refund the duplicate charge ASAP.",
+    "questions": {
+      "department": {
+        "type": "choice",
+        "instructions": "Which team should handle this ticket first?",
+        "criteria": {
+          "billing": "Invoices, duplicate charges, and refunds",
+          "technical": "API errors, webhooks, and outages",
+          "sales": "Pricing and plan upgrades"
+        }
+      },
+      "urgency": {
+        "type": "score",
+        "instructions": "How urgent is this customer request?",
+        "criteria": [
+          "Low: general question, no impact",
+          "Medium: minor issue or billing inquiry",
+          "High: time-sensitive billing or production error"
+        ]
+      },
+      "refund_requested": {
+        "type": "noul",
+        "instructions": "Is the customer explicitly asking for a refund?",
+        "criteria": {
+          "true": "Customer asks for money back or a refund",
+          "false": "No refund is requested"
+        }
+      }
+    }
+  }' | jq .
+```
 
 ## Endpoints & Wire Contract
 

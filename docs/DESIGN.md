@@ -1,4 +1,4 @@
-# Cider — System One Decision Engine for .NET (G#)
+# Cider — Programmable Local AI Inference for .NET (G#)
 
 > **Status:** Draft Architecture & Engineering Specification  
 > **Language & Runtime:** G# (`Gsharp.NET.Sdk` `0.5.698`) targeting `.NET 10.0`  
@@ -8,9 +8,15 @@
 
 ## 1. Executive Summary & Goals
 
-**Cider** is a low-level, high-throughput .NET library and optional `/v1/systemone` server written in **G#** that implements a **Jev-compatible "System One" Decision Model** powered by small **Qwen** models (`0.6B` to `4B`, with optional `27B` teacher/high-precision support) running **in-process via direct weight loading** or **remotely via Ollama / OpenAI / SystemOne endpoints**.
+**Cider** exposes [three inference operations](adr/0007-stateless-primitives-boundary-embeddings-and-vdm-scope.md) to .NET applications. The host owns validation, orchestration, and storage.
 
-Unlike generative LLM pipelines that decode natural-language prose or JSON token-by-token and parse the output, Cider treats the language model strictly as a **single-pass prefill probability engine**:
+- **Decide** (sections 2–7): `DecisionClient` answers bounded System One questions using model probabilities rather than generated text.
+- **Generate** (section 8): `LlamaSession` and `TokenGenerator` expose token-by-token decoding, including grammars, dynamic masks, checkpoints, and rollback.
+- **Embed** ([ADR-0017](adr/0017-embeddings-api-and-context-isolation.md)): `IEmbeddingBackend` returns vectors and their provenance. `LlamaCppBackend` shares model weights but isolates embedding and decision contexts; `LlamaEmbedder` loads a separate model.
+
+All three can run in-process. The optional `cider-server` exposes decisions and embeddings over HTTP or local IPC. Generation callbacks run in the host application.
+
+The **decision path** treats the language model as a single-pass prefill probability engine:
 
 ```text
 Structured or Unstructured State  +  Named Typed Questions (Choice | Score | Noul)
@@ -27,10 +33,10 @@ Structured or Unstructured State  +  Named Typed Questions (Choice | Score | Nou
 
 ### Core Engineering Principles
 
-1. **No Autoregressive Generation:** Every question is answered by reading the logits at the single token position immediately following an assistant prefill boundary (`{"answer": "` or model-specific slot). Zero tokens are decoded after the label position. (This applies to the decision primitives. `Cider.Native` also ships a separate token-generation layer for constrained and checked decoding; see §8.)
-2. **Low-Level, Zero-Daemon Portability First:** Cider is designed to run in-process by loading `.gguf` weights directly (including resolving existing local Ollama blobs from `~/.ollama/models/` without requiring `ollama serve`), while also supporting HTTP backends (Ollama `/api/generate`, vLLM/SGLang `/v1/chat/completions`, and TypeSafe `/v1/systemone`).
+1. **Non-generating decisions:** Each decision reads logits at the single token position immediately following an assistant prefill boundary (`{"answer": "` or a model-specific slot). Generation runs through a separate API.
+2. **In-process execution first:** Cider loads `.gguf` weights directly, including local Ollama blobs from `~/.ollama/models/` without requiring `ollama serve`. Decisions also support Ollama `/api/generate` and SystemOne `/v1/systemone` HTTP backends.
 3. **Pragmatic Off-the-Shelf Leverage:** We use battle-tested components where they provide clear leverage (`libllama` / `llama.cpp` C ABI via G# `@DllImport` for Metal/CUDA/SIMD quantized kernels, `.NET 10` `System.Numerics.Tensors.TensorPrimitives`, `System.Text.Json.Utf8JsonWriter`, and `Microsoft.ML.Tokenizers` or an embedded GGUF BPE table), while keeping the prompt planner, KV/SSM state branching, selective logit readout, calibration math, and wire protocol 100% in low-level G#.
-4. **Deterministic Host Control Flow:** Cider never executes tools or loops on its own. It returns strongly typed probability distributions and calibrated confidence metrics so G# / C# / F# application code owns all thresholds, branching, retries, and fallbacks.
+4. **Host control:** Application code sets decision thresholds, validates generated output, and chooses when to retry, fall back, or execute a tool. Cider does not execute tools.
 
 ---
 
