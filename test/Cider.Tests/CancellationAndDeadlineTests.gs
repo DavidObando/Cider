@@ -72,7 +72,16 @@ public class ControllableLogitBackend : ILogitBackend {
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false)
         try {
             cancellationToken.ThrowIfCancellationRequested()
-            return await Task.Run(() -> ScoreBatchLocked(batch, request, cancellationToken)).ConfigureAwait(false)
+            // The fake's hooks block on wait handles. Leave the pool free to run timer callbacks.
+            return await Task
+                .Factory
+                .StartNew[BatchScoreResult](
+                () -> ScoreBatchLocked(batch, request, cancellationToken),
+                cancellationToken,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default
+            )
+                .ConfigureAwait(false)
         } finally {
             gate.Release()
         }
@@ -265,6 +274,10 @@ public class LegacySlowLogitBackend : ILogitBackend {
     }
 }
 
+@CollectionDefinition("DecisionDeadlines", DisableParallelization: true)
+public class DecisionDeadlineCollection { }
+
+@Collection("DecisionDeadlines")
 public class CancellationAndDeadlineTests {
     shared {
         private func MakeChoiceRequest(stateText string = "Ticket about duplicate charge.") DecisionRequest {

@@ -77,7 +77,13 @@ normalization on the CPU, so CI exercises them.
 - Non-SWA models keep their behavior and cost.
 - Verification:
   - Done: the random-weight fixtures on CPU, Vulkan and CUDA.
-  - Not done: Inkling 2 Mini itself. Rerun the issue's snapshot check on it before relying on the fix there.
+  - Follow-up for #88 (2026-12-24): trained `inkling2_loop` on Apple M5 Max Metal, b13696,
+    [Inkling 2 Mini UD-IQ2_XXS](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1),
+    `n_ctx=16384`, `n_swa=1024`. With a 15,000-token prefix followed by a short prompt, both
+    partial restores and the full restore reproduced the next-token logits and 64 greedy tokens
+    exactly. The later partial checkpoint also matched the uninterrupted continuation.
+    Set `CIDER_TEST_INKLING_MODEL` to that GGUF and run `dotnet test Cider.slnx -c Release
+    --filter FullyQualifiedName~Inkling2Loop_LongPrompt` to repeat the check.
 
 ## Alternatives considered
 

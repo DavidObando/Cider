@@ -421,7 +421,7 @@ IDisposable {
                     Interlocked.MemoryBarrier()
                 }
             }
-            return if Marshal.ReadInt32(userData) != 0 {
+            return if Marshal.ReadInt32(userData) != 0 || SlotAbortControl.DeadlineExpired(userData) {
                 uint8(1)
             } else {
                 uint8(0)
@@ -1298,6 +1298,7 @@ IDisposable {
         var prefixSnapshotBytes[]?uint8 = nil
 
         try {
+            slot.AbortControl.SetDeadline(batch.EffectiveDeadline)
             cancellationToken.ThrowIfCancellationRequested()
 
             let firstSuffixTokens = branchSuffixTokens[0]
@@ -1765,6 +1766,9 @@ IDisposable {
         var offset = 0
         while offset < tokenCount {
             cancellationToken.ThrowIfCancellationRequested()
+            if SlotAbortControl.DeadlineExpired(slot.AbortControl.AbortFlagPtr) {
+                throw OperationCanceledException("Decision deadline expired before native decode")
+            }
             let remaining = tokenCount - offset
             let chunkLen = if remaining < maxChunk {
                 remaining
@@ -1796,8 +1800,9 @@ IDisposable {
 
                 let status = LlamaCppInterop.llama_decode(ctxPtr, nativeBatch)
                 Volatile.Write(ref lastNativeDecodeStatus, status)
+                let expired = SlotAbortControl.DeadlineExpired(slot.AbortControl.AbortFlagPtr)
                 if status != 0 {
-                    if cancellationToken.IsCancellationRequested || slot.AbortControl.ReadAbortFlag() != 0 {
+                    if cancellationToken.IsCancellationRequested || slot.AbortControl.ReadAbortFlag() != 0 || expired {
                         Interlocked.Increment(ref nativeDecodeAbortCount)
                         cancellationToken.ThrowIfCancellationRequested()
                         if contextPool.IsDisposing {
@@ -1806,6 +1811,9 @@ IDisposable {
                         throw OperationCanceledException("Native llama_decode was aborted")
                     }
                     throw InvalidOperationException("llama_decode failed with code $status at pos ${startPos + offset}")
+                }
+                if expired {
+                    throw OperationCanceledException("Decision deadline expired during native decode")
                 }
             } finally {
                 LlamaCppInterop.llama_batch_free(nativeBatch)

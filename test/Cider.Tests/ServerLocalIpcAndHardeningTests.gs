@@ -1414,16 +1414,19 @@ public class ServerLocalIpcAndHardeningTests {
             using let rejected = await httpClient.GetAsync(url)
             Assert.Equal(HttpStatusCode.ServiceUnavailable, rejected.StatusCode)
 
-            // Free exactly one dispatch slot; two sequential requests must both succeed with 200,
-            // proving ProcessHttpContextDispatchedAsync releases its slot in finally.
+            // Free exactly one slot. Receiving the body can precede the dispatcher's finally block.
             server.ReleaseDispatchSlot()
             held = held - 1
 
-            using let ok1 = await httpClient.GetAsync(url)
-            Assert.Equal(HttpStatusCode.OK, ok1.StatusCode)
-
-            using let ok2 = await httpClient.GetAsync(url)
-            Assert.Equal(HttpStatusCode.OK, ok2.StatusCode)
+            for _ in 0 ... 2 {
+                using let ok = await httpClient.GetAsync(url)
+                Assert.Equal(HttpStatusCode.OK, ok.StatusCode)
+                let elapsed = System.Diagnostics.Stopwatch.StartNew()
+                while server.CurrentDispatched > int64(held) && elapsed.ElapsedMilliseconds < 2000L {
+                    await Task.Delay(10)
+                }
+                Assert.Equal(int64(held), server.CurrentDispatched)
+            }
         } finally {
             for i in 0 ... held {
                 server.ReleaseDispatchSlot()
