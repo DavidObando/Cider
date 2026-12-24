@@ -86,6 +86,42 @@ public class LlamaSlidingWindowRestoreIntegrationTests {
         private func Describe(s LlamaSession) string -> "${s.BackendName}, n_swa ${s.SlidingWindow}"
     }
 
+    // The original #88 workload, opt-in because the trained looped model is several GB.
+    @Fact
+    public func Inkling2Loop_LongPromptRestoresMatchUninterruptedDecode() {
+        guard let path = Environment.GetEnvironmentVariable("CIDER_TEST_INKLING_MODEL") && path.Length > 0 else {
+            return
+        }
+        using let s = LlamaSession(path, nCtx: 16384U, nBatch: 512U)
+        Assert.True(s.HasSlidingWindowAttention && s.NormalizeOnCapture && s.IsHybridOrRecurrent)
+        let prefix = LlamaSlidingWindowRestoreIntegrationTests.Tokens(s.VocabSize, 15000, 88)
+        let prompt = TestModel.ChatPrompt(s, "Write a short function that adds two integers.")
+        let last = prompt[^1]
+        s.Evaluate(prefix)
+        s.Evaluate(prompt[.. ^1])
+        let partial = s.CaptureState(SequenceStatePart.PartialOnly)
+        let full = s.CaptureState()
+        s.Evaluate([]int32{last})
+        let atA = TestModel.Copy(s.GetLogits())
+        let accepted = LlamaSlidingWindowRestoreIntegrationTests.Greedy(s, 64)
+        let next = LlamaSlidingWindowRestoreIntegrationTests.Argmax(s.GetLogits())
+        let b = s.CaptureState(SequenceStatePart.PartialOnly)
+        s.Evaluate([]int32{next})
+        let atB = TestModel.Copy(s.GetLogits())
+        let expected = LlamaSlidingWindowRestoreIntegrationTests.Greedy(s, 64)
+        s.RestoreState(b)
+        s.Evaluate([]int32{next})
+        Assert.Equal(atB, s.GetLogits())
+        Assert.Equal(expected, LlamaSlidingWindowRestoreIntegrationTests.Greedy(s, 64))
+
+        for state in[]SequenceState{partial, partial, full} {
+            s.RestoreState(state)
+            s.Evaluate([]int32{last})
+            Assert.Equal(atA, s.GetLogits())
+            Assert.Equal(accepted, LlamaSlidingWindowRestoreIntegrationTests.Greedy(s, 64))
+        }
+    }
+
     @Theory
     @InlineData("inkling2-random.gguf")
     @InlineData("gemma3-random.gguf")

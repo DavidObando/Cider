@@ -123,8 +123,13 @@ measurement used (acceptance 25-26%, as in llama.cpp):
   less, but that was not measured.
 - On this small model and prompt, drafting is a loss in llama-server too. On a code prompt, the CPU reaches
   71% acceptance and 1.22x the plain decode rate.
-- The speed criterion of issue #89, a 27B Qwen model on par with llama-server, was not measured: that
-  machine was not available. `Cider.Bench --speculative` measures it.
+- Follow-up for #89 (2026-12-24, b13696, Apple M5 Max Metal): `Cider.Bench --speculative
+  qwen3.8:27b-q8_0 --llama-backend metal --gpu-layers -1 --draft-max 4 --gen-tokens 128` measured
+  12.7 tok/s without drafting and 20.9 tok/s with MTP. All 128 greedy tokens matched. The b13696
+  `llama-server` binary, same weights, 22-token story prompt, one slot, 4,096 context, 512 batch
+  and microbatch, `--spec-type draft-mtp --spec-draft-n-max 4`, reached 19.4 tok/s. Both accepted
+  78/190 proposals. These are the faster of two runs per mode after warmup, excluding prefill.
+  This shows comparable throughput on this host, not a CUDA comparison or a guaranteed speedup.
 
 **Exactness.**
 
