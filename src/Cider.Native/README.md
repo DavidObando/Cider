@@ -1,19 +1,82 @@
 # Cider.Native
 
-**In-process GGUF v3 weight loader, selective $K$-row LM-head engine, and `libllama` CPU/GPU (Metal, Vulkan, CUDA) backend for [`Cider.NET`](https://www.nuget.org/packages/Cider.NET/).**
+**Run local models in your .NET process to make decisions, generate text, and compute embeddings.**
 
-`Cider.Native` runs System One decisions (`Choice`, `Score`, `Noul`) directly in-process from `.gguf` files or local Ollama model blobs (`~/.ollama/models/blobs/`) without requiring an external inference server.
+`Cider.Native` loads GGUF files or existing Ollama model blobs through `llama.cpp`. Use `LlamaCppBackend` for decisions and embeddings, `LlamaSession` for step-by-step generation, or `LlamaEmbedder` for a dedicated embedding model. No inference server is required.
 
 ## Installation
 
+Install the [runtime package for your platform](https://github.com/DavidObando/Cider/tree/main/src/Cider.Native.Runtime) at the same version as `Cider.Native`. For example, on Linux x64 (glibc):
+
 ```sh
 dotnet add package Cider.Native
+dotnet add package Cider.Native.Runtime.linux-x64
+```
+
+## Quick Start (G#)
+
+Run each example independently with a local `qwen3:0.6b` model (`ollama pull qwen3:0.6b`), or replace the tag with the path to a compatible GGUF file. See the [C# examples](https://github.com/DavidObando/Cider#quick-start) in the project README.
+
+### Decide
+
+```gsharp
+package Demo
+
+import Cider
+import Cider.Native
+import System
+
+using let backend = LlamaCppBackend("qwen3:0.6b")
+let client = DecisionClient(backend, "qwen3:0.6b")
+let answer = client.DecideChoice(
+    "Please refund the duplicate charge on invoice #912.",
+    "Which team should handle this ticket?",
+    ChoiceOption("billing", "Invoices, duplicate charges, and refunds"),
+    ChoiceOption("technical", "API errors and outages")
+)
+Console.WriteLine("${answer.SelectedChoice} (confidence: ${answer.Confidence:F2})")
+```
+
+### Generate
+
+```gsharp
+package Demo
+
+import Cider.Native
+import System
+
+using let session = LlamaSession("qwen3:0.6b")
+let grammar = `root ::= "invoice=" [0-9]+ "\n"`
+using let sampler = session.CreateSampler(SamplingOptions.Greedy().WithGrammar(grammar))
+let prompt = session.Tokenize("Extract the invoice number: I was charged twice for invoice #912.\n")
+let result = TokenGenerator(session, sampler).Run(prompt, GenerationOptions(){MaxTokens = 32})
+Console.WriteLine("${result.Reason}: ${result.Text}")
+```
+
+### Embed
+
+```gsharp
+package Demo
+
+import Cider
+import Cider.Native
+import System
+
+using let embedder = LlamaEmbedder("qwen3:0.6b")
+let batch = embedder.Embed([]string{"I was charged twice.", "How to dispute a duplicate charge"})
+let vectors = batch.Embeddings
+Console.WriteLine(EmbeddingMath.CosineSimilarity(vectors[0], vectors[1]))
 ```
 
 ## Key Components
 
 - **`LlamaCppBackend`**: Direct `@DllImport("llama")` P/Invoke backend with GPU offload (Metal on Apple silicon, Vulkan on Linux and Windows x64, CUDA when you supply it; see [GPU backends](#gpu-backends)) and CPU execution. Loads GGUF weights **once** and supports a configurable pool of `N` independent single-sequence `llama_context` slots (`maxConcurrency`, default `1`) with prefix-affinity checkout, explicit per-context thread control (`threads` / `threadsBatch`, matching llama.cpp `n_threads` / `n_threads_batch`, with automatic pool-budgeted defaults when `0`), and effective native thread reporting via `Threads`, `ThreadsBatch`, `Placement.Describe()`, and `DescribeDiagnostics()`. Implements `IModelIdentityProvider` (`GetModelHash` / `GetModelHashAsync`) reusing its bound-handle SHA-256 `BoundModelFiles` / `BoundFileHasher` identity (including multi-shard split GGUFs, without allocating the embedding context) so `CalibrationWorkflow` and `DecisionClient.LoadCalibration` verify exact loaded weights fail-closed (ADR-0018). Automatically detects the model family's `PromptLayout` (`chatml`, `llama3`, `gemma`, `phi3`, `mistral`, or `llama_chat_apply_template` probe) from GGUF `tokenizer.chat_template` / `general.architecture` (`DetectedPromptLayout`), prevents duplicate BOS tokens on BOS-prefixed layouts, validates all candidate labels as single distinct tokens at the readout prefill boundary before decode (`InvalidLabelTokenException`), evaluates the shared `System + State` prefix once on `seq_id = 0`, reuses/branches prefix KV and recurrent SSM states both within and across consecutive requests (`llama_memory_seq_rm` LCP truncation for pure-attention models and bounded LRU `PrefixStateCache` snapshots via `llama_state_seq_get/set_data_ext` for hybrid/recurrent models), implements `ITokenCountingBackend` (`ContextWindowTokens` + exact `llama_tokenize` counting) with pre-decode `StateTooLargeException` guards, implements `IEmbeddingBackend` (`Embed` / `EmbedAsync`) via a **dedicated lazily allocated `llama_context`** sharing the loaded model weights so embedding passes never disturb decision KV/SSM prefix caches (ADR-0007 / ADR-0017), and wires per-slot native `abort_callback` flags with cancellable semaphore queuing so cancelling or timing out one decision or embedding call aborts cleanly without disturbing concurrent siblings.
 - **`LlamaEmbedder`**: Standalone `IEmbeddingBackend` & `ITokenCountingBackend` for dedicated contrastive/encoder embedding GGUFs (e.g., `Qwen3-Embedding-0.6B`, `EmbeddingGemma-2`, BERT/Nomic) or causal GGUFs, supporting `Auto` (model-native pooling or `Mean` fallback), `Mean`, `Last`, and `Cls` pooling, encoder-only (`llama_encode`) and decoder (`llama_decode`) models, L2 normalization, SHA-256 `ModelHash` provenance, `LlamaDeviceOptions`, `ExplicitConfiguration`, `ICiderLogger`, and native abort cancellation. Every result reports ordered per-row original/effective token counts (`RowTokens`). Setting `EmbeddingOptions.MaxSequencesPerBatch` above `1` evaluates several independent rows in one native call (`SupportsMultiSequenceEvaluation`), with a per-row fallback for recurrent and hybrid models or backends that reject it (ADR-0019). Encoder-decoder models are not supported for embeddings.
+
+- **`SelectiveLmHead`**: Projects the final normalized hidden state $h_{\text{last}} \in \mathbb{R}^d$ **only** against the $K \le 255$ permitted option token rows (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`) rather than all `151,936` vocabulary rows (~`38,000×` output-head speedup).
+- **`GgufFile` & `GgufTokenizer`**: Zero-dependency memory-mapped GGUF v2/v3 parser (with `GetChatTemplate()` / `DetectPromptLayout()`) and byte-level BPE tokenizer with multi-family special-token support (`chatml`, `llama3`, `gemma`, `phi3`, `mistral`) and readout-boundary single-token label validation.
+- **`Qwen3ManagedBackend`**: Pure managed G# GGUF execution backend powered by `SelectiveLmHead`.
+- **`LlamaSession` / `LlamaSampler` / `TokenGenerator`**: Stream tokens with UTF-8-safe text deltas, optional GBNF grammars, dynamic token masks, checkpoints, rollback, and [speculative decoding](#speculative-decoding).
 
 ### Independent packed-token capacity
 
@@ -63,54 +126,13 @@ on tokens per row, actual budget, model, kernels and hardware: fewer native call
 speedup guarantee. The model-gated `LlamaEmbedder_ExpandedCapacity_LongRowsScaleAtFixedInputLimit`
 test uses `CIDER_TEST_EMBEDDING_MODEL` and optionally `CIDER_TEST_EMBEDDING_DEVICE` (default `cpu`,
 e.g. `Vulkan1`), checks long-row scaling and parity and prints warmed interleaved measurements.
-- **`SelectiveLmHead`**: Projects the final normalized hidden state $h_{\text{last}} \in \mathbb{R}^d$ **only** against the $K \le 255$ permitted option token rows (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`) rather than all `151,936` vocabulary rows (~`38,000×` output-head speedup).
-- **`GgufFile` & `GgufTokenizer`**: Zero-dependency memory-mapped GGUF v2/v3 parser (with `GetChatTemplate()` / `DetectPromptLayout()`) and byte-level BPE tokenizer with multi-family special-token support (`chatml`, `llama3`, `gemma`, `phi3`, `mistral`) and readout-boundary single-token label validation.
-- **`Qwen3ManagedBackend`**: Pure managed G# GGUF execution backend powered by `SelectiveLmHead`.
-- **`LlamaSession` / `LlamaSampler` / `TokenGenerator`**: In-process token generation for constrained and checked decoding:
-  - llama.cpp sampler chains (greedy, temperature, top-k, top-p, min-p, seed), GBNF grammars and a `TokenMask` (allow, deny, bias) applied before sampling.
-  - Tokenize and detokenize, with partial-UTF-8-safe streaming (`Utf8PieceDecoder`).
-  - KV snapshot and rollback (`seq_rm` truncation or a state copy).
-  - A streaming loop whose per-step callback can stop, roll back to a checkpoint, or change the mask.
 
-## Quick Start (G#)
+## Generation checkpoints
 
-```gsharp
-package Demo
-
-import Cider
-import Cider.Native
-import System
-
-// Resolves local Ollama GGUF blob for "qwen3:0.6b" automatically without needing `ollama serve`
-using let backend = LlamaCppBackend("qwen3:0.6b", nGpuLayers: -1)
-let client = DecisionClient(backend, "qwen3:0.6b")
-
-let pRefund = client.DecideNoul(
-    "Returns are allowed within 30 days. Purchase was 12 days ago.",
-    "Is this purchase eligible for a return?"
-)
-Console.WriteLine("P(eligible) = $pRefund")
-```
-
-## Generation Quick Start (G#)
-
-```gsharp
-using let session = LlamaSession("/models/qwen3-0.6b.gguf", nGpuLayers: -1)
-using let sampler = session.CreateSampler(
-    SamplingOptions.Greedy().WithGrammar("root ::= \"let \" [a-z]+ \" = \" [0-9]+ \"\\n\"")
-)
-let gen = TokenGenerator(session, sampler)
-var lineStart GenerationCheckpoint? = nil
-let result = gen.Run(session.Tokenize(prompt, false, true), GenerationOptions(), step -> {
-    if step.TextDelta.Contains("\n") {
-        // Statement boundary: check the prefix, then keep it (checkpoint) or roll back and ban.
-        lineStart?.Dispose()
-        lineStart = step.Generator.Checkpoint()
-    }
-    StepAction.Continue
-})
-Console.WriteLine(result.Text)
-```
+During `Run`, use `step.Generator.Checkpoint()` to mark an accepted prefix. If your validator rejects
+a continuation, change `step.Generator.Mask` and return `StepAction.RollbackTo(checkpoint)`.
+With greedy sampling, retrying without changing the mask will repeat the same choice.
+See the [checked generation example](https://github.com/DavidObando/Cider#controlled-generation).
 
 `LlamaSession.CaptureState()` still creates a full, independent sequence snapshot.
 `CaptureState(SequenceStatePart.PartialOnly)` saves recurrent and sliding-window state without
