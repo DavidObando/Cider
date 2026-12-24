@@ -44,6 +44,52 @@ public class LlamaPrefixReuseIntegrationTests {
             return req
         }
 
+        // Replay the chat prompt in a fresh sequence, with no prior request or prefix tracker.
+        // The common rows originally ran in the first text prefill, not a common-length batch.
+        // Causal masking lets us pad those rows with dummy tokens, then discard the padding.
+        private func ReplayChatTransition(
+            backend LlamaCppBackend,
+            request DecisionRequest,
+            plan PlannedPromptBatch,
+            prefix[]int32,
+            common int32,
+            firstBatchLength int32
+        ) DecisionResponse {
+            using let session = LlamaSession(
+                backend.ModelPath,
+                nGpuLayers: 0,
+                nCtx: 4096U,
+                nBatch: 512U,
+                device: LlamaDeviceOptions.Cpu()
+            )
+            let padded = [firstBatchLength]int32
+            Array.Copy(prefix, padded, common)
+            session.Evaluate(padded)
+            Assert.True(session.TruncateTo(common))
+            session.Evaluate(prefix[common ..])
+            let branch = Assert.Single(plan.Branches)
+            session.Evaluate(backend.Tokenize(branch.QuestionSuffix, false, true))
+            let row = session.GetLogits()
+            let ids = backend.ValidateBranchLabels(branch, plan.LayoutName)
+            let logits = [ids.Length]float64
+            let raw = map[string, float64]{}
+            for i in 0 ... ids.Length {
+                logits[i] = float64(row[ids[i]])
+                raw[branch.Labels[i].SemanticKey] = logits[i]
+            }
+            let vocab = [row.Length]float64
+            for i in 0 ... row.Length {
+                vocab[i] = float64(row[i])
+            }
+            let replay = DeterministicLogitBackend()
+            replay.SetQuestionLogits(branch.QuestionId, raw)
+            replay.SetQuestionLabelMass(
+                branch.QuestionId,
+                DecisionMath.ComputeLabelMass(logits, DecisionMath.LogSumExp(vocab))
+            )
+            return DecisionClient(replay, plan.Model).Decide(request)
+        }
+
         private func AssertDeterministicMatch(
             expected DecisionResponse,
             actual DecisionResponse,
@@ -180,7 +226,8 @@ public class LlamaPrefixReuseIntegrationTests {
 
         // 1. Cold request over baseStateText.
         let planned1 = PromptPlanner.Plan(req1Choice)
-        let prefix1Len = cachedBackend.Tokenize(planned1.SharedPrefix, true, true).Length
+        let prefix1 = cachedBackend.Tokenize(planned1.SharedPrefix, planned1.AddSpecialPrefixTokens, true)
+        let prefix1Len = prefix1.Length
 
         let cached1 = await cachedClient.DecideAsync(req1Choice)
         let baseline1 = await uncachedClient.DecideAsync(req1Choice)
@@ -215,7 +262,8 @@ public class LlamaPrefixReuseIntegrationTests {
         // 4. Fourth decision over a GROWING text state:
         // on pure-attention models, evaluates strictly the newly appended state delta + suffix.
         let planned4 = PromptPlanner.Plan(req4GrowingText)
-        let prefix4Len = cachedBackend.Tokenize(planned4.SharedPrefix, true, true).Length
+        let prefix4 = cachedBackend.Tokenize(planned4.SharedPrefix, planned4.AddSpecialPrefixTokens, true)
+        let prefix4Len = prefix4.Length
         Assert.True(prefix4Len > prefix1Len)
 
         let cached4 = await cachedClient.DecideAsync(req4GrowingText)
@@ -265,19 +313,51 @@ public class LlamaPrefixReuseIntegrationTests {
             nonce,
             NamedQuestion("q_msg2", Question.ChoiceFromKeys("Escalate?", "escalate_eng", "close_ticket"))
         )
-        let msgPrefix1Len = cachedBackend.Tokenize(PromptPlanner.Plan(reqMsg1).SharedPrefix, true, true).Length
+        let plannedMsg1 = PromptPlanner.Plan(reqMsg1)
+        let msgPrefix1 = cachedBackend.Tokenize(plannedMsg1.SharedPrefix, plannedMsg1.AddSpecialPrefixTokens, true)
+        let msgPrefix1Len = msgPrefix1.Length
         let msgPrefix2Len = cachedBackend.Tokenize(PromptPlanner.Plan(reqMsg2).SharedPrefix, true, true).Length
 
         let cachedMsg1 = await cachedClient.DecideAsync(reqMsg1)
         let baselineMsg1 = await uncachedClient.DecideAsync(reqMsg1)
-        LlamaPrefixReuseIntegrationTests.AssertDeterministicMatch(
-            baselineMsg1,
-            cachedMsg1,
-            "messages-turn1",
-            rawLogitTolerance: 1.0,
-            probTolerance: 1e-3,
-            labelMassTolerance: 1e-2
-        )
+        if !cachedBackend.IsHybridOrRecurrent {
+            // Derive the boundary from the two prompts, not from the cache's reuse plan.
+            var common = 0
+            while common < Math.Min(prefix4Len, msgPrefix1Len) && prefix4[common] == msgPrefix1[common] {
+                common++
+            }
+            Assert.InRange(common, 1, msgPrefix1Len - 1)
+            Assert.Equal(prefix1[.. common], msgPrefix1[.. common])
+            Assert.Equal(common, cachedBackend.LastPrefixTokensReused)
+            Assert.Equal(msgPrefix1Len - common, cachedBackend.LastPrefixTokensEvaluated)
+            Assert.Equal(common, cachedMsg1.Usage.CachedTokens)
+
+            let replay = LlamaPrefixReuseIntegrationTests.ReplayChatTransition(
+                uncachedBackend,
+                reqMsg1,
+                plannedMsg1,
+                msgPrefix1,
+                common,
+                prefix1Len
+            )
+            output.WriteLine(
+                "messages-turn1: reused=$common, evaluated=${cachedBackend.LastPrefixTokensEvaluated}, cold=${baselineMsg1.Answers[0].Result.NoulValue}, split=${replay.Answers[0].Result.NoulValue}, cached=${cachedMsg1.Answers[0].Result.NoulValue}"
+            )
+            Assert.NotNull(cachedMsg1.Answers[0].Result.RawLogits)
+            LlamaPrefixReuseIntegrationTests.AssertDeterministicMatch(replay, cachedMsg1, "messages-turn1-split")
+            // Keep a separate end-to-end bound against one-shot prefill. Q4_K_M on Linux
+            // moved P(true) by 0.00353 between batch shapes even with the correct token boundary.
+            LlamaPrefixReuseIntegrationTests.AssertDeterministicMatch(
+                baselineMsg1,
+                cachedMsg1,
+                "messages-turn1-cold",
+                rawLogitTolerance: 1.0,
+                probTolerance: 1e-2,
+                labelMassTolerance: 1e-2
+            )
+        } else {
+            LlamaPrefixReuseIntegrationTests.AssertDeterministicMatch(baselineMsg1, cachedMsg1, "messages-turn1")
+        }
 
         let cachedMsg2 = await cachedClient.DecideAsync(reqMsg2)
         let baselineMsg2 = await uncachedClient.DecideAsync(reqMsg2)
