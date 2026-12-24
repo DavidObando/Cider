@@ -22,7 +22,7 @@
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <Description>Prebuilt native llama.cpp runtime libraries for Cider.Native. Reference Cider.Native, which restores the matching Cider.Native.Runtime.&lt;rid&gt; package automatically.</Description>
 
-    <CiderRuntimePackRuntimeIdentifiers>linux-x64;linux-arm64;linux-musl-x64;linux-musl-arm64;win-x64;win-arm64;osx-x64;osx-arm64</CiderRuntimePackRuntimeIdentifiers>
+    <CiderRuntimePackRuntimeIdentifiers>linux-x64;linux-arm64;linux-musl-x64;linux-musl-arm64;win-x64;win-arm64;osx-arm64</CiderRuntimePackRuntimeIdentifiers>
     <IsPackable Condition=" '$(CiderRuntimePackRid)' == '' ">false</IsPackable>
     <IsPackable Condition=" '$(CiderRuntimePackRid)' != '' ">true</IsPackable>
   </PropertyGroup>
@@ -30,7 +30,7 @@
   <PropertyGroup Condition=" '$(CiderRuntimePackRid)' != '' ">
     <PackageId>Cider.Native.Runtime.$(CiderRuntimePackRid)</PackageId>
     <Title>Cider.Native.Runtime.$(CiderRuntimePackRid) — Native llama.cpp Runtime for $(CiderRuntimePackRid)</Title>
-    <Description>Prebuilt native llama.cpp (v1.1.1) runtime libraries for $(CiderRuntimePackRid). Restored automatically by Cider.Native.</Description>
+    <Description>Prebuilt native llama.cpp (b13696, post-v1.2.0) runtime libraries for $(CiderRuntimePackRid). Use with the matching version of Cider.Native.</Description>
   </PropertyGroup>
 
   <ItemGroup Condition=" '$(CiderRuntimePackRid)' != '' ">
@@ -38,7 +38,7 @@
   </ItemGroup>
 
   <!-- When `dotnet pack Cider.slnx` runs, BeforeTargets="Pack" runs before NuGet's Pack condition check
-       and fans out inner Pack calls for each of the 8 RIDs. -->
+       and fans out inner Pack calls for each of the seven RIDs. -->
   <Target Name="CiderPackRuntimeRids" BeforeTargets="Pack" Condition=" '$(CiderRuntimePackRid)' == '' ">
     <ItemGroup>
       <_CiderRuntimePackRid Include="$(CiderRuntimePackRuntimeIdentifiers)" />
@@ -46,7 +46,7 @@
     <Exec Command="python3 &quot;$(MSBuildThisFileDirectory)..\..\build\stage-llama-runtimes.py&quot; --rid all --output &quot;$(MSBuildThisFileDirectory)..\..\out\llama-runtimes&quot;" />
     <MSBuild Projects="$(MSBuildProjectFullPath)"
              Targets="Pack"
-             Properties="CiderRuntimePackRid=%(_CiderRuntimePackRid.Identity);NoBuild=true;PackageOutputPath=$(PackageOutputPath)"
+             Properties="CiderRuntimePackRid=%(_CiderRuntimePackRid.Identity);_CiderRuntimeStaged=true;NoBuild=true;PackageOutputPath=$(PackageOutputPath)"
              BuildInParallel="false" />
   </Target>
 
@@ -55,8 +55,9 @@
       <_CiderRidStageRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\out\llama-runtimes'))</_CiderRidStageRoot>
       <_CiderRidStageDir>$(_CiderRidStageRoot)/$(CiderRuntimePackRid)</_CiderRidStageDir>
     </PropertyGroup>
-    <Exec Command="python3 &quot;$(MSBuildThisFileDirectory)..\..\build\stage-llama-runtimes.py&quot; --rid $(CiderRuntimePackRid) --output &quot;$(_CiderRidStageRoot)&quot;"
-          Condition=" !Exists('$(_CiderRidStageDir)') " />
+    <!-- Only reuse the current fan-out's verified payload, never a prior build's staging directory. -->
+    <Exec Command="python3 &quot;$(MSBuildThisFileDirectory)..\..\build\stage-llama-runtimes.py&quot; --rid &quot;$(CiderRuntimePackRid)&quot; --output &quot;$(_CiderRidStageRoot)&quot;"
+          Condition=" '$(_CiderRuntimeStaged)' != 'true' " />
     <ItemGroup>
       <_CiderRidNativeFile Include="$(_CiderRidStageDir)\*" />
       <None Include="@(_CiderRidNativeFile)" Pack="true" Visible="false" PackagePath="runtimes/$(CiderRuntimePackRid)/native/" />

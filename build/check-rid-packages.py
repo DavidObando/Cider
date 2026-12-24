@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Checks that the eight Cider.Native.Runtime.<rid> packages exist on a NuGet feed (modeled after DavidObando/gsharp).
+"""Checks that the seven Cider.Native.Runtime.<rid> packages exist on a NuGet feed (modeled after DavidObando/gsharp).
 
-Cider.Native restores `Cider.Native.Runtime.<rid>` at its own exact version with PackageDownload.
-On the eight supported RIDs a restore fails when that package is missing, so a release must publish
-the eight RID packages first and prove that they exist before and after pushing Cider.Native.
+Cider.Native consumers need `Cider.Native.Runtime.<rid>` at the matching exact version.
+A release must publish all seven RID packages first and prove that they exist before and after
+pushing Cider.Native.
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ RIDS = (
     "linux-musl-arm64",
     "win-x64",
     "win-arm64",
-    "osx-x64",
     "osx-arm64",
 )
 SDK_PACKAGES = ("Cider.NET", "Cider.Native", "Cider.Server")

@@ -3,6 +3,7 @@ package Cider.Bench
 import Cider.Native
 import System
 import System.Collections.Generic
+import System.Diagnostics
 
 // Decode rate with and without speculative decoding (ADR-0029), greedy, on one prompt. The prompt is
 // evaluated before timing, so the rates are decode-only (like llama-server's "eval" rate).
@@ -10,11 +11,23 @@ import System.Collections.Generic
 //      [--gen-tokens 256] [--draft-model <draft.gguf>] [--gpu-layers N] [--llama-backend ...] [--llama-device ...]
 // Without --draft-model the model drafts with its own MTP head (it must have one).
 public shared class SpeculativeBench {
-    private let DefaultPrompt string = "<|im_start|>user\nWrite a short story about a lighthouse keeper.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    internal let DefaultPrompt string = "<|im_start|>user\nWrite a short story about a lighthouse keeper.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
     private func Generate(s LlamaSession, prompt[]int32, maxTokens int32, spec SpeculativeOptions?) GenerationResult {
+        return GenerateTimed(s, prompt, maxTokens, spec, out let _)
+    }
+
+    internal func GenerateTimed(
+        s LlamaSession,
+        prompt[]int32,
+        maxTokens int32,
+        spec SpeculativeOptions?,
+        out prefillMs float64
+    ) GenerationResult {
         s.Clear()
+        let t0 = Stopwatch.GetTimestamp()
         s.Evaluate(prompt)
+        prefillMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds
         using let sampler = s.CreateSampler(SamplingOptions.Greedy())
         let opts = GenerationOptions()
         opts.MaxTokens = maxTokens
@@ -218,7 +231,7 @@ public shared class SpeculativeBench {
                 dm.Prefix = prompt
             }
             Console.WriteLine(
-                "- Model: `${System.IO.Path.GetFileName(modelPath)}`, backend `${s.BackendName}`, gpu layers ${device.GpuLayers}, prompt ${prompt.Length} tokens, draft max ${s.MaxDraftTokens}, source ${if draftModelPath == nil { "MTP head" } else { System.IO.Path.GetFileName(draftModelPath!!) }}"
+                "- Model: `${System.IO.Path.GetFileName(modelPath)}`, backend `${s.BackendName}`, gpu layers ${device.GpuLayers}, prompt ${prompt.Length} tokens, draft max ${s.MaxDraftTokens}, source ${if draftModelPath == nil { "MTP head" } else { System.IO.Path.GetFileName(draftModelPath) }}"
             )
             let preparedPlacement = SpeculativeBench.Where(s.Placement)
             Console.WriteLine("- Placement: without drafts $plainPlacement, prepared $preparedPlacement")

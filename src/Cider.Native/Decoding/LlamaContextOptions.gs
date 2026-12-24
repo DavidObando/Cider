@@ -1,6 +1,7 @@
 package Cider.Native
 
 import System
+import System.IO
 
 // Element types llama.cpp accepts for the K and V cache (llama-server's --cache-type-k/-v). The values are
 // ggml_type codes.
@@ -45,6 +46,10 @@ public class LlamaContextOptions {
     public var SwaFull bool = true
     public var MaxDraftTokens int32 = 0
     public var MtpDraft bool = false
+    // Separate DFlash2 draft GGUF; never resolved through Ollama or the working directory.
+    public var DFlashModelPath string? = nil
+    // Sparse attention K/V only. The directory must already exist and is never created by Cider.
+    public var KvOffloadDirectory string? = nil
 
     public func Clone() LlamaContextOptions {
         let copy = LlamaContextOptions()
@@ -54,10 +59,12 @@ public class LlamaContextOptions {
         copy.SwaFull = SwaFull
         copy.MaxDraftTokens = MaxDraftTokens
         copy.MtpDraft = MtpDraft
+        copy.DFlashModelPath = DFlashModelPath
+        copy.KvOffloadDirectory = KvOffloadDirectory
         return copy
     }
 
-    // Throws ArgumentException for a combination libllama rejects: a quantized V cache needs flash attention.
+    // Check incompatible combinations and path requirements before loading the target weights.
     public func Validate() {
         LlamaContextOptions.CheckType(CacheTypeK, "CacheTypeK")
         LlamaContextOptions.CheckType(CacheTypeV, "CacheTypeV")
@@ -75,6 +82,28 @@ public class LlamaContextOptions {
         }
         if MtpDraft && MaxDraftTokens == 0 {
             throw ArgumentException("MtpDraft needs MaxDraftTokens > 0.", "MtpDraft")
+        }
+        if let path = DFlashModelPath {
+            if MtpDraft || MaxDraftTokens == 0 {
+                throw ArgumentException("DFlash2 requires MaxDraftTokens > 0 and MtpDraft = false.", "DFlashModelPath")
+            }
+            if !Path.IsPathFullyQualified(path) || path.Contains(char(0)) {
+                throw ArgumentException("DFlashModelPath must be an absolute GGUF path.", "DFlashModelPath")
+            }
+            if !File.Exists(path) {
+                throw FileNotFoundException("DFlash2 draft model not found.", path)
+            }
+        }
+        if let dir = KvOffloadDirectory {
+            if !Path.IsPathFullyQualified(dir) || dir.Contains(char(0)) {
+                throw ArgumentException("KvOffloadDirectory must be an absolute directory.", "KvOffloadDirectory")
+            }
+            if !OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS() {
+                throw PlatformNotSupportedException("Sparse KV offloading requires Linux or macOS.")
+            }
+            if !Directory.Exists(dir) {
+                throw DirectoryNotFoundException("KV offload directory does not exist: $dir")
+            }
         }
         if LlamaContextOptions.IsQuantized(CacheTypeV) && FlashAttention == LlamaFlashAttention.Disabled {
             throw ArgumentException(
@@ -178,7 +207,12 @@ public class LlamaContextOptions {
             } else {
                 ""
             }
-            return "n_ctx ${p.n_ctx}, n_batch ${p.n_batch}, K $k, V $v, flash attention $fa, SWA cache $swa$drafts$kind"
+            let offload = if p.kv_offload_dir != IntPtr.Zero {
+                ", sparse KV offload requested"
+            } else {
+                ""
+            }
+            return "n_ctx ${p.n_ctx}, n_batch ${p.n_batch}, K $k, V $v, flash attention $fa, SWA cache $swa$drafts$kind$offload"
         }
 
         internal func ToCacheType(code int32) LlamaCacheType -> LlamaCacheType(code)
@@ -195,6 +229,10 @@ public class LlamaContextOptions {
 public class LlamaContextSettings {
     public let ContextSize int32
     public let BatchSize int32
+    public prop KvOffloadDirectory string? {
+        get;
+        init;
+    }
     public let CacheTypeK LlamaCacheType
     public let CacheTypeV LlamaCacheType
     // As requested.
@@ -255,7 +293,12 @@ public class LlamaContextSettings {
         } else {
             ""
         }
-        return "n_ctx $ContextSize, n_batch $BatchSize, K ${LlamaContextOptions.TypeName(CacheTypeK)}, V ${LlamaContextOptions.TypeName(CacheTypeV)}, flash attention $fa$swa"
+        let kv = if KvOffloadDirectory != nil {
+            ", sparse KV file-backed"
+        } else {
+            ""
+        }
+        return "n_ctx $ContextSize, n_batch $BatchSize, K ${LlamaContextOptions.TypeName(CacheTypeK)}, V ${LlamaContextOptions.TypeName(CacheTypeV)}, flash attention $fa$swa$kv"
     }
 
     public override func ToString() string -> Describe()

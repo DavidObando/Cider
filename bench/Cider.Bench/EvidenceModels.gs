@@ -1,8 +1,10 @@
 package Cider.Bench
 
 import Cider
+import Cider.Native
 import System
 import System.Collections.Generic
+import System.IO
 
 // Parsed CLI configuration for the reproducible evidence benchmark harness.
 public class EvidenceCliOptions {
@@ -19,16 +21,49 @@ public class EvidenceCliOptions {
     public var LayoutName string? = nil
     public var StateLengths[]int32 = []int32{128, 512, 1024, 2048}
     public var Iterations int32 = 7
+    public var GenTokens int32 = 256
+    public var PrefillTokens int32 = 0
+    public var Workload string = "story"
+    public var DraftMax int32 = 4
+    public var RequireMtp bool = false
+    public var DFlashModelPath string? = nil
+    public var KvOffloadDirectory string? = nil
     public var MarkdownOutputPath string? = nil
     public var JsonOutputPath string? = nil
     public var ShowHelp bool = false
 
     public prop IsEvidenceMode bool -> Suite.Length > 0
 
-    public prop RunPerf bool -> Suite == "evidence" || Suite == "all" || Suite == "perf"
+    public prop RunPerf bool -> Suite == "evidence" || Suite == "all" || Suite == "perf" || Suite == "qwen4"
     public prop RunQuality bool -> Suite == "evidence" || Suite == "all" || Suite == "quality"
     public prop RunInjection bool -> Suite == "evidence" || Suite == "all" || Suite == "injection"
     public prop RunLegacyMicro bool -> Suite == "all"
+
+    public func ValidateQwen4() {
+        if Workload != "story" && Workload != "code" {
+            throw ArgumentException("--workload must be story or code")
+        }
+        if BackendMode != "llamacpp" || !Path.IsPathFullyQualified(GgufPath ?? "") {
+            throw ArgumentException("--suite qwen4 requires --gguf <absolute path> and the llamacpp backend")
+        }
+        if let path = DFlashModelPath && !Path.IsPathFullyQualified(path) {
+            throw ArgumentException("--dflash-model requires an absolute GGUF path")
+        }
+        if let dir = KvOffloadDirectory && !Path.IsPathFullyQualified(dir) {
+            throw ArgumentException("--kv-offload-dir requires an absolute directory")
+        }
+        if GenTokens < 3 || GenTokens > 65536 || PrefillTokens < 0 || PrefillTokens > 1048576 {
+            throw ArgumentException("Expected --gen-tokens 3..65536 and --prefill-tokens 0..1048576")
+        }
+        if DraftMax < 1 || DraftMax > LlamaContextOptions.MaxDraftLimit {
+            throw ArgumentException("Expected --draft-max 1..${LlamaContextOptions.MaxDraftLimit}")
+        }
+        for count in StateLengths {
+            if count > 1048576 {
+                throw ArgumentException("--state-lengths must not exceed 1048576 tokens")
+            }
+        }
+    }
 }
 
 // Machine, runtime, model, and execution provenance captured alongside every evidence report.
@@ -355,6 +390,7 @@ public class EvidenceReport {
     public var Perf PerfSuiteReport? = nil
     public var Quality QualitySuiteReport? = nil
     public var Injection InjectionSuiteReport? = nil
+    public let Validation List[ValidationRow] = List[ValidationRow]()
 }
 
 // Pure statistical and CLI parsing helpers for the evidence harness.
@@ -422,6 +458,9 @@ public shared class EvidenceMath {
     // and ignoring unknown legacy flags.
     public func ParseCliArgs(args[]string) EvidenceCliOptions {
         let opts = EvidenceCliOptions()
+        var unknown string? = nil
+        var genSpecified = false
+        var workloadSpecified = false
         var i = 0
         while i < args.Length {
             let arg = args[i]
@@ -432,9 +471,9 @@ public shared class EvidenceMath {
             }
             if arg == "--suite" {
                 let s = RequireFlagValue(args, i, arg).Trim().ToLowerInvariant()
-                if s != "evidence" && s != "perf" && s != "quality" && s != "injection" && s != "all" {
+                if s != "evidence" && s != "perf" && s != "quality" && s != "injection" && s != "all" && s != "qwen4" {
                     throw ArgumentException(
-                        "Unsupported --suite value '$s'. Expected one of: evidence, perf, quality, injection, all.",
+                        "Unsupported --suite value '$s'. Expected one of: evidence, perf, quality, injection, all, qwen4.",
                         "--suite"
                     )
                 }
@@ -531,7 +570,63 @@ public shared class EvidenceMath {
                 i = i + 2
                 continue
             }
+            if arg == "--require-mtp" {
+                opts.RequireMtp = true
+                i = i + 1
+                continue
+            }
+            if arg == "--gen-tokens" ||
+                arg == "--workload" ||
+                arg == "--draft-max" ||
+                arg == "--prefill-tokens" ||
+                arg == "--dflash-model" ||
+                arg == "--kv-offload-dir" {
+                let value = RequireFlagValue(args, i, arg)
+                switch arg {
+                    case "--workload" {
+                        opts.Workload = value
+                        workloadSpecified = true
+                    }
+                    case "--gen-tokens" {
+                        opts.GenTokens = Int32.Parse(value)
+                        genSpecified = true
+                    }
+                    case "--draft-max" {
+                        opts.DraftMax = Int32.Parse(value)
+                    }
+                    case "--prefill-tokens" {
+                        opts.PrefillTokens = Int32.Parse(value)
+                    }
+                    case "--dflash-model" {
+                        opts.DFlashModelPath = value
+                    }
+                    case "--kv-offload-dir" {
+                        opts.KvOffloadDirectory = value
+                    }
+                }
+                i = i + 2
+                continue
+            }
+            unknown ??= arg
             i = i + 1
+        }
+        if opts.ShowHelp {
+            return opts
+        }
+        if opts.Suite == "qwen4" {
+            if let flag = unknown {
+                throw ArgumentException("Unsupported --suite qwen4 argument: $flag")
+            }
+            if !genSpecified {
+                opts.GenTokens = 64
+            }
+            opts.ValidateQwen4()
+        } else if workloadSpecified ||
+            opts.RequireMtp ||
+            opts.DFlashModelPath != nil ||
+            opts.KvOffloadDirectory != nil ||
+            opts.PrefillTokens != 0 {
+            throw ArgumentException("Qwen4 validation flags require --suite qwen4")
         }
         return opts
     }

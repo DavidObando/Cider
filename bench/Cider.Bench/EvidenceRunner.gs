@@ -17,10 +17,19 @@ public shared class EvidenceRunner {
     private const DefaultLowLabelMassThreshold float64 = 0.10
 
     public func Run(options EvidenceCliOptions) EvidenceReport {
+        if options.Suite == "qwen4" {
+            options.ValidateQwen4()
+        }
         if options.BackendMode == "deterministic" {
             return RunWithDeterministicBackend(options)
         }
-        return RunWithLlamaCppBackend(options)
+        let dev = CreateDevice(options)
+        let report = RunWithLlamaCppBackend(options, dev, out let nextN)
+        // Dispose the decision backend before loading each generation session: only one target at a time.
+        if options.Suite == "qwen4" {
+            Qwen4Bench.RunGeneration(options, dev, nextN, report)
+        }
+        return report
     }
 
     private func RunWithDeterministicBackend(options EvidenceCliOptions) EvidenceReport {
@@ -68,19 +77,9 @@ public shared class EvidenceRunner {
         )
     }
 
-    private func RunWithLlamaCppBackend(options EvidenceCliOptions) EvidenceReport {
-        let requestedModel = options.GgufPath ?? "qwen3:0.6b"
-        let resolvedPath = OllamaBlobResolver.TryResolveGgufPath(requestedModel)
-        guard let validPath = resolvedPath else {
-            throw FileNotFoundException(
-                "Could not resolve GGUF model '$requestedModel'. Pass --gguf <path-to-model.gguf> or --backend deterministic.",
-                requestedModel
-            )
-        }
-
-        let (modelDisplayName, fileName, sizeMb, arch, quant) = ReadGgufProvenance(validPath, requestedModel)
-
+    private func CreateDevice(options EvidenceCliOptions) LlamaDeviceOptions {
         let dev = LlamaDeviceOptions()
+        dev.ExplicitConfiguration = options.Suite == "qwen4"
         dev.Backend = options.LlamaBackend
         dev.Device = options.LlamaDevice
         if options.GpuLayersSpecified {
@@ -93,6 +92,29 @@ public shared class EvidenceRunner {
         if options.LlamaBackend != "auto" && options.LlamaBackend != "cpu" {
             dev.RequireGpu = true
         }
+        return dev
+    }
+
+    private func RunWithLlamaCppBackend(
+        options EvidenceCliOptions,
+        dev LlamaDeviceOptions,
+        out nextN int64
+    ) EvidenceReport {
+        let requestedModel = options.GgufPath ?? "qwen3:0.6b"
+        let resolvedPath = if dev.ExplicitConfiguration {
+            OllamaBlobResolver.ResolveExplicitGgufPath(requestedModel)
+        } else {
+            OllamaBlobResolver.TryResolveGgufPath(requestedModel)
+        }
+        guard let validPath = resolvedPath else {
+            throw FileNotFoundException(
+                "Could not resolve GGUF model '$requestedModel'. Pass --gguf <path-to-model.gguf> or --backend deterministic.",
+                requestedModel
+            )
+        }
+
+        let (modelDisplayName, fileName, arch, quant, layers) = ReadGgufProvenance(validPath, requestedModel)
+        nextN = layers
 
         var maxTargetState = 2048
         if options.RunPerf {
@@ -124,6 +146,9 @@ public shared class EvidenceRunner {
         )
         let loadMs = ElapsedMs(loadStart, Stopwatch.GetTimestamp())
         let rssAfter = ReadCurrentRssBytes()
+        if options.Suite == "qwen4" && !llama.Architecture.StartsWith("qwen4", StringComparison.OrdinalIgnoreCase) {
+            throw InvalidDataException("Expected Qwen4 GGUF, found architecture '${llama.Architecture}'")
+        }
 
         let shaPrefix = if llama.ModelHash.Length >= 12 {
             llama.ModelHash[.. 12]
@@ -140,7 +165,7 @@ public shared class EvidenceRunner {
             placementDescription: llama.Placement.Describe(),
             modelDisplayName: modelDisplayName,
             modelFileName: fileName,
-            modelSizeMb: sizeMb,
+            modelSizeMb: float64(llama.ModelFileSizeBytes) / 1048576.0,
             modelSha256Prefix: shaPrefix,
             modelArchitecture: if llama.Architecture.Length > 0 {
                 llama.Architecture
@@ -183,15 +208,29 @@ public shared class EvidenceRunner {
         report.Provenance = provenance
 
         if options.RunPerf {
-            report.Perf = RunPerfSuite(
-                options,
-                llamaBackend,
-                client,
-                modelName,
-                loadTimeMs,
-                rssBeforeBytes,
-                rssAfterLoadBytes
-            )
+            let validation = if options.Suite == "qwen4" {
+                ValidationRow("Decisions")
+            } else {
+                nil
+            }
+            try {
+                report.Perf = RunPerfSuite(
+                    options,
+                    llamaBackend,
+                    client,
+                    modelName,
+                    loadTimeMs,
+                    rssBeforeBytes,
+                    rssAfterLoadBytes,
+                    validation
+                )
+            } catch (e Exception) when validation != nil {
+                validation?.Fail(e.Message)
+            }
+            if let row = validation {
+                report.Validation.Add(row)
+                Qwen4Bench.RunEmbeddings(llamaBackend!!, options.Iterations, report)
+            }
         }
         if options.RunQuality {
             llamaBackend?.ClearPrefixCache()
@@ -216,7 +255,8 @@ public shared class EvidenceRunner {
         modelName string,
         loadTimeMs float64,
         rssBeforeBytes int64,
-        rssAfterLoadBytes int64
+        rssAfterLoadBytes int64,
+        validation ValidationRow?
     ) PerfSuiteReport {
         let perf = PerfSuiteReport()
 
@@ -295,6 +335,9 @@ public shared class EvidenceRunner {
                 let t0 = Stopwatch.GetTimestamp()
                 let resp = client.Decide(freshReq)
                 freshSamples[it] = ElapsedMs(t0, Stopwatch.GetTimestamp())
+                if validation != nil {
+                    Qwen4Bench.CheckDecision(freshReq, resp)
+                }
                 freshInputTokens = resp.Usage.InputTokens
             }
 
@@ -312,6 +355,9 @@ public shared class EvidenceRunner {
                 let t0 = Stopwatch.GetTimestamp()
                 let resp = client.Decide(warmReq)
                 warmSamples[it] = ElapsedMs(t0, Stopwatch.GetTimestamp())
+                if validation != nil {
+                    Qwen4Bench.CheckDecision(warmReq, resp)
+                }
                 warmInputTokens = resp.Usage.InputTokens
                 warmCachedTokens = resp.Usage.CachedTokens
             }
@@ -389,6 +435,14 @@ public shared class EvidenceRunner {
                 let t0 = Stopwatch.GetTimestamp()
                 let resp = client.Decide(fanOutReq)
                 fanSamples[it] = ElapsedMs(t0, Stopwatch.GetTimestamp())
+                if let row = validation {
+                    Qwen4Bench.CheckDecision(fanOutReq, resp)
+                    if it == 0 {
+                        row.Detail = "First fan-out choice: ${resp.AnswerMap["fanout_route"].SelectedChoice}"
+                        row.Metrics["urgency_score"] = resp.AnswerMap["fanout_urgency"].ScoreValue
+                        row.Metrics["refund_probability"] = resp.AnswerMap["fanout_refund"].NoulValue
+                    }
+                }
                 fanInputTokens = resp.Usage.InputTokens
                 fanCachedTokens = resp.Usage.CachedTokens
             }
@@ -1107,13 +1161,11 @@ public shared class EvidenceRunner {
     private func ReadGgufProvenance(path string, requestedLabel string)(
         displayName string,
         fileName string,
-        sizeMb float64,
         arch string,
-        quant string
+        quant string,
+        nextN int64
     ) {
-        let fi = FileInfo(path)
         let fName = Path.GetFileName(path)
-        let size = float64(fi.Length) / (1024.0 * 1024.0)
         var dName = if fName.StartsWith("sha256-") && !requestedLabel.Contains(Path.DirectorySeparatorChar) {
             requestedLabel
         } else {
@@ -1121,10 +1173,13 @@ public shared class EvidenceRunner {
         }
         var detectedArch = "unknown"
         var detectedQuant = InferQuantFromFileName(fName)
+        // Some native quantizations are not readable by GgufFile. Unknown must not suppress an MTP attempt.
+        var layers = -1L
 
         try {
             using let gguf = GgufFile.FromFile(path, false)
             detectedArch = gguf.GetArchitecture()
+            layers = gguf.GetInt64("$detectedArch.nextn_predict_layers")
             let gName = gguf.GetString("general.name", "")
             if gName.Length > 0 {
                 dName = gName
@@ -1137,7 +1192,7 @@ public shared class EvidenceRunner {
 
         }
 
-        return dName, fName, size, detectedArch, detectedQuant
+        return dName, fName, detectedArch, detectedQuant, layers
     }
 
     private func InferQuantFromFileName(fileName string) string {
@@ -1151,7 +1206,7 @@ public shared class EvidenceRunner {
         return "unknown"
     }
 
-    private func ComputeFileSha256Prefix(path string) string {
+    internal func ComputeFileSha256Prefix(path string) string {
         try {
             using let fs = File.OpenRead(path)
             using let sha = SHA256.Create()
@@ -1330,6 +1385,21 @@ public shared class EvidenceRunner {
         if options.RunPerf {
             sb.Append(" --state-lengths ${String.Join(",", options.StateLengths)}")
             sb.Append(" --iterations ${options.Iterations}")
+        }
+        if options.Suite == "qwen4" {
+            sb.Append(" --workload ${options.Workload}")
+            sb.Append(
+                " --gen-tokens ${options.GenTokens} --prefill-tokens ${options.PrefillTokens} --draft-max ${options.DraftMax}"
+            )
+            if options.RequireMtp {
+                sb.Append(" --require-mtp")
+            }
+            if let path = options.DFlashModelPath {
+                sb.Append(" --dflash-model ${FormatShellArgument(path, isWindows)}")
+            }
+            if let dir = options.KvOffloadDirectory {
+                sb.Append(" --kv-offload-dir ${FormatShellArgument(dir, isWindows)}")
+            }
         }
         return sb.ToString()
     }

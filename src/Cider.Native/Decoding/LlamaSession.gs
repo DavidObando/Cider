@@ -21,6 +21,7 @@ public class SequenceState {
     // The MTP head's input state at Position and, for a full state, its cache (speculative sessions only).
     internal var DraftPending[]float32 = []float32{}
     internal var DraftCache[]uint8 = []uint8{}
+    internal var DFlashOwner object? = nil
 
     public init(position int32, data[]uint8) {
         Position = position
@@ -92,6 +93,8 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
     private let maxDraft int32
     private var mtp LlamaMtpDrafter? = nil
     private let mtpSource LlamaMtpDraftSource?
+    private var dflash LlamaDFlashDrafter? = nil
+    private let dflashSource ISpeculativeDraftSource?
     // The verification row last copied to the host (GetVerificationLogits reuses the array).
     private var verifyRow[]float32 = []float32{}
     private var verifyRowIndex int32 = -1
@@ -158,6 +161,13 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
             foundPath
         }
 
+        // Both native constructors copy the path into their own context parameters.
+        let kvDir = if let dir = contextOptions.KvOffloadDirectory {
+            Marshal.StringToCoTaskMemUTF8(dir)
+        } else {
+            IntPtr.Zero
+        }
+        defer Marshal.FreeCoTaskMem(kvDir)
         let scopeReg = if effectiveLogger != nil || isExplicit {
             LlamaLogDispatcher.RegisterScope(effectiveLogger, isExplicit)
         } else {
@@ -211,6 +221,7 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
             cParams.n_threads = resolvedThreads
             cParams.n_threads_batch = resolvedThreadsBatch
             cParams = contextOptions.ApplyTo(cParams)
+            cParams.kv_offload_dir = kvDir
             targetParams = cParams
             loaded = LlamaLoadedModel.Load(validPath, options, cParams, contextOptions.MtpDraft)
         } catch (Exception) {
@@ -250,7 +261,7 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
                 LlamaContextSettings.ModelForcesFlashAttentionOff(
                     LlamaCppInterop.ReadModelMetaString(loadedModel, "general.architecture")
                 )
-            )
+            ){KvOffloadDirectory = contextOptions.KvOffloadDirectory}
             logits = [nVocab]float32
             maxDraft = LlamaSession.ResolveMaxDraft(contextOptions.MaxDraftTokens, createdCtx, recurrent, batchSize)
             mtpSource = if contextOptions.MtpDraft {
@@ -259,10 +270,17 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
             } else {
                 nil
             }
+            dflashSource = if let path = contextOptions.DFlashModelPath {
+                dflash = LlamaDFlashDrafter.Create(path, loaded, targetParams, maxDraft, nVocab)
+                LlamaDFlashSource(this)
+            } else {
+                nil
+            }
             // Last: nothing after it can fail, so the catch below never has to free it.
             batch = LlamaCppInterop.llama_batch_init(batchSize, 0, 1)
             logRegistration = scopeReg
         } catch (Exception) {
+            dflash?.Dispose()
             mtp?.Dispose()
             mtp = nil
             if createdCtx != IntPtr.Zero {
@@ -308,6 +326,30 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
     }
 
     shared {
+        internal func CaptureDraftCache(ctx nint, alignedTo int32)[]uint8 {
+            if alignedTo < 0 {
+                return []uint8{}
+            }
+            let flags = LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
+            let size = LlamaCppInterop.llama_state_seq_get_size_ext(ctx, 0, flags)
+            if size == nuint(0) || size > nuint(Int32.MaxValue) {
+                return []uint8{}
+            }
+            let data = GC.AllocateUninitializedArray[uint8](int32(size), pinned: true)
+            let written = LlamaCppInterop.llama_state_seq_get_data_ext(
+                ctx,
+                Marshal.UnsafeAddrOfPinnedArrayElement(data, 0),
+                size,
+                0,
+                flags
+            )
+            return if written == size {
+                data
+            } else {
+                []uint8{}
+            }
+        }
+
         // The longest draft the context can verify and roll back: a hybrid or recurrent model keeps that many
         // recurrent-state snapshots (n_rs_seq), and a verification is one batch.
         private func ResolveMaxDraft(requested int32, ctx nint, recurrent bool, batchSize int32) int32 {
@@ -502,6 +544,8 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
     // Drafts with the model's own MTP head (LlamaContextOptions.MtpDraft); nil when it was not loaded.
     public prop MtpDraftSource LlamaMtpDraftSource? -> mtpSource
 
+    public prop DFlashDraftSource ISpeculativeDraftSource? -> dflashSource
+
     // Makes restores bit-exact on models with sliding-window attention (see ADR-0027). libllama saves only
     // the cells inside the window for an SWA cache and places them again from the start of the cache on a
     // restore, so a restored sequence has the same KV contents but a different cell layout than the live one
@@ -593,7 +637,7 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
                     ClearSequenceAfterFailure()
                     throw InvalidOperationException("llama_decode failed with code $status at pos $failedPosition")
                 }
-                mtp?.CatchUp(tokens, offset, chunkLen, position + offset)
+                UpdateDraft(tokens, offset, chunkLen, position + offset)
                 offset = offset + chunkLen
             }
             lastBatchStart = -1
@@ -631,6 +675,7 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
             logitsValid = false
             verifyCount = 0
             mtp?.Trim(newPosition)
+            dflash?.Trim(newPosition)
             return true
         }
     }
@@ -684,6 +729,10 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
                     state.DraftCache = drafter.CaptureCache()
                 }
             }
+            if let draft = dflash && part == SequenceStatePart.Full {
+                state.DFlashOwner = lineageOwner
+                state.DraftCache = draft.CaptureCache()
+            }
             return state
         }
     }
@@ -716,6 +765,7 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
                     throw InvalidOperationException("Partial state is empty")
                 }
                 mtp?.Clear()
+                dflash?.Clear()
                 return
             }
             let handle = GCHandle.Alloc(state.Data, GCHandleType.Pinned)
@@ -749,9 +799,15 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
             if partial {
                 prefixIds.RemoveRange(position + 1, prefixIds.Count - position - 1)
                 mtp?.RestorePending(position, state.DraftPending)
+                dflash?.Trim(position)
             } else {
                 AppendPrefixIds(position)
                 mtp?.RestoreCache(position, state.DraftCache, state.DraftPending)
+                dflash?.RestoreCache(
+                    position,
+                    state.DraftCache,
+                    Object.ReferenceEquals(state.DFlashOwner, lineageOwner)
+                )
             }
         }
     }
@@ -785,7 +841,7 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
                 ClearSequenceAfterFailure()
                 throw InvalidOperationException("llama_decode failed with code $status at pos $failedPosition")
             }
-            mtp?.CatchUp(tokens, 0, n, position)
+            UpdateDraft(tokens, 0, n, position)
             if verifyRow.Length != nVocab {
                 verifyRow = [nVocab]float32
             }
@@ -846,6 +902,7 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
             // The rows of the tokens kept stay readable (GetLogits is the last of them).
             verifyCount = newPosition - lastBatchStart
             mtp?.Trim(newPosition)
+            dflash?.Trim(newPosition)
         }
     }
 
@@ -867,6 +924,26 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
                     drafter.RestorePending(position, []float32{})
                 }
             }
+        }
+    }
+
+    private func UpdateDraft(tokens[]int32, offset int32, count int32, start int32) {
+        try {
+            mtp?.CatchUp(tokens, offset, count, start)
+            dflash?.CatchUp(start, count)
+        } catch (Exception) {
+            ClearSequenceAfterFailure()
+            rethrow
+        }
+    }
+
+    internal func DraftWithDFlash(token int32, maxTokens int32)[]int32 {
+        lock syncRoot {
+            EnsureNotDisposed()
+            guard let draft = dflash else {
+                return []int32{}
+            }
+            return draft.Draft(token, position, Math.Min(Math.Min(maxTokens, maxDraft), nCtx - position - 1))
         }
     }
 
@@ -892,6 +969,7 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
             verifyCount = 0
             ResetPrefixIds()
             mtp?.Clear()
+            dflash?.Clear()
         }
     }
 
@@ -968,6 +1046,7 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
         verifyCount = 0
         ResetPrefixIds()
         mtp?.Clear()
+        dflash?.Clear()
     }
 
     private func EnsureNotDisposed() {
@@ -988,7 +1067,9 @@ public class LlamaSession : IDecodingEngine, ISpeculativeTarget, IDisposable {
             }
             disposed = true
             LlamaCppInterop.llama_batch_free(batch)
-            // The MTP context refers to the target context (ctx_other), so it goes first.
+            // Draft contexts refer to the target through ctx_other, so they go first.
+            dflash?.Dispose()
+            dflash = nil
             mtp?.Dispose()
             mtp = nil
             if ctxPtr != IntPtr.Zero {

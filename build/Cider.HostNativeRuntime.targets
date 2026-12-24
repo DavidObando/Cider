@@ -10,15 +10,16 @@
     <_CiderHostRuntimeRid Condition="$(_CiderHostRuntimeRid.StartsWith('alpine')) and $(_CiderHostRuntimeRid.EndsWith('-arm64'))">linux-musl-arm64</_CiderHostRuntimeRid>
     <_CiderHostRuntimeRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\out\host-llama-runtimes\$(MSBuildProjectName)'))</_CiderHostRuntimeRoot>
     <_CiderHostRuntimeDir>$(_CiderHostRuntimeRoot)/$(_CiderHostRuntimeRid)</_CiderHostRuntimeDir>
-    <_CiderHostRuntimeSupportedRid>$([System.String]::Copy(';linux-x64;linux-arm64;linux-musl-x64;linux-musl-arm64;win-x64;win-arm64;osx-x64;osx-arm64;').Contains(';$(_CiderHostRuntimeRid);'))</_CiderHostRuntimeSupportedRid>
+    <_CiderHostRuntimeSupportedRid>$([System.String]::Copy(';linux-x64;linux-arm64;linux-musl-x64;linux-musl-arm64;win-x64;win-arm64;osx-arm64;').Contains(';$(_CiderHostRuntimeRid);'))</_CiderHostRuntimeSupportedRid>
+    <_CiderHostRuntimeStamp>$(_CiderHostRuntimeDir)/.staged-b13696</_CiderHostRuntimeStamp>
   </PropertyGroup>
 
   <Target Name="CiderStageHostNativeRuntime"
           Condition="'$(DesignTimeBuild)' != 'true' and '$(_CiderHostRuntimeSupportedRid)' == 'true'"
           Inputs="$(MSBuildThisFileDirectory)stage-llama-runtimes.py"
-          Outputs="$(_CiderHostRuntimeDir)/.staged">
+          Outputs="$(_CiderHostRuntimeStamp)">
     <Exec Command="python3 &quot;$(MSBuildThisFileDirectory)stage-llama-runtimes.py&quot; --rid $(_CiderHostRuntimeRid) --output &quot;$(_CiderHostRuntimeRoot)&quot;" />
-    <Touch Files="$(_CiderHostRuntimeDir)/.staged" AlwaysCreate="true" />
+    <Touch Files="$(_CiderHostRuntimeStamp)" AlwaysCreate="true" />
   </Target>
 
   <Target Name="CiderIncludeHostNativeRuntime"
@@ -27,7 +28,7 @@
           Condition="'$(DesignTimeBuild)' != 'true' and '$(_CiderHostRuntimeSupportedRid)' == 'true'">
     <ItemGroup>
       <_CiderHostNativeFile Include="$(_CiderHostRuntimeDir)/*"
-                            Exclude="$(_CiderHostRuntimeDir)/.staged" />
+                            Exclude="$(_CiderHostRuntimeStamp)" />
       <None Include="@(_CiderHostNativeFile)"
             Link="runtimes/$(_CiderHostRuntimeRid)/native/%(_CiderHostNativeFile.Filename)%(_CiderHostNativeFile.Extension)"
             CopyToOutputDirectory="PreserveNewest"

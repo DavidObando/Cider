@@ -13,7 +13,7 @@ Install as a global `.NET` tool:
 dotnet tool install --global Cider.Server
 ```
 
-The tool includes native llama.cpp libraries for Linux (glibc and Alpine/musl), Windows, and macOS on x64 and ARM64.
+The tool includes native llama.cpp libraries for Linux (glibc and Alpine/musl) and Windows on x64 and ARM64, plus macOS on Apple silicon.
 The `llamacpp` backend uses the bundled runtime; no separate llama.cpp installation is required.
 
 Source builds also stage the selected RID runtime and copy it to the server output directory.
@@ -58,7 +58,7 @@ warning on `stderr`). Bearer tokens are validated in constant time.
 
 GPU selection & CUDA (llama.cpp backend): `--gpu-layers N` (default `-1`, all), `--llama-backend auto|cpu|vulkan|cuda|metal`,
 `--llama-device Vulkan1`, `--llama-backend-path PATH` (repeatable; explicitly loads and ABI-checks a user-supplied
-`b12977` ggml backend module or directory such as `/opt/llama-b12977/libggml-cuda.so` without requiring
+`b13696` ggml backend module or directory such as `/opt/llama-b13696/libggml-cuda.so` without requiring
 `GGML_BACKEND_PATH` — works with `--list-devices` and `--explicit-config`), `--require-gpu` (fail instead of falling
 back to the CPU), and `--list-devices` to print the loaded backends and devices. The startup banner prints where the
 model was placed.

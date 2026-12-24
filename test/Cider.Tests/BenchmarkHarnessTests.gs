@@ -2,8 +2,10 @@ package Cider.Tests
 
 import Cider
 import Cider.Bench
+import Cider.Native
 import System
 import System.Collections.Generic
+import System.IO
 import System.Text.Json
 import System.Threading
 import System.Threading.Tasks
@@ -140,6 +142,101 @@ public class BenchmarkHarnessTests {
                 let _ = EvidenceMath.ParseCliArgs([]string{"--state-lengths", "4"})
             }
         )
+    }
+
+    @Fact
+    public func Qwen4_RequiresExplicitRealWeightsAndReproducesOptInComparisons() {
+        let model = Path.GetFullPath("Local Models/qwen4.gguf")
+        let draft = Path.GetFullPath("Local Models/dflash.gguf")
+        let dir = Path.GetFullPath("KV cache")
+        let opts = EvidenceMath.ParseCliArgs(
+            []string{
+                "--suite",
+                "qwen4",
+                "--gguf",
+                model,
+                "--dflash-model",
+                draft,
+                "--workload",
+                "code",
+                "--kv-offload-dir",
+                dir,
+                "--require-mtp",
+                "--state-lengths",
+                "128,8192",
+                "--iterations",
+                "2",
+                "--prefill-tokens",
+                "16384",
+                "--gen-tokens",
+                "48",
+                "--draft-max",
+                "3"
+            }
+        )
+        let cmd = EvidenceRunner.BuildReproductionCommand(opts)
+        Assert.Contains("--workload code", cmd)
+        Assert.Contains("--state-lengths 128,8192 --iterations 2", cmd)
+        Assert.Contains("--gen-tokens 48 --prefill-tokens 16384 --draft-max 3 --require-mtp", cmd)
+        Assert.Contains("--dflash-model '${draft}' --kv-offload-dir '${dir}'", cmd)
+
+        for invalid in[][]string{
+            []string{"--suite", "qwen4"},
+            []string{"--suite", "qwen4", "--gguf", "qwen4:35b"},
+            []string{"--suite", "qwen4", "--gguf", model, "--backend", "deterministic"},
+            []string{"--suite", "qwen4", "--gguf", model, "--gen-tokens", "2"},
+            []string{"--suite", "qwen4", "--gguf", model, "--workload", "unknown"},
+            []string{"--suite", "qwen4", "--gguf", model, "--kv-offload-dir", "relative"},
+            []string{"--suite", "qwen4", "--gguf", model, "--draft-model", draft},
+            []string{"--suite", "all", "--dflash-model", draft}
+        } {
+            Assert.Throws[ArgumentException](
+                () -> {
+                    let _ = EvidenceMath.ParseCliArgs(invalid)
+                }
+            )
+        }
+    }
+
+    @Fact
+    public func Qwen4_RejectsInvalidDecisionDistributions() {
+        let req = DecisionRequest.Create(
+            "test",
+            "Refund an invoice",
+            NamedQuestion("route", Question.ChoiceFromKeys("Choose the team", "billing", "support"))
+        )
+        let response = DecisionClient(EvidenceCorpora.CreateDeterministicEvidenceBackend(), "test").Decide(req)
+        Qwen4Bench.CheckDecision(req, response)
+        response.Answers[0].Result.ChoiceProbabilities["billing"] = Double.NaN
+        Assert.Throws[InvalidDataException](() -> Qwen4Bench.CheckDecision(req, response))
+    }
+
+    @Fact
+    public func Qwen4_DistinguishesMissingDraftsFromTokenDivergenceAndSkippedComparisons() {
+        let result = GenerationResult()
+        result.Text = "abc"
+        result.Tokens = []int32{1, 2, 3}
+        let noDrafts = ValidationRow("MTP")
+        Qwen4Bench.CheckGeneration(noDrafts, result, result.Tokens, 3, true)
+        Assert.Equal("FAIL", noDrafts.Status)
+        Assert.Contains("verification", noDrafts.Detail)
+
+        let mismatch = ValidationRow("DFlash2")
+        result.DraftedTokens = 1
+        result.DraftRounds = 1
+        Qwen4Bench.CheckGeneration(mismatch, result, []int32{1, 4, 3}, 3, true)
+        mismatch.Metrics["acceptance"] = result.DraftAcceptance
+        let skipped = ValidationRow("KV offload")
+        skipped.Skip("Not requested")
+        let report = EvidenceReport()
+        report.Validation.Add(mismatch)
+        report.Validation.Add(skipped)
+        let md = EvidenceReporter.RenderMarkdown(report)
+        Assert.Contains("| DFlash2 | FAIL | First greedy mismatch at token 1", md)
+        using let doc = JsonDocument.Parse(EvidenceReporter.RenderJson(report))
+        let rows = doc.RootElement.GetProperty("validation")
+        Assert.Equal(0.0, rows[0].GetProperty("metrics").GetProperty("acceptance").GetDouble())
+        Assert.Equal("SKIP", rows[1].GetProperty("status").GetString())
     }
 
     @Fact

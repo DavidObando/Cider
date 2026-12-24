@@ -10,6 +10,59 @@ import Xunit
 // LlamaContextOptions without a model (#87, ADR-0028).
 public class LlamaContextOptionsTests {
     @Fact
+    public func DraftAndOffloadPaths_AreExplicitAndCloned() {
+        let options = LlamaContextOptions()
+        options.DFlashModelPath = "relative.gguf"
+        Assert.Throws[ArgumentException](() -> options.Validate())
+        options.MaxDraftTokens = 7
+        Assert.Throws[ArgumentException](() -> options.Validate())
+        options.DFlashModelPath = Path.Combine(AppContext.BaseDirectory, "Fixtures", "gemma3-random.gguf")
+        options.MtpDraft = true
+        Assert.Throws[ArgumentException](() -> options.Validate())
+        options.MtpDraft = false
+        options.KvOffloadDirectory = "relative"
+        Assert.Throws[ArgumentException](() -> options.Validate())
+        options.KvOffloadDirectory = Path.GetTempPath()
+        let copy = options.Clone()
+        Assert.Equal(options.DFlashModelPath, copy.DFlashModelPath)
+        Assert.Equal(options.KvOffloadDirectory, copy.KvOffloadDirectory)
+        if OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() {
+            copy.Validate()
+            copy.KvOffloadDirectory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString())
+            Assert.Throws[DirectoryNotFoundException](() -> copy.Validate())
+        } else {
+            Assert.Throws[PlatformNotSupportedException](() -> copy.Validate())
+        }
+    }
+
+    @Fact
+    public func DFlashSelector_FollowsPredecessorAndRejectsInvalidToken() {
+        let rows = []float32{
+            0.0F,
+            0.0F,
+            0.0F,
+            0.0F,
+            0.0F,
+            0.0F,
+            7.0F,
+            4.0F,
+            0.1F,
+            0.9F,
+            0.8F,
+            0.2F,
+            9.0F,
+            6.0F,
+            0.2F,
+            0.8F,
+            0.7F,
+            0.3F
+        }
+        Assert.Equal[int32]([]int32{4, 9}, LlamaDFlashDrafter.Select(rows, 2, 6, 2, 10))
+        rows[12] = Single.NaN
+        Assert.Throws[InvalidOperationException](() -> LlamaDFlashDrafter.Select(rows, 2, 6, 2, 10))
+    }
+
+    @Fact
     public func Defaults_AreLibllamaDefaults() {
         let o = LlamaContextOptions()
         Assert.Equal(LlamaCacheType.F16, o.CacheTypeK)
@@ -362,7 +415,7 @@ public class LlamaContextOptionsIntegrationTests {
             step -> {
                 if step.OutputTokenCount == 4 && cp == nil {
                     cp = step.Generator.Checkpoint()
-                    Assert.Equal(SequenceStatePart.PartialOnly, cp!!.State!!.Part)
+                    Assert.Equal(SequenceStatePart.PartialOnly, cp.State!!.Part)
                 }
                 if step.OutputTokenCount == 20 && rollbacks < 1 {
                     rollbacks = rollbacks + 1

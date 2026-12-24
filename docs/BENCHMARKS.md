@@ -25,6 +25,79 @@ dotnet build Cider.slnx -c Release -graph
 
 Useful tuning flags: `--llama-device <Vulkan0|Vulkan1|CUDA0>`, `--threads <N>`, `--threads-batch <N>`, `--context-pool-size <N>`, `--layout <chatml|llama3|gemma|auto>`, `--gpu-layers <N>`.
 
+### Qwen4-35B-A3B GGUF validation (opt-in; measurements pending)
+
+`--suite qwen4` is separate from `all` and `evidence`. Supply your own **absolute local path** to a Qwen4-35B-A3B GGUF. The suite requires the native backend and a `qwen4*` architecture, not a filename match; verify the exact model variant and quantization against the reported name and SHA-256 prefix. There is no download, tag lookup or deterministic substitute.
+
+```sh
+dotnet run --project bench/Cider.Bench/Cider.Bench.gsproj -c Release --no-build -- \
+  --suite qwen4 --gguf /models/Qwen4-35B-A3B.gguf --llama-backend metal \
+  --state-lengths 128,1024 --iterations 3 --gen-tokens 64 --draft-max 4 \
+  --markdown out/qwen4.md --json out/qwen4.json
+```
+
+Choose the backend for your host. Start with `--iterations 1 --state-lengths 128` for a smoke test. For a larger run, change the state lengths to `128,8192` and append `--prefill-tokens 8192` to **also** prepend that many deterministic filler tokens to the generation prompt. Context sizes grow with the workload; check available memory before increasing lengths. The decision backend is released before generation, and generation sessions run one at a time.
+
+- **Decisions:** Uses the existing `perf` suite, including fresh and follow-up decisions and three-question fan-out. Checks timed answers for the requested kinds, valid choices, finite and normalized distributions, bounded scores/probabilities and no state truncation. These are integrity checks, not an accuracy score; use `--suite quality` for the labeled corpus. Read actual state and cached-token counts rather than assuming prefix reuse on a hybrid model.
+- **Embeddings:** Two fixed inputs through the same loaded backend. Checks dimensions, unit norms (tolerance `0.0001`) and repeatability (minimum cosine vs warmup `0.999`). Reports batch latency and rows/s.
+- **Generation:** `--workload story` (default) reuses the greedy `--speculative` lighthouse prompt. `--workload code` asks for C# binary search. Both use a fixed token budget (default 64, EOG does not stop the run). Each session warms up once with the full prompt and up to 16 output tokens. Every iteration clears the session. Prefill times prompt evaluation; decode times the generator including sampling and any verification, excluding prefill. Rates use p50 time. All timed output must be nonempty, have the requested length and match the first greedy token IDs exactly. A mismatch reports the first divergent index, even when floating-point differences may be responsible.
+- **MTP:** Automatically runs with the model's own NextN head if advertised; add `--require-mtp` to fail instead of skipping an absent head. If managed metadata inspection is unavailable, the suite attempts native MTP rather than silently skipping it. `--draft-max` defaults to 4. Missing verification rounds or proposals fail; acceptance is total accepted / total drafted across timed iterations only. Zero acceptance is distinct from no proposals.
+- **Optional comparisons:** Append `--dflash-model /models/compatible-dflash2.gguf` and/or `--kv-offload-dir /absolute/existing/directory` (Linux/macOS). DFlash2 uses a separate draft GGUF, never combined with MTP. The KV arm requests sparse offload for otherwise ordinary greedy generation. A successful request does not establish how much KV was actually evicted. Compare only matching placements and context settings. RSS samples are process snapshots, not peak memory, device memory or disk usage.
+
+The report includes the reproduction command, model and runtime provenance, placement, decision load/RSS, and per-workload `PASS`, `FAIL` or `SKIP` with reasons and numeric metrics (`validation` in JSON). Warmups are excluded from p50/p95. A failed check or requested comparison exits nonzero; setup failures such as a missing target are reported on stderr before a report can be written. Unrequested comparisons are skipped. Use the first GGUF shard; the target size and model hash cover all shards.
+
+### Qwen4-35B-A3B on Apple M5 Max (2026-12-24)
+
+Measured with Cider on a shared 64 GiB M5 Max, macOS 27.3 Arm64, Metal, all layers offloaded,
+4/4 threads, `b13696` (`6530e17ae`, ggml 1.3.0). The
+[pinned Unsloth revision](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad)
+contains the two `UD-Q4_K_M` shards (combined Cider model hash prefix `3de5b72de7b4`), the integrated
+MTP head and `MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf` (`641fb7844ce5`). Use the two paths below
+relative to the downloaded revision, with `MODEL_DIR` an absolute path.
+
+```sh
+dotnet bench/Cider.Bench/bin/Release/net10.0/Cider.Bench.dll --suite qwen4 \
+  --gguf "$MODEL_DIR/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf" \
+  --dflash-model "$MODEL_DIR/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf" \
+  --llama-backend metal --threads 4 --threads-batch 4 --require-mtp --kv-offload-dir /tmp \
+  --state-lengths 128,1024 --iterations 3 --draft-max 4 --gen-tokens 64 --workload story
+```
+
+For the 1,024-token state the median fresh decision took 1,366.8 ms, versus 283.9 ms for a
+follow-up with 1,251 cached input tokens. The separate two-row embedding batch returned
+2,048 dimensions in 48.8 ms (median). These are not quality or retrieval measurements.
+
+With `--state-lengths 128,8192 --prefill-tokens 8192` the 8,192-token state took 7,662.6 ms
+fresh and 6,684.4 ms for a follow-up. That follow-up reported **zero cached tokens**.
+For the code run, change only `--workload story` to `--workload code` in the short command.
+All modes matched their workload's greedy baseline for all 64 output tokens in every timed iteration.
+
+| Prompt | Greedy tok/s | MTP tok/s (acceptance) | DFlash2 tok/s (acceptance) | File-backed KV tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| C# binary search, 35 tokens | 57.3 | 113.4 (77.0%) | 174.8 (92.5%) | 38.9 |
+| Story, 22 tokens | 54.6 | 49.5 (31.8%) | 52.9 (24.6%) | 41.9 |
+| Story, 8,214 tokens | 60.2 | 47.5 (21.5%) | 54.6 (22.9%) | 19.9 |
+
+These are **decode-only** medians, not time to first token. On this one code prompt DFlash2
+accepted 147 of 159 proposals and decoded 3.05 times as fast as greedy. Warm process RSS
+was about 22.5 GiB for greedy and 22.8 GiB for DFlash2, not a measure of total GPU memory.
+With the longer prompt, median prefill
+rates were 1,263 / 1,198 / 1,279 / 1,200 tok/s respectively. Neither speculative mode made this
+story faster. File-backed K/V trades throughput for capacity; these runs did not test the maximum
+context that fits or force the OS to evict pages.
+
+**Runtime-only comparison.** On the same target, the two upstream macOS Arm64 `llama-bench`
+binaries ran in old/new/new/old order, with `-m <first-shard> -p 512 -n 128 -fa on -ngl 99 -t 4 -r 2 -o json`.
+These are medians (range) of four samples per build, **not** end-to-end Cider measurements.
+
+| Build | Prefill 512 tok/s | Decode 128 tok/s |
+| --- | ---: | ---: |
+| b12977 | 1,659 (1,518–2,122) | 56.18 (54.28–58.11) |
+| b13696 | 1,779 (1,456–2,167) | 57.92 (57.11–60.65) |
+
+The newer build had a 3.1% higher median decode rate. Both ranges overlap and prefill in
+particular varied widely, so the small sample does not establish a general speedup.
+
 ---
 
 ## 2. Provenance & Platform Coverage Matrix

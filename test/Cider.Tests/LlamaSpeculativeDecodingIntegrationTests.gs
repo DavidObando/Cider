@@ -1,5 +1,6 @@
 package Cider.Tests
 
+import Cider
 import Cider.Native
 import System
 import System.Collections.Generic
@@ -272,6 +273,109 @@ public class LlamaSpeculativeDecodingIntegrationTests {
         Assert.Equal(1, draftedRollback.Rollbacks)
         Assert.Equal(plainRollback.Tokens, draftedRollback.Tokens)
         Assert.True(draftedRollback.AcceptedDraftTokens > 0)
+    }
+
+    @Fact
+    public func Qwen4_EmbeddingsUseOneStreamNotTheFourStreamMtpWidth() {
+        guard let path = LlamaSpeculativeDecodingIntegrationTests.FixturePath("qwen4exp-random.gguf") else {
+            return
+        }
+        using let backend = LlamaCppBackend(path, nCtx: 512U, nBatch: 32U, device: LlamaDeviceOptions.ExplicitCpu())
+        let result = backend.Embed([]string{"invoice", "review"})
+        Assert.Equal(128, result.Dimensions)
+        Assert.Equal(2, result.Embeddings.Length)
+        for vector in result.Embeddings {
+            Assert.Equal(128, vector.Length)
+            Assert.InRange(EmbeddingMath.L2Norm(vector), 0.9999, 1.0001)
+        }
+    }
+
+    @Fact
+    public func DFlash2_VerifiesDraftsAndRewindsTheDraftCache() {
+        guard let path = LlamaSpeculativeDecodingIntegrationTests.FixturePath("qwen4exp-random.gguf") else {
+            return
+        }
+        let options = LlamaSpeculativeDecodingIntegrationTests.DraftOptions(10)
+        options.DFlashModelPath = Path.Combine(AppContext.BaseDirectory, "Fixtures", "dflash2-random.gguf")
+        using let s = LlamaSession(path, nCtx: 512U, nBatch: 32U, nThreads: 2, nGpuLayers: 0, context: options)
+        let source = s.DFlashDraftSource ?? throw InvalidOperationException("Missing DFlash2 source")
+        let prompt = LlamaSpeculativeDecodingIntegrationTests.FixtureTokens(s.VocabSize, 40)
+        using let baseline = LlamaSession(path, nCtx: 512U, nBatch: 32U, nThreads: 2, nGpuLayers: 0)
+        let plain = LlamaSpeculativeDecodingIntegrationTests.Greedy(baseline, prompt, 32, nil)
+        let spec = SpeculativeOptions(source, 10)
+        let result = LlamaSpeculativeDecodingIntegrationTests.Greedy(s, prompt, 32, spec)
+        Assert.Equal(plain.Tokens, result.Tokens)
+        Assert.True(result.DraftRounds > 0)
+        Assert.True(result.DraftedTokens > result.AcceptedDraftTokens)
+        Assert.Equal(prompt.Length + 31, s.Position)
+        let cp = s.CaptureState()
+        let next = source.Draft(result.Tokens, 10)
+        Assert.Equal(7, next.Length)
+        s.Clear()
+        s.RestoreState(cp)
+        Assert.Equal(next, source.Draft(result.Tokens, 10))
+        let replay = LlamaSpeculativeDecodingIntegrationTests.RunWithRollback(s, prompt, plain.Tokens, spec)
+        let reference = LlamaSpeculativeDecodingIntegrationTests.RunWithRollback(baseline, prompt, plain.Tokens, nil)
+        Assert.Equal(1, replay.Rollbacks)
+        Assert.True(replay.DraftRounds > 0)
+        Assert.Equal(reference.Tokens, replay.Tokens)
+        Assert.NotEqual(plain.Tokens[11], replay.Tokens[11])
+    }
+
+    @Fact
+    public func Qwen4_SparseOffloadRetainsTheVerifiedPrefix() {
+        if !OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS() {
+            return
+        }
+        guard let path = LlamaSpeculativeDecodingIntegrationTests.FixturePath("qwen4exp-random.gguf") else {
+            return
+        }
+        let directory = Directory.CreateTempSubdirectory("cider-kv-")
+        try {
+            let options = LlamaSpeculativeDecodingIntegrationTests.DraftOptions(3)
+            options.KvOffloadDirectory = directory.FullName
+            using let s = LlamaSession(path, nCtx: 512U, nBatch: 32U, nThreads: 2, nGpuLayers: 0, context: options)
+            Assert.Equal(directory.FullName, s.ContextSettings.KvOffloadDirectory)
+            let prompt = LlamaSpeculativeDecodingIntegrationTests.FixtureTokens(s.VocabSize, 48)
+            s.Evaluate(prompt)
+            let saved = s.CaptureState()
+            s.Evaluate([]int32{23})
+            let expected = TestModel.Copy(s.GetLogits())
+            s.RestoreState(saved)
+            s.EvaluateForVerification([]int32{23, 13, 51})
+            s.TrimVerified(49)
+            Assert.Equal(49, s.Position)
+            s.RestoreState(saved)
+            s.Evaluate([]int32{23})
+            Assert.Equal(expected, s.GetLogits())
+        } finally {
+            directory.Delete()
+        }
+    }
+
+    @Fact
+    public func DFlash2_AndSparseOffloadRejectUnsupportedModels() {
+        guard let path = LlamaSpeculativeDecodingIntegrationTests.FixturePath("gemma3-random.gguf") else {
+            return
+        }
+        let options = LlamaSpeculativeDecodingIntegrationTests.DraftOptions(3)
+        options.DFlashModelPath = path
+        Assert.Throws[NotSupportedException](
+            () -> LlamaSession(path, nCtx: 512U, nBatch: 32U, nGpuLayers: 0, context: options)
+        )
+        let target = Path.Combine(AppContext.BaseDirectory, "Fixtures", "qwen4exp-random.gguf")
+        let ex = Assert.Throws[InvalidOperationException](
+            () -> LlamaSession(target, nCtx: 512U, nBatch: 32U, nGpuLayers: 0, context: options)
+        )
+        Assert.Contains("DFlash2", ex.Message)
+        if OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() {
+            options.DFlashModelPath = nil
+            options.KvOffloadDirectory = Path.GetTempPath()
+            let unsupported = Assert.Throws[InvalidOperationException](
+                () -> LlamaSession(path, nCtx: 512U, nBatch: 32U, nGpuLayers: 0, context: options)
+            )
+            Assert.Contains("sparse KV offload", unsupported.Message)
+        }
     }
 
     @Fact
