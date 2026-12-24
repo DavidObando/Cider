@@ -3,7 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-11-13
 - **Phase**: Packaging
-- **Related**: PR #1, PR #3, PR #5, PR #6, PR #12; `src/Cider.Native.Runtime/README.md`; [ADR-0006](0006-bundled-vulkan-supplied-cuda-and-explicit-device-selection.md)
+- **Related**: PR #1, PR #3, PR #5, PR #6, PR #12; `src/Cider.Native.Runtime/README.md`; [ADR-0006](0006-bundled-vulkan-supplied-cuda-and-explicit-device-selection.md); [ADR-0030](0030-qwen4-runtime-and-drafting.md)
 
 ## Context
 

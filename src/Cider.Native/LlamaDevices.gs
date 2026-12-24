@@ -88,7 +88,7 @@ public class LlamaDeviceOptions {
     // Optional explicit absolute path to libllama (replaces CIDER_LLAMA_LIB in explicit mode).
     public var NativeLibraryPath string? = nil
     // Optional explicit paths to additional ggml backend plugin files or directories (e.g. libggml-cuda.so
-    // or ggml-cuda.dll from ggml-org/llama.cpp b12977). Works in both default and ExplicitConfiguration
+    // or ggml-cuda.dll from ggml-org/llama.cpp b13696). Works in both default and ExplicitConfiguration
     // modes without GGML_BACKEND_PATH; relative paths are rejected when ExplicitConfiguration is true.
     public var ExtraBackendPaths[]string = []string{}
 
@@ -164,7 +164,7 @@ public class LlamaDeviceOptions {
         }
 
         // Selects the CUDA backend and loads a user-supplied ggml-cuda module (file or directory from
-        // ggml-org/llama.cpp b12977) without requiring GGML_BACKEND_PATH.
+        // ggml-org/llama.cpp b13696) without requiring GGML_BACKEND_PATH.
         public func Cuda(backendModulePath string, gpuLayers int32 = -1, requireGpu bool = true) LlamaDeviceOptions {
             if string.IsNullOrWhiteSpace(backendModulePath) {
                 throw ArgumentException(
@@ -402,7 +402,7 @@ public shared class LlamaRuntime {
     }
 
     // Explicitly loads and ABI-verifies a user-supplied ggml backend module file or directory
-    // (for example libggml-cuda.so or ggml-cuda.dll from ggml-org/llama.cpp b12977), returning the
+    // (for example libggml-cuda.so or ggml-cuda.dll from ggml-org/llama.cpp b13696), returning the
     // registered backend name(s). Throws with loader/ABI diagnostics on mismatch.
     public func LoadBackendModule(path string, explicitConfiguration bool = false)[]string ->
     LlamaCppInterop.LoadExplicitBackendModules([]string{path}, explicitConfiguration)
@@ -894,11 +894,26 @@ public class LlamaLoadedModel {
             }
         }
 
+        internal func LoadDFlash(path string, placement LlamaPlacement, settings LlamaContextParams) LlamaLoadedModel {
+            let (model, contexts, error) = LlamaLoadedModel.TryLoadPool(
+                path,
+                placement,
+                []LlamaContextParams{settings},
+                false,
+                true
+            )
+            if model == IntPtr.Zero {
+                throw InvalidOperationException("DFlash2 draft: $error")
+            }
+            return LlamaLoadedModel(model, contexts, placement)
+        }
+
         private func TryLoadPool(
             path string,
             placement LlamaPlacement,
             contextParamsPerSlot[]LlamaContextParams,
-            loadMtp bool = false
+            loadMtp bool = false,
+            requireDFlash bool = false
         )(model nint, contexts[]nint, error string) {
             let slotCount = contextParamsPerSlot.Length
             if slotCount < 1 {
@@ -942,6 +957,10 @@ public class LlamaLoadedModel {
                 }
                 if model == IntPtr.Zero {
                     return (IntPtr.Zero, []nint{}, "llama_model_load_from_file failed for '$path'")
+                }
+                if requireDFlash && LlamaCppInterop.llama_model_dflash_variant(model) != 1 {
+                    LlamaCppInterop.llama_model_free(model)
+                    return (IntPtr.Zero, []nint{}, "Expected a DFlash2 selector GGUF at '$path'")
                 }
 
                 let created = [slotCount]nint

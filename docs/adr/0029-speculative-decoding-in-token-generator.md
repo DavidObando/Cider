@@ -3,7 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-12-15
 - **Phase**: Native decoding
-- **Related**: issue #89; [ADR-0021](0021-partial-hybrid-sequence-snapshots.md); [ADR-0027](0027-normalize-sliding-window-layout-on-capture.md); [ADR-0028](0028-llama-session-context-options.md)
+- **Related**: issue #89; [ADR-0021](0021-partial-hybrid-sequence-snapshots.md); [ADR-0027](0027-normalize-sliding-window-layout-on-capture.md); [ADR-0028](0028-llama-session-context-options.md); [ADR-0030](0030-qwen4-runtime-and-drafting.md)
 
 ## Context
 

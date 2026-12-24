@@ -42,8 +42,8 @@ jobs:
       - name: Cache staged llama.cpp archives (including built linux-musl runtimes)
         uses: actions/cache@v4
         with:
-          path: ~/.cache/cider-llama-runtimes/b12977
-          key: llama-runtimes-b12977-${{ runner.os }}-${{ hashFiles('build/stage-llama-runtimes.py') }}
+          path: ~/.cache/cider-llama-runtimes/b13696
+          key: llama-runtimes-b13696-${{ runner.os }}-${{ hashFiles('build/stage-llama-runtimes.py') }}
 
       - name: Restore
         run: dotnet restore Cider.slnx
@@ -393,12 +393,12 @@ jobs:
         with:
           user: david-obando
 
-      - name: Push the eight RID native runtime packages to NuGet
+      - name: Push the seven RID native runtime packages to NuGet
         env:
           NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
         run: python3 build/release-publish.py nuget-push --group runtime --nupkgs ./nupkgs
 
-      - name: Wait until the eight RID native runtime packages are on NuGet
+      - name: Wait until the seven RID native runtime packages are on NuGet
         run: python3 build/check-rid-packages.py --packages ./nupkgs --wait-minutes 30
 
   publish-nuget-sdk:
@@ -426,7 +426,7 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Check that the eight RID native runtime packages are on NuGet
+      - name: Check that the seven RID native runtime packages are on NuGet
         run: python3 build/check-rid-packages.py --packages ./nupkgs
 
       - name: Get a short-lived nuget.org API key (trusted publishing)

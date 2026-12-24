@@ -65,6 +65,21 @@ public shared class EvidenceReporter {
         sb.AppendLine("| Reproduction | `${EscapeMarkdownTableCell(p.ReproductionCommand)}` |")
         sb.AppendLine()
 
+        if report.Validation.Count > 0 {
+            sb.AppendLine("## Qwen4 validation (${p.Iterations} timed iterations after warmup)")
+            sb.AppendLine()
+            sb.AppendLine("| Workload | Status | Details | Metrics |")
+            sb.AppendLine("| --- | --- | --- | --- |")
+            for row in report.Validation {
+                sb.Append("| ${row.Name} | ${row.Status} | ${EscapeMarkdownTableCell(row.Detail)} |")
+                for key, value in row.Metrics {
+                    sb.Append(" `$key=${value.ToString("0.######", CultureInfo.InvariantCulture)}`")
+                }
+                sb.AppendLine(" |")
+            }
+            sb.AppendLine()
+        }
+
         if let perf = report.Perf {
             sb.AppendLine("## Suite 1: Load Time, Memory & Latency vs State Length")
             sb.AppendLine()
@@ -204,6 +219,23 @@ public shared class EvidenceReporter {
 
         w.WriteStartObject()
         WriteProvenance(w, report.Provenance)
+
+        if report.Validation.Count > 0 {
+            w.WriteStartArray("validation")
+            for row in report.Validation {
+                w.WriteStartObject()
+                w.WriteString("workload", row.Name)
+                w.WriteString("status", row.Status)
+                w.WriteString("detail", row.Detail)
+                w.WriteStartObject("metrics")
+                for key, value in row.Metrics {
+                    w.WriteNumber(key, value)
+                }
+                w.WriteEndObject()
+                w.WriteEndObject()
+            }
+            w.WriteEndArray()
+        }
 
         if let perf = report.Perf {
             w.WritePropertyName("perf")

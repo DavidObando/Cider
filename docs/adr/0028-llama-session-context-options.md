@@ -3,7 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-12-14
 - **Phase**: Native decoding
-- **Related**: issue #87; [ADR-0021](0021-partial-hybrid-sequence-snapshots.md); [ADR-0027](0027-normalize-sliding-window-layout-on-capture.md); [ADR-0023](0023-llama-cpp-v1-1-1-runtime-upgrade-and-soname-1-abi.md)
+- **Related**: issue #87; [ADR-0021](0021-partial-hybrid-sequence-snapshots.md); [ADR-0027](0027-normalize-sliding-window-layout-on-capture.md); [ADR-0023](0023-llama-cpp-v1-1-1-runtime-upgrade-and-soname-1-abi.md); [ADR-0030](0030-qwen4-runtime-and-drafting.md)
 
 ## Context
 

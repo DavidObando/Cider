@@ -39,12 +39,15 @@ public shared class DecodingBench {
         return DecodingBench.Median(samples)
     }
 
-    private func FillerTokens(session LlamaSession, count int32)[]int32 {
+    internal func FillerTokens(session LlamaSession, count int32)[]int32 {
         let unit = session.Tokenize(
             "func Add(a int32, b int32) int32 {\n    return a + b\n}\n\nlet total = Add(1, 2)\nConsole.WriteLine(total)\n",
             false,
             false
         )
+        if unit.Length == 0 {
+            throw InvalidOperationException("Cannot build filler from an empty tokenization")
+        }
         let list = List[int32]()
         while list.Count < count {
             list.AddRange(unit)
@@ -55,7 +58,13 @@ public shared class DecodingBench {
     public func Run(modelPath string, device LlamaDeviceOptions) {
         Console.WriteLine("## Decoding APIs (sampler, grammar, snapshot/rollback, generation)")
         Console.WriteLine()
-        using let session = LlamaSession(modelPath, nGpuLayers: device.GpuLayers, nCtx: 2048U, nBatch: 512U, device: device)
+        using let session = LlamaSession(
+            modelPath,
+            nGpuLayers: device.GpuLayers,
+            nCtx: 2048U,
+            nBatch: 512U,
+            device: device
+        )
         Console.WriteLine(
             "- Model: `${System.IO.Path.GetFileName(modelPath)}`, vocab ${session.VocabSize}, n_ctx ${session.ContextSize}, backend `${session.BackendName}`, gpu layers ${device.GpuLayers}, cores ${Environment.ProcessorCount}"
         )

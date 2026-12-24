@@ -31,7 +31,6 @@ RIDS = (
     "linux-musl-arm64",
     "win-x64",
     "win-arm64",
-    "osx-x64",
     "osx-arm64",
 )
 RUNTIME_PACKAGES = tuple(f"Cider.Native.Runtime.{rid}" for rid in RIDS)
@@ -59,7 +58,8 @@ CORE = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
 PRERELEASE_IDENTIFIER = rf"(?:{NUMBER}|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
 TAG_PATTERN = re.compile(rf"v(?P<core>{CORE})(?:-(?P<pre>{PRERELEASE_IDENTIFIER}(?:\.{PRERELEASE_IDENTIFIER})*))?")
 PACKAGE_FILE = re.compile(
-    r"^(?P<id>Cider\.Native\.Runtime\.(?:linux-x64|linux-arm64|linux-musl-x64|linux-musl-arm64|win-x64|win-arm64|osx-x64|osx-arm64)|Cider\.NET|Cider\.Native|Cider\.Server)\.(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\.(?P<ext>nupkg|snupkg)$"
+    rf"^(?P<id>{'|'.join(map(re.escape, PACKAGES))})\."
+    r"(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\.(?P<ext>nupkg|snupkg)$"
 )
 
 
@@ -153,16 +153,17 @@ def check_package_metadata(nupkg: Path, package_id: str, version: str) -> list[s
                 errors.append(f"{nupkg.name}: missing {prefix}{required}")
 
     if package_id == "Cider.Server":
+        runtime_root = "tools/net10.0/any/runtimes/"
+        bundled_rids = {
+            e.removeprefix(runtime_root).split("/")[0]
+            for e in entries
+            if e.startswith(runtime_root) and "/native/" in e
+        }
+        for rid in sorted(bundled_rids - set(RIDS)):
+            errors.append(f"{nupkg.name}: unexpected bundled native runtime {rid}")
         for rid in RIDS:
-            runtime_file = (
-                "llama.dll" if rid.startswith("win-")
-                else "libllama.1.dylib" if rid.startswith("osx-")
-                else "libllama.so.1"
-            )
-            prefix = f"tools/net10.0/any/runtimes/{rid}/native/"
-            if prefix + runtime_file not in entries:
-                errors.append(f"{nupkg.name}: missing bundled native runtime {prefix}{runtime_file}")
-            for required in REQUIRED_RUNTIME_FILES.get(rid, ()):
+            prefix = f"{runtime_root}{rid}/native/"
+            for required in REQUIRED_RUNTIME_FILES[rid]:
                 if prefix + required not in entries:
                     errors.append(f"{nupkg.name}: missing bundled native runtime {prefix}{required}")
 
@@ -180,6 +181,9 @@ def check_native_props(native_file: Path, version: str) -> list[str]:
         root = ET.fromstring(text)
     except ET.ParseError as error:
         return [f"{native_file.name}: build/Cider.Native.props is not valid XML: {error}"]
+    rids = root.findtext(".//{*}CiderRuntimePackRuntimeIdentifiers", "").split(";")
+    if sorted(rids) != sorted(RIDS):
+        return [f"{native_file.name}: build/Cider.Native.props lists {rids}, expected {list(RIDS)}"]
     versions = [
         e.get("Version", "")
         for e in root.iter()

@@ -154,6 +154,14 @@ func PrintBenchUsage() {
     Console.WriteLine("  --markdown <path>              Write reproducible Markdown report to file")
     Console.WriteLine("  --json <path>                  Write machine-readable JSON report to file")
     Console.WriteLine()
+    Console.WriteLine("Qwen4-35B-A3B validation (not part of --suite all):")
+    Console.WriteLine("  --suite qwen4 --gguf <absolute path>   Real decisions, embeddings, greedy and MTP")
+    Console.WriteLine("  --gen-tokens N --prefill-tokens N     Output tokens (64), extra prompt tokens (0)")
+    Console.WriteLine("  --workload story|code                Lighthouse story (default) or C# binary search")
+    Console.WriteLine("  --draft-max N --require-mtp           Draft cap (4); optionally fail if no NextN head")
+    Console.WriteLine("  --dflash-model <absolute path>        Compare a separate DFlash2 draft GGUF")
+    Console.WriteLine("  --kv-offload-dir <absolute directory> Compare greedy with KV offload")
+    Console.WriteLine()
     Console.WriteLine("Legacy / Decoding Modes:")
     Console.WriteLine(
         "  --decoding <model.gguf>        Run token generation, grammar, and snapshot/rollback benchmarks"
@@ -177,6 +185,15 @@ func WriteFileEnsuringDirectory(path string, content string) {
 }
 
 func Main(args[]string) {
+    try {
+        RunBench(args)
+    } catch (e Exception) when Array.IndexOf(args, "qwen4") >= 0 {
+        Console.Error.WriteLine("FAIL qwen4: ${e.Message}")
+        Environment.ExitCode = 1
+    }
+}
+
+func RunBench(args[]string) {
     let evidenceOpts = EvidenceMath.ParseCliArgs(args)
     if evidenceOpts.ShowHelp {
         PrintBenchUsage()
@@ -196,8 +213,6 @@ func Main(args[]string) {
     var decodingDevice string? = nil
     var speculativeModel = ""
     var draftModel string? = nil
-    var draftMax = 4
-    var genTokens = 256
 
     for i in 0 ... args.Length {
         let arg = args[i]
@@ -207,10 +222,6 @@ func Main(args[]string) {
             speculativeModel = args[i + 1]
         } else if arg == "--draft-model" && i + 1 < args.Length {
             draftModel = args[i + 1]
-        } else if arg == "--draft-max" && i + 1 < args.Length {
-            draftMax = Int32.Parse(args[i + 1])
-        } else if arg == "--gen-tokens" && i + 1 < args.Length {
-            genTokens = Int32.Parse(args[i + 1])
         } else if arg == "--embedding-batch" && i + 1 < args.Length {
             embeddingBatchModel = args[i + 1]
         } else if arg == "--embedding-rows" && i + 1 < args.Length {
@@ -248,7 +259,7 @@ func Main(args[]string) {
         device.Backend = decodingBackend
         device.Device = decodingDevice
         device.GpuLayers = decodingGpuLayers
-        SpeculativeBench.Run(speculativeModel, device, draftMax, genTokens, draftModel, nil)
+        SpeculativeBench.Run(speculativeModel, device, evidenceOpts.DraftMax, evidenceOpts.GenTokens, draftModel, nil)
         return
     }
 
@@ -289,6 +300,11 @@ func Main(args[]string) {
         }
 
         let report = EvidenceRunner.Run(evidenceOpts)
+        for row in report.Validation {
+            if row.Status == "FAIL" {
+                Environment.ExitCode = 1
+            }
+        }
         let md = EvidenceReporter.RenderMarkdown(report)
         Console.Write(md)
 

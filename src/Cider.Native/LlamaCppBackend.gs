@@ -26,6 +26,7 @@ IDisposable {
     private let vocabLock ReaderWriterLockSlim = ReaderWriterLockSlim()
     private let prefixStateCacheLock object = Object()
     private let modelPath string
+    private let modelFileSizeBytes int64
     private let modelName string
     private let gpuLayers int32
     private let placement LlamaPlacement
@@ -278,6 +279,11 @@ IDisposable {
 
         try {
             boundFiles.VerifyAllAfterLoad()
+            var bytes = 0L
+            for shard in boundFiles.Snapshots {
+                bytes += shard.Length
+            }
+            modelFileSizeBytes = bytes
             vocabPtr = LlamaCppInterop.llama_model_get_vocab(loadedModel)
             nVocab = LlamaCppInterop.llama_vocab_n_tokens(vocabPtr)
             isHybridOrRecurrent = LlamaCppInterop.llama_model_is_hybrid(loadedModel) != uint8(0) ||
@@ -621,6 +627,8 @@ IDisposable {
     }
 
     public prop ModelPath string -> modelPath
+    // On-disk size across the same bound files used for ModelHash, not resident memory.
+    public prop ModelFileSizeBytes int64 -> modelFileSizeBytes
     public prop ModelName string -> modelName
     public prop ModelIdentifier string -> modelName
     public prop ModelHash string -> GetModelHash(CancellationToken.None)

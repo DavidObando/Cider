@@ -138,6 +138,9 @@ internal shared class NativeRuntimeInspector {
         guard let value = commit && value.Length >= 9 else {
             return nil
         }
+        if "6530e17ae042d7220bd28ae911a00053c9dca426".StartsWith(value, StringComparison.OrdinalIgnoreCase) {
+            return "b13696"
+        }
         if "1579b02545274244eb159d204218d8dfab37baf0".StartsWith(value, StringComparison.OrdinalIgnoreCase) {
             return "b12977"
         }

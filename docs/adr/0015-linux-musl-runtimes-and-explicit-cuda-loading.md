@@ -3,7 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-11-24
 - **Phase**: Packaging / Native / Server
-- **Related**: issue #26; [ADR-0003](0003-per-rid-native-runtime-packages-and-two-stage-publish.md); [ADR-0006](0006-bundled-vulkan-supplied-cuda-and-explicit-device-selection.md); [ADR-0013](0013-explicit-configuration-and-logging-hook.md); [ADR-0014](0014-native-aot-compatibility.md)
+- **Related**: issue #26; [ADR-0003](0003-per-rid-native-runtime-packages-and-two-stage-publish.md); [ADR-0006](0006-bundled-vulkan-supplied-cuda-and-explicit-device-selection.md); [ADR-0013](0013-explicit-configuration-and-logging-hook.md); [ADR-0014](0014-native-aot-compatibility.md); [ADR-0030](0030-qwen4-runtime-and-drafting.md)
 
 ## Context
 

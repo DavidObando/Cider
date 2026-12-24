@@ -67,6 +67,7 @@ public class LlamaDeviceSelectionTests {
 
     @Fact
     public func Runtime_KnownBuildRequiresAnUnambiguousCommit() {
+        Assert.Equal("b13696", NativeRuntimeInspector.KnownLlamaBuild("6530e17ae"))
         Assert.Equal("b12977", NativeRuntimeInspector.KnownLlamaBuild("1579b0254"))
         Assert.Equal("b12110", NativeRuntimeInspector.KnownLlamaBuild("cd959bae9"))
         Assert.Null(NativeRuntimeInspector.KnownLlamaBuild("1579"))

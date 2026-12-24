@@ -49,7 +49,8 @@ internal class LlamaMtpDrafter {
         this.ctx = ctx
         this.target = target
         mem = LlamaCppInterop.llama_get_memory(ctx)
-        nEmbd = LlamaCppInterop.llama_model_n_embd_out(model)
+        // Qwen4's MTP input spans every hyper-connection stream, unlike its pooled embeddings.
+        nEmbd = LlamaCppInterop.llama_model_n_embd_nextn(model)
         this.nVocab = nVocab
         maxRows = maxDraft + 1
         pendingH = GC.AllocateArray[float32](nEmbd, pinned: true)
@@ -355,29 +356,7 @@ internal class LlamaMtpDrafter {
     }
 
     // The whole MTP cache of the sequence, for a full (portable) state (empty when it does not follow it).
-    internal func CaptureCache()[]uint8 {
-        if alignedTo < 0 {
-            return []uint8{}
-        }
-        let flags = LlamaCppInterop.LLAMA_STATE_SEQ_FLAGS_NONE
-        let size = LlamaCppInterop.llama_state_seq_get_size_ext(ctx, 0, flags)
-        if size == nuint(0) || size > nuint(Int32.MaxValue) {
-            return []uint8{}
-        }
-        let data = GC.AllocateUninitializedArray[uint8](int32(size), pinned: true)
-        let written = LlamaCppInterop.llama_state_seq_get_data_ext(
-            ctx,
-            Marshal.UnsafeAddrOfPinnedArrayElement(data, 0),
-            size,
-            0,
-            flags
-        )
-        return if written == size {
-            data
-        } else {
-            []uint8{}
-        }
-    }
+    internal func CaptureCache()[]uint8 -> LlamaSession.CaptureDraftCache(ctx, alignedTo)
 
     // After a full restore of the target to position: replaces the MTP cache with a captured one.
     internal func RestoreCache(position int32, cache[]uint8, pending[]float32) {

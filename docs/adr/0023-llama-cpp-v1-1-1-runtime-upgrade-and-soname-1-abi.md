@@ -1,6 +1,6 @@
 # ADR-0023: Upgrade bundled `llama.cpp` runtime to v1.1.1 (`b12977`) and SONAME 1 ABI
 
-- **Status**: Accepted
+- **Status**: Superseded by [ADR-0030](0030-qwen4-runtime-and-drafting.md)
 - **Date**: 2026-12-04
 - **Phase**: Packaging / Native
 - **Related**: PR #79; [ADR-0003](0003-per-rid-native-runtime-packages-and-two-stage-publish.md); [ADR-0006](0006-bundled-vulkan-supplied-cuda-and-explicit-device-selection.md); [ADR-0015](0015-linux-musl-runtimes-and-explicit-cuda-loading.md); [ADR-0020](0020-loaded-native-runtime-identity.md)

@@ -6,7 +6,7 @@ import System.IO
 import System.Reflection
 import System.Runtime.InteropServices
 
-// Sequential C struct matching struct llama_model_params in llama.h (1.1.1, 64-bit ARM64/x86_64, 80 bytes).
+// Sequential C struct matching struct llama_model_params in llama.h (1.2.0, 64-bit ARM64/x86_64, 80 bytes).
 @StructLayout(LayoutKind.Sequential)
 public struct LlamaModelParams {
     public var devices nint
@@ -30,7 +30,7 @@ public struct LlamaModelParams {
     public var _pad1 uint16
 }
 
-// Sequential C struct matching struct llama_context_params in llama.h (1.1.1, 64-bit ARM64/x86_64, 176 bytes).
+// Sequential C struct matching struct llama_context_params in llama.h (b13696, 64-bit ARM64/x86_64, 184 bytes).
 @StructLayout(LayoutKind.Sequential)
 public struct LlamaContextParams {
     public var n_ctx uint32
@@ -62,6 +62,7 @@ public struct LlamaContextParams {
     public var moe_cache_size nuint
     public var moe_cache_cpu_share float32
     public var _pad1 uint32
+    public var kv_offload_dir nint
     public var abort_callback nint
     public var abort_callback_data nint
     public var embeddings uint8
@@ -84,7 +85,7 @@ public struct LlamaEmbd {
     public var n_embd nuint
 }
 
-// Sequential C struct matching struct llama_batch in llama.h (1.1.1, 64-bit ARM64/x86_64, 56 bytes).
+// Sequential C struct matching struct llama_batch in llama.h (1.2.0, 64-bit ARM64/x86_64, 56 bytes).
 @StructLayout(LayoutKind.Sequential)
 public struct LlamaBatch {
     public var n_tokens int32
@@ -97,7 +98,7 @@ public struct LlamaBatch {
     public var logits nint
 }
 
-// Sequential C struct matching struct llama_token_data in llama.h (1.1.1, 12 bytes).
+// Sequential C struct matching struct llama_token_data in llama.h (1.2.0, 12 bytes).
 @StructLayout(LayoutKind.Sequential)
 public struct LlamaTokenData {
     public var id int32
@@ -105,7 +106,7 @@ public struct LlamaTokenData {
     public var p float32
 }
 
-// Sequential C struct matching struct llama_token_data_array in llama.h (1.1.1, 64-bit, 32 bytes).
+// Sequential C struct matching struct llama_token_data_array in llama.h (1.2.0, 64-bit, 32 bytes).
 @StructLayout(LayoutKind.Sequential)
 public struct LlamaTokenDataArray {
     public var data nint
@@ -117,7 +118,7 @@ public struct LlamaTokenDataArray {
     public var _pad2 uint32
 }
 
-// Sequential C struct matching struct llama_sampler_chain_params in llama.h (1.1.1, 1 byte).
+// Sequential C struct matching struct llama_sampler_chain_params in llama.h (1.2.0, 1 byte).
 @StructLayout(LayoutKind.Sequential)
 public struct LlamaSamplerChainParams {
     public var no_perf uint8
@@ -146,9 +147,9 @@ internal delegate GgmlBackendScoreCallback() int32;
 @UnmanagedFunctionPointer(CallingConvention.Cdecl)
 internal delegate GgmlBackendInitCallback() nint;
 
-// Low-level P/Invoke bindings to libllama (llama.cpp 1.1.1) with automatic macOS Homebrew dylib resolution.
+// Low-level P/Invoke bindings to libllama (llama.cpp 1.2.0) with automatic macOS Homebrew dylib resolution.
 public shared class LlamaCppInterop {
-    public const EXPECTED_LLAMA_RELEASE string = "b12977"
+    public const EXPECTED_LLAMA_RELEASE string = "b13696"
     public const EXPECTED_GGML_BACKEND_API_VERSION int32 = 3
 
     public const LLAMA_TOKEN_NULL int32 = -1
@@ -161,7 +162,7 @@ public shared class LlamaCppInterop {
     public const LLAMA_STATE_SEQ_FLAGS_ON_DEVICE uint32 = 2U
     public const LLAMA_DEFAULT_SEED uint32 = 0xFFFFFFFFU
 
-    // enum llama_pooling_type values from llama.h (b12977).
+    // enum llama_pooling_type values from llama.h (b13696).
     public const LLAMA_POOLING_TYPE_UNSPECIFIED int32 = -1
     public const LLAMA_POOLING_TYPE_NONE int32 = 0
     public const LLAMA_POOLING_TYPE_MEAN int32 = 1
@@ -169,12 +170,12 @@ public shared class LlamaCppInterop {
     public const LLAMA_POOLING_TYPE_LAST int32 = 3
     public const LLAMA_POOLING_TYPE_RANK int32 = 4
 
-    // enum llama_attention_type values from llama.h (b12977).
+    // enum llama_attention_type values from llama.h (b13696).
     public const LLAMA_ATTENTION_TYPE_UNSPECIFIED int32 = -1
     public const LLAMA_ATTENTION_TYPE_CAUSAL int32 = 0
     public const LLAMA_ATTENTION_TYPE_NON_CAUSAL int32 = 1
 
-    // ggml_log_level values from ggml.h (b12977).
+    // ggml_log_level values from ggml.h (b13696).
     public const GGML_LOG_LEVEL_NONE int32 = 0
     public const GGML_LOG_LEVEL_DEBUG int32 = 1
     public const GGML_LOG_LEVEL_INFO int32 = 2
@@ -943,7 +944,11 @@ public shared class LlamaCppInterop {
             return ""
         }
         if isOsx {
-            return "osx-$archStr"
+            return if arch == Architecture.Arm64 {
+                "osx-arm64"
+            } else {
+                ""
+            }
         }
         if isLinux {
             let ridLower = (runtimeIdentifier ?? "").Trim().ToLowerInvariant()
@@ -1108,7 +1113,7 @@ public shared class LlamaCppInterop {
     }
 
     // Explicitly validates and loads one or more external ggml backend modules or directories
-    // (such as a user-supplied CUDA module from ggml-org/llama.cpp b12977), returning the
+    // (such as a user-supplied CUDA module from ggml-org/llama.cpp b13696), returning the
     // registered backend names.
     public func LoadExplicitBackendModules(paths[]string, explicitConfiguration bool = false)[]string {
         EnsureResolver()
@@ -1144,6 +1149,9 @@ public shared class LlamaCppInterop {
 
     internal func RequireLoadedHandle(handle nint, explicitConfiguration bool, explicitLibraryPath string?) {
         if handle != IntPtr.Zero {
+            if !NativeLibrary.TryGetExport(handle, "llama_model_n_embd_nextn", out let _) {
+                throw NotSupportedException("Incompatible libllama: Cider requires the $EXPECTED_LLAMA_RELEASE ABI.")
+            }
             return
         }
         if explicitConfiguration {
@@ -1283,6 +1291,27 @@ public shared class LlamaCppInterop {
     public func llama_model_n_embd_out(model nint) int32;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    internal func llama_model_n_embd_nextn(model nint) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    internal func llama_model_n_layer(model nint) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    internal func llama_model_dflash_variant(model nint) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    internal func llama_model_dflash_selector_top_k(model nint) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    internal func llama_model_target_layer_ids(model nint) nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    internal func llama_model_target_layer_ids_n(model nint) uint32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    internal func llama_vocab_mask(vocab nint) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_model_has_encoder(model nint) uint8;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
@@ -1405,6 +1434,12 @@ public shared class LlamaCppInterop {
     public func llama_batch_ext_add_token(batch nint, seqId int32, tokenId int32) int32;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    internal func llama_batch_ext_add_embd(batch nint, seqId int32, embd LlamaEmbd) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    internal func llama_batch_ext_add_embd_row(batch nint, seqId int32, row int32) int32;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_batch_ext_set_pos(batch nint, idx int32, ref pos int32) uint8;
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
@@ -1427,6 +1462,42 @@ public shared class LlamaCppInterop {
 
     @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
     public func llama_get_embeddings_nextn_ith(ctx nint, i int32) nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    internal func llama_get_embeddings_nextn(ctx nint) nint;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    internal func llama_set_embeddings_layer_inp(ctx nint, layer uint32, @MarshalAs(UnmanagedType.U1) value bool);
+
+    // b13696 exports the Qwen4 feature tap from llama-ext.h with C++ linkage, not llama.h's C ABI.
+    @DllImport(
+        "llama",
+        EntryPoint: "_Z35llama_set_embeddings_layer_inp_attnP13llama_contextb",
+        CallingConvention: CallingConvention.Cdecl
+    )
+    private func SetAttentionInputUnix(ctx nint, value uint8) uint8;
+
+    @DllImport(
+        "llama",
+        EntryPoint: "?llama_set_embeddings_layer_inp_attn@@YA_NPEAUllama_context@@_N@Z",
+        CallingConvention: CallingConvention.Cdecl
+    )
+    private func SetAttentionInputWindows(ctx nint, value uint8) uint8;
+
+    internal func EnableAttentionInput(ctx nint) bool -> if OperatingSystem.IsWindows() {
+        SetAttentionInputWindows(ctx, uint8(1)) != uint8(0)
+    } else {
+        SetAttentionInputUnix(ctx, uint8(1)) != uint8(0)
+    }
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    internal func llama_set_embeddings_layer_inp_dev(ctx nint, @MarshalAs(UnmanagedType.U1) value bool);
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    internal func llama_supports_embd_row(ctx nint) uint8;
+
+    @DllImport("llama", CallingConvention: CallingConvention.Cdecl)
+    internal func llama_get_embeddings_layer_inp(ctx nint, layer uint32) nint;
 
     // h_nextn rows on the device (bool results as uint8): the target writes the rows of each decode to a device
     // buffer [n_embd, n_batch + n_seq_max] (row n_batch + s is free for the caller), the MTP context reads batch

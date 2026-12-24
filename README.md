@@ -145,7 +145,8 @@ sampling from repeating the rejected choice. If you stream `step.TextDelta` to a
 unvalidated text there too: rollback cannot recall bytes you've already sent.
 
 See the [native generation guide](src/Cider.Native/README.md#generation-checkpoints) for snapshots and
-[speculative decoding](src/Cider.Native/README.md#speculative-decoding) with an MTP head or draft model.
+[speculative decoding](src/Cider.Native/README.md#speculative-decoding) with an MTP head, a smaller model,
+or a [Qwen4 DFlash2 draft](src/Cider.Native/README.md#qwen4-dflash2-and-sparse-kv-offload).
 
 ## System One decisions
 
@@ -172,8 +173,8 @@ The native APIs accept a GGUF path or a local Ollama tag. For decisions, Cider c
 [prompt layouts](docs/adr/0016-non-qwen-prompt-layouts-and-label-validation.md) for Qwen, Llama 3,
 Gemma, Phi-3, and Mistral. `LlamaSession` takes the prompt tokens you supply, including any chat template.
 
-The [native runtimes](src/Cider.Native.Runtime/README.md) support CPU execution on Linux (glibc and musl),
-Windows, and macOS, on x64 and Arm64. Metal is bundled for Apple silicon and Vulkan for Linux glibc x64
+The [native runtimes](src/Cider.Native.Runtime/README.md) support Linux (glibc and musl) and Windows on
+x64 and Arm64, plus macOS on Apple silicon. Metal is bundled for Apple silicon and Vulkan for Linux glibc x64
 and Windows x64. See [device selection](src/Cider.Native/README.md#gpu-backends) for CPU-only execution
 or a user-supplied CUDA backend.
 
@@ -213,6 +214,7 @@ From a source checkout, replace `model.gguf` with a model suited to each benchma
 dotnet run --project bench/Cider.Bench -c Release -- --suite evidence --gguf model.gguf
 dotnet run --project bench/Cider.Bench -c Release -- --decoding model.gguf
 dotnet run --project bench/Cider.Bench -c Release -- --embedding-batch model.gguf
+dotnet run --project bench/Cider.Bench -c Release -- --suite qwen4 --gguf /models/Qwen4-35B-A3B.gguf
 ```
 
 ## Architecture and contributing
