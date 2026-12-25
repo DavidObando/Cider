@@ -102,6 +102,12 @@ jobs:
             test/Cider.AotSmoke/Cider.AotSmoke.csproj
             test/Cider.AotSmoke/Program.cs
 
+      - name: Upload the random-weight model for the packaged generation smoke
+        uses: actions/upload-artifact@v5
+        with:
+          name: aot-smoke-model
+          path: test/Cider.Tests/Fixtures/gemma3-random.gguf
+
   server-native-smoke:
     needs: [build]
     strategy:
@@ -171,6 +177,11 @@ jobs:
           name: aot-smoke-src
           path: ./aot-smoke
 
+      - uses: actions/download-artifact@v5
+        with:
+          name: aot-smoke-model
+          path: ./aot-model
+
       - name: Publish NativeAOT smoke sample and verify JIT/AOT parity
         shell: pwsh
         run: |
@@ -181,6 +192,7 @@ jobs:
           $osPrefix = if ($IsWindows) { 'win' } elseif ($IsMacOS) { 'osx' } else { 'linux' }
           $rid = "$osPrefix-$arch"
           $nupkgsFull = (Resolve-Path ./nupkgs).Path
+          $model = (Resolve-Path ./aot-model/gemma3-random.gguf).Path
           @"
           <configuration>
             <packageSources>
@@ -194,14 +206,14 @@ jobs:
           dotnet build ./aot-smoke/Cider.AotSmoke.csproj -c Release -p:CiderPackageVersion=$version -p:CiderTargetRid=$rid --nologo
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $jitOutput = (& dotnet run --project ./aot-smoke/Cider.AotSmoke.csproj -c Release --no-build -p:CiderPackageVersion=$version -p:CiderTargetRid=$rid) -join "`n"
+          $jitOutput = (& dotnet run --project ./aot-smoke/Cider.AotSmoke.csproj -c Release --no-build -p:CiderPackageVersion=$version -p:CiderTargetRid=$rid -- --session-gguf $model) -join "`n"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           dotnet publish ./aot-smoke/Cider.AotSmoke.csproj -c Release -r $rid -p:PublishAot=true -p:CiderPackageVersion=$version -p:CiderTargetRid=$rid -o ./aot-pub --nologo
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $exe = if ($IsWindows) { "./aot-pub/Cider.AotSmoke.exe" } else { "./aot-pub/Cider.AotSmoke" }
-          $aotOutput = (& $exe) -join "`n"
+          $aotOutput = (& $exe --session-gguf $model) -join "`n"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $jitNorm = $jitOutput.Replace("`r`n", "`n").Trim()
