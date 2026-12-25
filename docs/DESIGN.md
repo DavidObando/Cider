@@ -1,7 +1,7 @@
 # Cider — Programmable Local AI Inference for .NET (G#)
 
 > **Status:** Draft Architecture & Engineering Specification  
-> **Language & Runtime:** G# (`Gsharp.NET.Sdk` `0.5.698`) targeting `.NET 10.0`  
+> **Language & Runtime:** G# (`Gsharp.NET.Sdk` `0.6.174`) targeting `.NET 10.0`  
 > **Reference Host:** Apple M5 Max (18-core CPU, 40-core Metal 4 GPU, 64 GB Unified Memory), macOS
 
 ---

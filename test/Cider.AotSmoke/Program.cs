@@ -7,15 +7,20 @@ using Cider.Native;
 var culture = CultureInfo.InvariantCulture;
 
 string? ggufPath = null;
+string? sessionGgufPath = null;
 for (int i = 0; i < args.Length; i++)
 {
     if (args[i] == "--gguf" && i + 1 < args.Length)
     {
         ggufPath = args[++i];
     }
+    else if (args[i] == "--session-gguf" && i + 1 < args.Length)
+    {
+        sessionGgufPath = args[++i];
+    }
     else if (args[i] == "--help" || args[i] == "-h")
     {
-        Console.WriteLine("Usage: Cider.AotSmoke [--gguf <absolute-path-to-model.gguf>]");
+        Console.WriteLine("Usage: Cider.AotSmoke [--gguf <absolute-path-to-model.gguf>] [--session-gguf <path-to-model.gguf>]");
         return 0;
     }
     else
@@ -360,7 +365,20 @@ if (!backendAvailable || !hasCpuBackend || !hasCpuDevice || !paramsOk || sampled
 
 Console.WriteLine($"native.loaded={LlamaCppInterop.IsLoaded} backend_available={backendAvailable} cpu_backend={hasCpuBackend} cpu_device={hasCpuDevice} explicit_backend={cpuOpts.Backend} params_ok={paramsOk} sampler_greedy_token={sampledToken} chain_no_perf_default={chainParams.no_perf}");
 
-// 4. Optional end-to-end GGUF decision when --gguf <path> is supplied locally
+// 4. Generation session. CI passes a random-weight fixture, so the tokens themselves mean nothing.
+if (!string.IsNullOrWhiteSpace(sessionGgufPath))
+{
+    using var session = new LlamaSession(Path.GetFullPath(sessionGgufPath), nCtx: 128, device: LlamaDeviceOptions.ExplicitCpu(logger));
+    using var sessionSampler = session.CreateSampler(SamplingOptions.Greedy());
+    var generated = new TokenGenerator(session, sessionSampler).Run([5, 6, 7], new GenerationOptions { MaxTokens = 4 });
+    if (generated.Steps < 1)
+    {
+        throw new InvalidOperationException($"The session sampled no tokens: {generated.Reason}.");
+    }
+    Console.WriteLine($"session.reason={generated.Reason} steps={generated.Steps} tokens={string.Join(",", generated.Tokens)}");
+}
+
+// 5. Optional end-to-end GGUF decision when --gguf <path> is supplied locally
 if (!string.IsNullOrWhiteSpace(ggufPath))
 {
     var fullGgufPath = Path.GetFullPath(ggufPath);

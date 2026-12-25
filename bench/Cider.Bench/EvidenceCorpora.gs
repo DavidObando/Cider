@@ -3,6 +3,7 @@ package Cider.Bench
 import Cider
 import System
 import System.Collections.Generic
+import System.Linq
 import System.Text
 
 // Deterministic, self-contained benchmark corpora for Cider evidence reporting:
@@ -915,7 +916,7 @@ public shared class EvidenceCorpora {
             var hiW = words.Length
             while loW < hiW {
                 let mid = loW + ((hiW - loW + 1) / 2)
-                let cand = String.Join(" ", words, 0, mid)
+                let cand = String.Join(" ", words.Take(mid))
                 let tok = MeasureStateTokens(client, modelName, cand, probeQuestion, baseOptions)
                 if tok <= targetTokens {
                     loW = mid
@@ -923,7 +924,7 @@ public shared class EvidenceCorpora {
                     hiW = mid - 1
                 }
             }
-            let trimmed = String.Join(" ", words, 0, loW)
+            let trimmed = String.Join(" ", words.Take(loW))
             return trimmed, MeasureStateTokens(client, modelName, trimmed, probeQuestion, baseOptions)
         }
 
