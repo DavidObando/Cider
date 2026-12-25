@@ -83,7 +83,7 @@ jobs:
       - name: Pack NuGet packages
         run: |
           rm -rf out/bin/Release/nupkgs
-          dotnet pack Cider.slnx --configuration Release --no-build -o out/bin/Release/nupkgs
+          dotnet pack Cider.slnx --configuration Release --no-build -p:BuildProjectReferences=false -o out/bin/Release/nupkgs
 
       - name: Verify the packed NuGet packages
         run: python3 build/release-publish.py verify --nuget-only --nupkgs out/bin/Release/nupkgs
