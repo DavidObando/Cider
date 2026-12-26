@@ -112,6 +112,10 @@ jobs:
   test-macos:
     runs-on: macos-latest
     timeout-minutes: 15
+    env:
+      # The runner's virtual GPU lacks operations that llama.cpp needs, so each step falls back to the CPU
+      # over a hundred times and takes seconds.
+      CIDER_LLAMA_BACKEND: cpu
 
     steps:
       - name: Configure Git for SHA-256 repository checkout
