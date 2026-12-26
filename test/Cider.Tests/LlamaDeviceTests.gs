@@ -6,6 +6,7 @@ import System
 import System.Collections.Generic
 import System.Diagnostics
 import System.IO
+import System.Linq
 import System.Runtime.InteropServices
 import Xunit
 
@@ -249,7 +250,20 @@ public class LlamaDeviceSelectionTests {
         if !TestModel.NativeAvailable() {
             return
         }
-        let p = LlamaRuntime.Select(LlamaDeviceOptions.Auto(-1))
+        // Overrides replace automatic selection, and the macOS CI job sets one.
+        let keys = []string{"CIDER_LLAMA_BACKEND", "CIDER_LLAMA_DEVICE"}
+        let saved = keys.Select(key -> Environment.GetEnvironmentVariable(key)).ToArray()
+        var p LlamaPlacement
+        try {
+            for key in keys {
+                Environment.SetEnvironmentVariable(key, nil)
+            }
+            p = LlamaRuntime.Select(LlamaDeviceOptions.Auto(-1))
+        } finally {
+            for i in 0 ... keys.Length {
+                Environment.SetEnvironmentVariable(keys[i], saved[i])
+            }
+        }
         if LlamaCppInterop.HasGpuDevice() {
             Assert.True(p.UsesGpu)
             Assert.Equal(1, p.Devices.Length)
