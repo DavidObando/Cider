@@ -22,7 +22,7 @@ public class LlamaHybridDecodingIntegrationTests {
         guard let path = LlamaHybridDecodingIntegrationTests.ModelPath() else {
             return
         }
-        using let s = LlamaSession(path, nGpuLayers: 0, nCtx: 4096U, nBatch: 256U, nThreads: 4)
+        using let s = LlamaSession(path, nGpuLayers: 0, nCtx: 4096U, nBatch: 256U, nThreads: TestModel.Threads())
         Assert.True(s.IsHybridOrRecurrent)
         let token = s.Tokenize(" context", false, false)[0]
         let prompt = [2048]int32
@@ -68,7 +68,7 @@ public class LlamaHybridDecodingIntegrationTests {
         s.Evaluate([]int32{(token + 1) % s.VocabSize})
         Assert.Throws[InvalidOperationException](() -> s.RestoreState(later))
 
-        using let other = LlamaSession(path, nGpuLayers: 0, nCtx: 4096U, nBatch: 256U, nThreads: 4)
+        using let other = LlamaSession(path, nGpuLayers: 0, nCtx: 4096U, nBatch: 256U, nThreads: TestModel.Threads())
         Assert.Throws[InvalidOperationException](() -> other.RestoreState(earlier))
         let damaged = s.CaptureState(SequenceStatePart.PartialOnly)
         s.Evaluate([]int32{token})
@@ -85,7 +85,7 @@ public class LlamaHybridDecodingIntegrationTests {
         guard let path = LlamaHybridDecodingIntegrationTests.ModelPath() else {
             return
         }
-        using let s = LlamaSession(path, nGpuLayers: 0, nCtx: 1024U, nBatch: 128U, nThreads: 4)
+        using let s = LlamaSession(path, nGpuLayers: 0, nCtx: 1024U, nBatch: 128U, nThreads: TestModel.Threads())
         Assert.True(s.IsHybridOrRecurrent)
         let prompt = s.Tokenize("Write a short function:", false, false)
         let opts = GenerationOptions()

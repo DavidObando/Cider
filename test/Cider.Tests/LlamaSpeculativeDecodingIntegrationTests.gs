@@ -240,8 +240,14 @@ public class LlamaSpeculativeDecodingIntegrationTests {
         plainOptions.SwaFull = swaFull
         let options = LlamaSpeculativeDecodingIntegrationTests.DraftOptions(4)
         options.SwaFull = swaFull
-        using let plain = LlamaSession(path, nCtx: 1024U, nBatch: 64U, nThreads: 4, context: plainOptions)
-        using let s = LlamaSession(path, nCtx: 1024U, nBatch: 64U, nThreads: 4, context: options)
+        using let plain = LlamaSession(
+            path,
+            nCtx: 1024U,
+            nBatch: 64U,
+            nThreads: TestModel.Threads(),
+            context: plainOptions
+        )
+        using let s = LlamaSession(path, nCtx: 1024U, nBatch: 64U, nThreads: TestModel.Threads(), context: options)
         Assert.Equal(!swaFull, s.ContextSettings.WindowSizedSwaCache)
         Assert.Equal(4, s.MaxDraftTokens)
         Assert.Null(s.MtpDraftSource)
@@ -280,7 +286,13 @@ public class LlamaSpeculativeDecodingIntegrationTests {
         guard let path = LlamaSpeculativeDecodingIntegrationTests.FixturePath("qwen4exp-random.gguf") else {
             return
         }
-        using let backend = LlamaCppBackend(path, nCtx: 512U, nBatch: 32U, device: LlamaDeviceOptions.ExplicitCpu())
+        using let backend = LlamaCppBackend(
+            path,
+            nCtx: 512U,
+            nBatch: 32U,
+            threads: TestModel.Threads(),
+            device: LlamaDeviceOptions.ExplicitCpu()
+        )
         let result = backend.Embed([]string{"invoice", "review"})
         Assert.Equal(128, result.Dimensions)
         Assert.Equal(2, result.Embeddings.Length)
@@ -397,13 +409,13 @@ public class LlamaSpeculativeDecodingIntegrationTests {
         guard let path = LlamaSpeculativeDecodingIntegrationTests.ModelPath("CIDER_TEST_HYBRID_MODEL") else {
             return
         }
-        using let plain = LlamaSession(path, nGpuLayers: 0, nCtx: 2048U, nBatch: 256U, nThreads: 4)
+        using let plain = LlamaSession(path, nGpuLayers: 0, nCtx: 2048U, nBatch: 256U, nThreads: TestModel.Threads())
         using let s = LlamaSession(
             path,
             nGpuLayers: 0,
             nCtx: 2048U,
             nBatch: 256U,
-            nThreads: 4,
+            nThreads: TestModel.Threads(),
             context: LlamaContextOptions.Mtp(3)
         )
         Assert.Equal(3, s.MaxDraftTokens)
@@ -450,10 +462,17 @@ public class LlamaSpeculativeDecodingIntegrationTests {
             nGpuLayers: 0,
             nCtx: 2048U,
             nBatch: 256U,
-            nThreads: 4,
+            nThreads: TestModel.Threads(),
             context: plainOptions
         )
-        using let s = LlamaSession(path, nGpuLayers: 0, nCtx: 2048U, nBatch: 256U, nThreads: 4, context: options)
+        using let s = LlamaSession(
+            path,
+            nGpuLayers: 0,
+            nCtx: 2048U,
+            nBatch: 256U,
+            nThreads: TestModel.Threads(),
+            context: options
+        )
         Assert.Equal(LlamaCacheType.Q4_0, s.ContextSettings.CacheTypeV)
         Assert.Equal(LlamaFlashAttention.Enabled, s.ContextSettings.FlashAttentionResolved)
         Assert.Equal(3, s.MaxDraftTokens)
@@ -485,7 +504,7 @@ public class LlamaSpeculativeDecodingIntegrationTests {
             nGpuLayers: 0,
             nCtx: 2048U,
             nBatch: 256U,
-            nThreads: 4,
+            nThreads: TestModel.Threads(),
             context: LlamaContextOptions.Mtp(4)
         )
         let prompt = s.Tokenize(
@@ -555,7 +574,7 @@ public class LlamaSpeculativeDecodingIntegrationTests {
             nGpuLayers: 0,
             nCtx: 2048U,
             nBatch: 256U,
-            nThreads: 4,
+            nThreads: TestModel.Threads(),
             context: LlamaContextOptions.Mtp(3)
         )
         let prompt = s.Tokenize(LlamaSpeculativeDecodingIntegrationTests.PromptText, true, false)
@@ -596,13 +615,19 @@ public class LlamaSpeculativeDecodingIntegrationTests {
             nGpuLayers: 0,
             nCtx: 1024U,
             nBatch: 128U,
-            nThreads: 4,
+            nThreads: TestModel.Threads(),
             context: LlamaSpeculativeDecodingIntegrationTests.DraftOptions(4)
         )
         if !s.SupportsTruncation {
             return
         }
-        using let draftSession = LlamaSession(path, nGpuLayers: 0, nCtx: 1024U, nBatch: 128U, nThreads: 4)
+        using let draftSession = LlamaSession(
+            path,
+            nGpuLayers: 0,
+            nCtx: 1024U,
+            nBatch: 128U,
+            nThreads: TestModel.Threads()
+        )
         let draft = LlamaDraftModel(draftSession)
         let prompt = s.Tokenize("The quick brown fox jumps over the lazy dog. The quick brown fox", true, false)
         let reference = LlamaSpeculativeDecodingIntegrationTests.Greedy(s, prompt, 48, nil)

@@ -42,13 +42,13 @@ public class LlamaSlidingWindowRestoreIntegrationTests {
 
         // A context with room for the prompt and the tests' continuations (up to 160 tokens).
         private func Open(path string) LlamaSession {
-            let s = LlamaSession(path, nCtx: 4096U, nBatch: 64U, nThreads: 4)
+            let s = LlamaSession(path, nCtx: 4096U, nBatch: 64U, nThreads: TestModel.Threads())
             let needed = LlamaSlidingWindowRestoreIntegrationTests.PromptLength(s) + 256
             if needed <= s.ContextSize {
                 return s
             }
             s.Dispose()
-            return LlamaSession(path, nCtx: uint32(needed), nBatch: 64U, nThreads: 4)
+            return LlamaSession(path, nCtx: uint32(needed), nBatch: 64U, nThreads: TestModel.Threads())
         }
 
         // Deterministic token ids spread over the vocabulary.

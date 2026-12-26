@@ -301,12 +301,12 @@ public class LlamaContextOptionsIntegrationTests {
         guard let path = LlamaContextOptionsIntegrationTests.FixturePath() else {
             return
         }
-        using let f16 = LlamaSession(path, nCtx: 2048U, nBatch: 64U, nThreads: 4)
+        using let f16 = LlamaSession(path, nCtx: 2048U, nBatch: 64U, nThreads: TestModel.Threads())
         using let q = LlamaSession(
             path,
             nCtx: 2048U,
             nBatch: 64U,
-            nThreads: 4,
+            nThreads: TestModel.Threads(),
             context: LlamaContextOptions.Quantized(LlamaCacheType.Q8_0)
         )
         Assert.Equal(LlamaCacheType.Q8_0, q.ContextSettings.CacheTypeK)
@@ -316,7 +316,7 @@ public class LlamaContextOptionsIntegrationTests {
         Assert.Equal(LlamaCacheType.F16, f16.ContextSettings.CacheTypeV)
 
         // libllama clamps n_batch to n_ctx; the settings report the clamped size.
-        using let small = LlamaSession(path, nCtx: 256U, nBatch: 512U, nThreads: 4)
+        using let small = LlamaSession(path, nCtx: 256U, nBatch: 512U, nThreads: TestModel.Threads())
         Assert.Equal(256, small.ContextSettings.BatchSize)
         Assert.StartsWith("n_ctx 256, n_batch 256,", small.ContextSettings.Describe())
         small.Evaluate(LlamaContextOptionsIntegrationTests.Tokens(small.VocabSize, 256, 3))
@@ -337,7 +337,7 @@ public class LlamaContextOptionsIntegrationTests {
         guard let path = LlamaContextOptionsIntegrationTests.FixturePath("gemma3-random.gguf") else {
             return
         }
-        using let full = LlamaSession(path, nCtx: 2048U, nBatch: 64U, nThreads: 4)
+        using let full = LlamaSession(path, nCtx: 2048U, nBatch: 64U, nThreads: TestModel.Threads())
         Assert.True(full.HasSlidingWindowAttention)
         Assert.False(full.IsHybridOrRecurrent)
         Assert.True(full.SupportsTruncation)
@@ -345,7 +345,7 @@ public class LlamaContextOptionsIntegrationTests {
 
         let options = LlamaContextOptions()
         options.SwaFull = false
-        using let s = LlamaSession(path, nCtx: 2048U, nBatch: 64U, nThreads: 4, context: options)
+        using let s = LlamaSession(path, nCtx: 2048U, nBatch: 64U, nThreads: TestModel.Threads(), context: options)
         Assert.True(s.ContextSettings.WindowSizedSwaCache)
         Assert.False(s.SupportsTruncation)
         Assert.True(s.UsesPartialRollbackState)
@@ -382,7 +382,7 @@ public class LlamaContextOptionsIntegrationTests {
         }
         let options = LlamaContextOptions()
         options.SwaFull = false
-        using let s = LlamaSession(path, nCtx: 2048U, nBatch: 64U, nThreads: 4, context: options)
+        using let s = LlamaSession(path, nCtx: 2048U, nBatch: 64U, nThreads: TestModel.Threads(), context: options)
         Assert.True(s.ContextSettings.WindowSizedSwaCache)
         Assert.False(s.SupportsTruncation)
         let prompt = LlamaContextOptionsIntegrationTests.Tokens(s.VocabSize, 900, 9)
@@ -433,13 +433,13 @@ public class LlamaContextOptionsIntegrationTests {
         guard let path = LlamaContextOptionsIntegrationTests.HybridPath() else {
             return
         }
-        using let f16 = LlamaSession(path, nGpuLayers: 0, nCtx: 4096U, nBatch: 256U, nThreads: 4)
+        using let f16 = LlamaSession(path, nGpuLayers: 0, nCtx: 4096U, nBatch: 256U, nThreads: TestModel.Threads())
         using let q = LlamaSession(
             path,
             nGpuLayers: 0,
             nCtx: 4096U,
             nBatch: 256U,
-            nThreads: 4,
+            nThreads: TestModel.Threads(),
             context: LlamaContextOptions.Quantized(LlamaCacheType.Q4_0)
         )
         Assert.True(q.IsHybridOrRecurrent)
