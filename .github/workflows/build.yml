@@ -113,8 +113,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 15
     env:
-      # The runner's virtual GPU lacks operations that llama.cpp needs, so each step falls back to the CPU
-      # over a hundred times and takes seconds.
+      # The tests also pass on the runner's virtual GPU, but take about a minute longer.
       CIDER_LLAMA_BACKEND: cpu
 
     steps:
