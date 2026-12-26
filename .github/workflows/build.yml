@@ -111,6 +111,7 @@ jobs:
   # Socket semantics, file APIs and native kernels differ on macOS (issue #100).
   test-macos:
     runs-on: macos-latest
+    timeout-minutes: 15
 
     steps:
       - name: Configure Git for SHA-256 repository checkout
@@ -126,7 +127,10 @@ jobs:
           global-json-file: global.json
 
       - name: Test
-        run: dotnet test test/Cider.Tests/Cider.Tests.gsproj --configuration Release --nologo
+        run: >-
+          dotnet test test/Cider.Tests/Cider.Tests.gsproj --configuration Release --nologo
+          --logger "console;verbosity=normal"
+          --blame-hang-timeout 3m --blame-hang-dump-type none
 
   server-native-smoke:
     needs: [build]
