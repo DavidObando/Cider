@@ -145,8 +145,12 @@ func PrintBenchUsage() {
     Console.WriteLine("  --llama-backend auto|cpu|vulkan|cuda|metal")
     Console.WriteLine("  --llama-device <name>          Specific ggml device name (e.g. Vulkan1, CUDA0)")
     Console.WriteLine("  --gpu-layers <N>               Override GPU layer offload (-1 = all, 0 = CPU)")
-    Console.WriteLine("  --threads <N>                  CPU threads per context slot (0 = llama.cpp default)")
-    Console.WriteLine("  --threads-batch <N>            CPU batch threads per context slot (0 = llama.cpp default)")
+    Console.WriteLine(
+        "  --threads <N>                  CPU threads per context slot (0 = llama.cpp default, capped at the core count)"
+    )
+    Console.WriteLine(
+        "  --threads-batch <N>            CPU batch threads per context slot (0 = llama.cpp default, capped at the core count)"
+    )
     Console.WriteLine("  --context-pool-size <N>        Concurrent llama_context pool slots (default: 1)")
     Console.WriteLine("  --layout <name>                Override prompt layout (e.g. chatml, llama3, gemma, auto)")
     Console.WriteLine("  --state-lengths <csv>          Target state token lengths (default: 128,512,1024,2048)")

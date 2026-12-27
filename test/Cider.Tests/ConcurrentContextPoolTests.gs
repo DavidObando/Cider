@@ -345,7 +345,7 @@ public class ConcurrentContextPoolTests {
 
     @Fact
     public func LlamaCppBackend_ComputeDefaultSlotThreads_AndBuildContextParams_PreventsOversubscription() {
-        // maxConcurrency == 1 preserves llama.cpp default thread counts untouched.
+        // maxConcurrency == 1 preserves llama.cpp default thread counts, up to the available cores.
         Assert.Equal(4, LlamaCppBackend.ComputeDefaultSlotThreads(4, 20, 1))
         Assert.Equal(8, LlamaCppBackend.ComputeDefaultSlotThreads(8, 16, 1))
         Assert.Equal(20, LlamaCppBackend.ComputeDefaultSlotThreads(0, 20, 1))
@@ -359,7 +359,7 @@ public class ConcurrentContextPoolTests {
         Assert.Equal(5, LlamaCppBackend.ComputeDefaultSlotThreads(20, 20, 4))
         Assert.Equal(5, LlamaCppBackend.ComputeDefaultSlotThreads(0, 20, 4))
 
-        // BuildContextParams leaves n_threads untouched when maxConcurrency == 1, and divides when > 1.
+        // BuildContextParams keeps n_threads that fit the cores when maxConcurrency == 1, and divides when > 1.
         var baseParams = LlamaContextParams()
         baseParams.n_threads = 8
         baseParams.n_threads_batch = 16

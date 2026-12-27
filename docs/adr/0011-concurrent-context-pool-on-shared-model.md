@@ -3,7 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-11-24
 - **Phase**: Native / Server
-- **Related**: `docs/DESIGN.md` §3.2; issue #21; [ADR-0002](0002-single-sequence-prefix-reuse-over-batched-decode.md); [ADR-0008](0008-decision-cancellation-deadlines-and-native-abort.md); [ADR-0009](0009-cross-request-prefix-reuse-and-state-first-layout.md); [ADR-0031](0031-native-deadline-polling.md); [ADR-0010](0010-state-token-budgeting-and-truncation.md)
+- **Related**: `docs/DESIGN.md` §3.2; issue #21; [ADR-0002](0002-single-sequence-prefix-reuse-over-batched-decode.md); [ADR-0008](0008-decision-cancellation-deadlines-and-native-abort.md); [ADR-0009](0009-cross-request-prefix-reuse-and-state-first-layout.md); [ADR-0031](0031-native-deadline-polling.md); [ADR-0010](0010-state-token-budgeting-and-truncation.md); narrowed by [ADR-0032](0032-cap-default-cpu-threads-at-the-core-count.md)
 
 ## Context
 
@@ -38,7 +38,7 @@ Previously:
      - `ClearPrefixCache()` runs under `ExecuteExclusive`, draining all `N` permits before clearing every slot's tracker/KV memory and the shared hybrid snapshot cache.
      - `Dispose()` atomically sets `disposeStarted = 1`, immediately writes `1` to **every** slot's unmanaged abort flag so all in-flight native decodes abort promptly, acquires `barrierLock` + all `N` permits + `vocabLock.EnterWriteLock()`, detaches abort callbacks, frees every `llama_context`, frees the shared `llama_model`, removes poll observers, and only then frees every slot's unmanaged abort flag.
 4. **CPU thread budgeting across pool slots:**
-   - When `maxConcurrency == 1`, `BuildContextParams` leaves `n_threads` and `n_threads_batch` unchanged from `llama_context_default_params()`.
+   - When `maxConcurrency == 1`, `BuildContextParams` leaves `n_threads` and `n_threads_batch` unchanged from `llama_context_default_params()`. [ADR-0032](0032-cap-default-cpu-threads-at-the-core-count.md) now caps them at the core count.
    - When `maxConcurrency > 1`, `ComputeDefaultSlotThreads` caps each slot's `n_threads` and `n_threads_batch` to `min(baseThreads, max(1, processorCount / maxConcurrency))`, avoiding thread oversubscription on multi-core hosts while leaving room for explicit thread configuration in a future issue (#22).
 5. **Server CLI integration (`cider-server`):**
    - Add `--context-pool-size N` (alias `--concurrency N`, default `1`, validated `>= 1`) to `ServerCliOptions` and wire it into `LlamaCppBackend` and the startup placement banner (`context pool: N, threads/context: T`).

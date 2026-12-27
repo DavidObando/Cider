@@ -345,7 +345,7 @@ using let backend = LlamaCppBackend(
 Console.WriteLine(backend.DescribeDiagnostics()) // "cpu, threads 2, threads_batch 4 (context pool: 2, n_ctx: 8192)"
 ```
 
-- `(0, 0)` (default): uses llama.cpp's default thread counts (fairly divided across pool slots when `maxConcurrency > 1`).
+- `(0, 0)` (default): uses llama.cpp's default thread counts, but never more threads than available CPU cores (fairly divided across pool slots when `maxConcurrency > 1`).
 - `(T > 0, 0)`: sets both `n_threads` and `n_threads_batch` to `T`.
 - `(0, B > 0)`: keeps the default `n_threads` (respecting pool budget) and sets `n_threads_batch` to `B`.
 - `(T > 0, B > 0)`: sets `n_threads = T` and `n_threads_batch = B` for every context slot.

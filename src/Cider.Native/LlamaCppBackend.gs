@@ -459,9 +459,8 @@ IDisposable {
 
         public func IsAvailable() bool -> LlamaCppInterop.IsAvailable()
 
-        // Computes per-context CPU thread count when maxConcurrency > 1 so concurrent contexts
-        // share host cores cleanly without thread oversubscription, while keeping maxConcurrency == 1
-        // on llama.cpp's default thread count.
+        // The default CPU thread count of one context: llama.cpp's default, capped at the context's share of the
+        // available cores. ggml's threads busy-wait for each other, so more threads than cores decode far slower.
         internal func ComputeDefaultSlotThreads(baseThreads int32, processorCount int32, maxConcurrency int32) int32 {
             let cores = Math.Max(1, processorCount)
             let slots = Math.Max(1, maxConcurrency)
@@ -470,15 +469,12 @@ IDisposable {
             } else {
                 cores
             }
-            if slots <= 1 {
-                return resolvedBase
-            }
             let fairShare = Math.Max(1, cores / slots)
             return Math.Min(resolvedBase, fairShare)
         }
 
         // Resolves (n_threads, n_threads_batch) for a context slot:
-        //   (0, 0)       -> default llama.cpp counts (fairly divided across pool slots when maxConcurrency > 1)
+        //   (0, 0)       -> default llama.cpp counts, capped at the slot's share of the available cores
         //   (T > 0, 0)   -> (T, T)
         //   (0, B > 0)   -> (default n_threads respecting pool budget, B)
         //   (T > 0, B>0) -> (T, B)
@@ -501,16 +497,8 @@ IDisposable {
             } else {
                 Environment.ProcessorCount
             }
-            let defaultThreads = if maxConcurrency > 1 {
-                LlamaCppBackend.ComputeDefaultSlotThreads(baseThreads, cores, maxConcurrency)
-            } else {
-                baseThreads
-            }
-            let defaultThreadsBatch = if maxConcurrency > 1 {
-                LlamaCppBackend.ComputeDefaultSlotThreads(baseThreadsBatch, cores, maxConcurrency)
-            } else {
-                baseThreadsBatch
-            }
+            let defaultThreads = LlamaCppBackend.ComputeDefaultSlotThreads(baseThreads, cores, maxConcurrency)
+            let defaultThreadsBatch = LlamaCppBackend.ComputeDefaultSlotThreads(baseThreadsBatch, cores, maxConcurrency)
 
             if requestedThreads > 0 && requestedThreadsBatch > 0 {
                 return requestedThreads, requestedThreadsBatch

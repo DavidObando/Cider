@@ -75,8 +75,8 @@ Context window, concurrency, thread control & state budgeting: `--context-size N
 for `llamacpp`), `--context-pool-size N` (alias `--concurrency N`, default `1`, must be `>= 1` — allocates `N`
 independent single-sequence `llama_context` slots sharing one loaded model for concurrent decisions), `--threads N` and
 `--threads-batch N` (`llamacpp` backend only, `>= 1` when specified — maps to llama.cpp `n_threads` / `n_threads_batch`
-per context slot; omitted uses llama.cpp's default or pool-divided budget, and effective counts appear in the startup
-banner), `--state-truncation reject|middle|head|tail` (default `reject`), and `--state-truncation-head-ratio <0..1>`
+per context slot; omitted uses llama.cpp's default, capped at each slot's share of the CPU cores, and effective counts
+appear in the startup banner), `--state-truncation reject|middle|head|tail` (default `reject`), and `--state-truncation-head-ratio <0..1>`
 (default `0.5`). Pass `--help` / `-h` to print all CLI flags.
 
 Explicit-configuration mode: `--explicit-config` disables all ambient environment variables (`CIDER_API_KEY`,
