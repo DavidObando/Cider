@@ -9,10 +9,16 @@ import Xunit
 public class ThreadCountControlTests {
     @Fact
     public func ResolveSlotThreads_HandlesAllCombinationsForSingleAndPooledContexts() {
-        // (0, 0) with pool=1 preserves llama.cpp defaults verbatim.
+        // (0, 0) with pool=1 preserves llama.cpp defaults that fit the available cores.
         let (t0Single, tb0Single) = LlamaCppBackend.ResolveSlotThreads(8, 12, 0, 0, 16, 1)
         Assert.Equal(8, t0Single)
         Assert.Equal(12, tb0Single)
+
+        // Defaults never exceed the available cores; explicit counts are used as given.
+        Assert.Equal((3, 3), LlamaCppBackend.ResolveSlotThreads(4, 4, 0, 0, 3, 1))
+        Assert.Equal((1, 1), LlamaCppBackend.ResolveSlotThreads(4, 4, 0, 0, 1, 1))
+        Assert.Equal((3, 6), LlamaCppBackend.ResolveSlotThreads(4, 4, 0, 6, 3, 1))
+        Assert.Equal((4, 4), LlamaCppBackend.ResolveSlotThreads(4, 4, 4, 0, 3, 1))
 
         // (0, 0) with pool=4 divides cores fairly across slots (min(base, max(1, cores/slots))).
         let (t0Pool, tb0Pool) = LlamaCppBackend.ResolveSlotThreads(8, 12, 0, 0, 16, 4)
