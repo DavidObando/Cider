@@ -1069,12 +1069,18 @@ public class ServerLocalIpcAndHardeningTests {
                 Assert.Equal(UnixPathKind.Missing, LocalSocketHttpTransport.ProbeUnixPathKind(unstageablePath))
             }
 
-            // 3. Nonblocking probe on an occupied non-Cider socket with a saturated accept backlog
-            //    must fail fast (< 2s) with IOException rather than hanging indefinitely.
+            // 3. A socket that another program listens on is refused. The probe leaves no connection in its
+            //    queue, and with a saturated accept backlog it still fails fast (< 2s) rather than hanging.
             let fullBacklogPath = Path.Combine(rootDir, "backlog.sock")
             using let listenerSock = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
             listenerSock.Bind(UnixDomainSocketEndPoint(fullBacklogPath))
             listenerSock.Listen(1)
+            using let idleProbeServer = SystemOneServer(
+                DecisionClient(DeterministicLogitBackend(), "jev-1.13.0"),
+                "jev-1.13.0"
+            )
+            Assert.Throws[IOException](() -> idleProbeServer.StartSocket(fullBacklogPath))
+            Assert.False(listenerSock.Poll(0, SelectMode.SelectRead))
 
             let heldClients = List[Socket]()
             try {

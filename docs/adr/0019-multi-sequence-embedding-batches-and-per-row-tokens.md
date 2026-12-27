@@ -48,11 +48,12 @@ Positive:
 
 - One request returns ordered, exact per-row truncation metadata, so callers no longer need one `Embed` call per row.
 - Measured on an RTX 4060 Laptop GPU (Vulkan), 32 short rows run 2.3× to 7.0× faster at 4 to 16 sequences per call; CPU gains are smaller (1.03× to 1.21×). See [`docs/BENCHMARKS.md`](../BENCHMARKS.md) §6.
-- A packed row does not depend on its neighbors: changing the other rows in the call leaves its vector unchanged on CPU (cosine > 0.99999 in the model-gated test).
+- A packed row does not depend on the content of its neighbors: replacing the other rows with different text of the same token count leaves its vector unchanged on CPU (cosine > 0.99999 in the model-gated test; bit-identical when measured on an M5 Max).
 
 Negative:
 
 - Packed and single-row vectors are numerically close but not bit-identical, because different batch shapes can select different kernels and accumulation orders. Observed minimum cosine against the single-row path: 0.99901 (Qwen3-0.6B `Q4_K_M`, last-token pooling, CPU), 0.99971 (same model, mean pooling), 0.999993 (EmbeddingGemma BF16, CPU and Vulkan). Do not mix packed and single-row vectors where exact equality is required, and do not assume identity across devices, quantizations or llama.cpp builds.
+- The *total token count* of a call can change a packed row slightly, because it selects the kernels. On macOS, ggml's Accelerate backend takes over matrix products from 32 tokens per call, even when only the CPU is selected. Measured on an M5 Max with mean pooling (issue #100), a row's vector changed when the call reached 32 tokens and again at 64 tokens. The cosine across each step was 0.99967 and 0.99979 with Qwen3-0.6B `Q4_K_M`, and above 0.99999999 with the same weights converted to F16. We did not trace the step at 64.
 - A multi-sequence context reserves compute buffers for more outputs, so the first packed request on a runner recreates the embedding context.
 
 Neutral:

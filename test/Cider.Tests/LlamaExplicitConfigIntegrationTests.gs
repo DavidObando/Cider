@@ -6,6 +6,7 @@ import System
 import System.Collections.Generic
 import System.Diagnostics
 import System.IO
+import System.Runtime.InteropServices
 import System.Threading
 import Xunit
 
@@ -193,7 +194,9 @@ public class LlamaExplicitConfigIntegrationTests {
         psi.FileName = "dotnet"
         psi.ArgumentList.Add("vstest")
         psi.ArgumentList.Add(testAssembly)
-        psi.ArgumentList.Add("--Tests:ColdExplicitChild_ModelLoadAndInference_Probe")
+        // vstest assumes x64 unless told otherwise, and needs the slash form of this option.
+        psi.ArgumentList.Add("/Platform:${RuntimeInformation.ProcessArchitecture}")
+        psi.ArgumentList.Add("/Tests:ColdExplicitChild_ModelLoadAndInference_Probe")
         psi.UseShellExecute = false
         psi.RedirectStandardOutput = true
         psi.RedirectStandardError = true
@@ -228,6 +231,8 @@ public class LlamaExplicitConfigIntegrationTests {
             p.ExitCode == 0,
             "Cold explicit-config child process exited with code ${p.ExitCode}.\nSTDOUT:\n$stdout\nSTDERR:\n$stderr"
         )
+        // vstest also exits with 0 when it runs no test.
+        Assert.Matches("Passed:\\s+1,", stdout)
         // Verifies true OS-level C stderr + managed Console.Error received ZERO bytes during cold explicit load.
         Assert.Equal("", stderr)
     }

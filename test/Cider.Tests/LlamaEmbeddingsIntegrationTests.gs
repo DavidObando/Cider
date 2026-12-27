@@ -728,6 +728,15 @@ public class LlamaEmbeddingsIntegrationTests {
         }
     }
 
+    private func FillerWithTokenCount(embedder LlamaEmbedder, options EmbeddingOptions, count int32) string {
+        var text = "house"
+        while embedder.CountTokens(text, options.AddSpecialTokens, false) < count {
+            text = text + " house"
+        }
+        Assert.Equal(count, embedder.CountTokens(text, options.AddSpecialTokens, false))
+        return text
+    }
+
     private async func CheckMultiSequenceParity(modelPath string) {
         using let embedder = LlamaEmbedder(
             modelPath,
@@ -783,13 +792,14 @@ public class LlamaEmbeddingsIntegrationTests {
             }
             Assert.Equal(effectiveSum, b.PromptTokens)
 
-            // Rows are isolated: replacing the other rows in the packed call leaves this row's vector unchanged.
+            // Rows are isolated: replacing the text of the other rows leaves this row's vector unchanged. Their
+            // lengths stay the same, because the total token count can select different kernels (ADR-0019).
             let withNeighborsA = embedder.Embed([]string{texts[0], texts[3], texts[4]}, packed)
             let withNeighborsB = embedder.Embed(
                 []string{
-                    "unrelated filler words about weather",
+                    FillerWithTokenCount(embedder, packed, rowsA[0].OriginalTokens),
                     texts[3],
-                    "a different neighbor with more words in it"
+                    FillerWithTokenCount(embedder, packed, rowsA[4].OriginalTokens)
                 },
                 packed
             )

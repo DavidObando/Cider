@@ -272,7 +272,7 @@ public shared class LocalSocketHttpTransport {
                 throw IOException("Refusing to overwrite non-socket file at '$fullPath'")
             }
             if existing.Kind == UnixPathKind.Socket {
-                if IsUnixSocketActivelyListening(fullPath) {
+                if IsUnixSocketInUse(fullPath) {
                     throw IOException("Unix domain socket '$fullPath' is already in use")
                 }
                 // Re-verify exact (dev, ino) identity immediately before removing the stale socket.
@@ -758,19 +758,20 @@ public shared class LocalSocketHttpTransport {
         return result
     }
 
-    private func IsUnixSocketActivelyListening(fullPath string) bool {
-        using let probe = Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+    // Reports whether a process still holds the socket at fullPath. The probe is a datagram socket on purpose:
+    // a stream connect is refused both by a dead socket and, on macOS, by a live listener with a full backlog.
+    // For a datagram connect the kernel checks the socket type first, so a live stream socket fails with
+    // EPROTOTYPE whatever its backlog, and only a socket file without an owner is refused. The probe also
+    // never queues a connection on the owner.
+    private func IsUnixSocketInUse(fullPath string) bool {
+        using let probe = Socket(AddressFamily.Unix, SocketType.Dgram, ProtocolType.Unspecified)
         probe.Blocking = false
         try {
             probe.Connect(UnixDomainSocketEndPoint(fullPath))
             return true
         } catch (ex SocketException) {
-            if ex.SocketErrorCode == SocketError.ConnectionRefused {
-                return false
-            }
-            // Nonblocking WouldBlock/InProgress (e.g. full accept backlog) and unexpected errors
-            // (e.g. EACCES) fail closed as occupied so startup never hangs or unlinks a live socket.
-            return true
+            // Unexpected errors (e.g. EACCES) count as in use, so startup never unlinks a live socket.
+            return ex.SocketErrorCode != SocketError.ConnectionRefused
         }
     }
 

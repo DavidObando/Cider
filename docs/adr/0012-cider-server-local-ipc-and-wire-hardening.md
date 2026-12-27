@@ -20,7 +20,7 @@ Hosts that run `cider-server` as a supervised local helper process (such as agen
 1. **User-only local-socket transport (`--socket <path>` / `SystemOneServer.StartSocket`):**
    - Keep `127.0.0.1:<port>` loopback HTTP unchanged when `--socket` is omitted.
    - On **Linux and macOS**, bind a Unix domain stream socket (`AddressFamily.Unix`, `UnixDomainSocketEndPoint`) exclusively under a distinct pathname inside a private `0700` staging directory on the same filesystem, set exact `0600` (`UserRead | UserWrite`) permissions, call `Listen`, and atomically move it into place—eliminating any TOCTOU window where the socket is world-accessible and preventing `.NET`'s `Socket.Dispose()` from unlinking the published path without identity verification. Paths whose parent directory is too long for safe staged binding are rejected with `ArgumentOutOfRangeException`.
-   - Before binding or cleaning up on shutdown, acquire an exclusive per-path interprocess lock (`FileStream` with `FileShare.None` / POSIX `flock`, `0600`) in a user-private `0700` lock directory and inspect the path without following symlinks or opening FIFOs (`FileInfo.LinkTarget` plus Linux `statx` / macOS `lstat` returning kind + `(dev, ino)`). Probe existing sockets using a **nonblocking** `Connect` (treating `WouldBlock`/`InProgress` on saturated backlogs and unexpected errors as occupied so startup never hangs), never delete or overwrite a regular file, directory, FIFO, symlink, or actively listening socket, remove only a verified stale socket after confirming its `(dev, ino)` identity under the lock, and record the published `(dev, ino)` on `BoundUnixSocket` so shutdown cleanup (`Stop()`, `Dispose()`, `SIGINT`, `SIGTERM`) only unlinks the exact inode this server published while still holding the ownership lock.
+   - Before binding or cleaning up on shutdown, acquire an exclusive per-path interprocess lock (`FileStream` with `FileShare.None` / POSIX `flock`, `0600`) in a user-private `0700` lock directory and inspect the path without following symlinks or opening FIFOs (`FileInfo.LinkTarget` plus Linux `statx` / macOS `lstat` returning kind + `(dev, ino)`). Probe existing sockets with a **nonblocking datagram** `Connect` (see the 2026-12-26 refinement; anything except `ConnectionRefused` counts as occupied, so startup never hangs or unlinks a live socket), never delete or overwrite a regular file, directory, FIFO, symlink, or actively listening socket, remove only a verified stale socket after confirming its `(dev, ino)` identity under the lock, and record the published `(dev, ino)` on `BoundUnixSocket` so shutdown cleanup (`Stop()`, `Dispose()`, `SIGINT`, `SIGTERM`) only unlinks the exact inode this server published while still holding the ownership lock.
    - On **Windows**, serve the same HTTP/1.1 protocol over `NamedPipeServerStream` with `PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly`, accepting either a bare pipe name or `\\.\pipe\<name>`.
    - Enforce bounded, strict HTTP/1.1-over-stream parsing in `LocalSocketHttpTransport`: finite header/body read deadlines (`RequestReadTimeout`, default `10s`, clamped to `DefaultRequestTimeout` when shorter) returning `408 Request Timeout` and releasing admission slots on stalled peers, max header size (`431`), max body size (`413`), malformed request line/headers/conflicting `Content-Length` (`400`), missing `Content-Length` on `POST`/`PUT`/`PATCH` (`411`), unsupported `Transfer-Encoding` (`501`), `Expect: 100-continue` support, `MaxInflight` admission control (`529` + `Retry-After: 1`), and clean half-close drain on early rejections.
    - Add `SystemOneHttpBackend.CreateUnixSocketHttpClient`, `CreateNamedPipeHttpClient`, and `ForLocalSocket` helpers for .NET clients.
@@ -37,6 +37,22 @@ Hosts that run `cider-server` as a supervised local helper process (such as agen
    - Update `SystemOneHttpBackend.ParseSingleAnswer` to read these fields verbatim when present and fall back to computing them when omitted by Jev upstreams.
    - Accept and strictly validate (`422` on invalid, non-finite, or out-of-range values) the library's per-request options in `/v1/systemone` and `/v1/classifier`: `permutations`, `min_label_mass`, `policy`, `fence_nonce`, `noul_strategy`, `choice_temperature`, `score_temperature`, `noul_temperature`, `noul_logit_bias`, `choice_label_biases`, `score_label_biases`, `state_truncation`, `state_truncation_head_ratio`, `state_truncation_marker`, `max_context_tokens`, `include_raw_logits`, and `timeout_ms` (combining with `Client.DefaultOptions.Timeout`, `DefaultRequestTimeout`, and `X-SystemOne-Timeout-Ms` by selecting the shortest budget).
    - Forward non-default `DecisionOptions` in `SystemOneHttpBackend.SerializeSystemOneRequest` (omitting defaults to keep Jev wire payloads minimal), serialize response numbers with full `G15` precision, propagate `x-systemone-branches` into `DecisionResponse.Usage.Branches`, translate structured HTTP `502` (`code: "low_label_mass"`) directly into `LowLabelMassException` without retrying (while still retrying plain proxy `502`s), and delegate `DecisionClient` requests directly to `SystemOneHttpBackend`'s passthrough execution so server-calibrated multi-permutation answers are returned verbatim without lossy client-side reconstruction.
+
+### 2026-12-26 refinement: probe with a datagram socket
+
+The first version probed with a stream `Connect` and treated `ConnectionRefused` as a stale socket. macOS also
+refuses a stream connection when a live listener's backlog is full, so `cider-server` could unlink a socket that
+another program was using (issue #100). For a datagram `Connect` to a stream socket, Linux and macOS compare
+socket types before looking at the backlog:
+
+| Socket file | Stream probe on macOS | Datagram probe |
+| --- | --- | --- |
+| Live listener, free backlog | Connects, and queues a connection on the owner | `EPROTOTYPE` |
+| Live listener, full backlog | `ECONNREFUSED` | `EPROTOTYPE` |
+| Bound, not listening yet | `ECONNREFUSED` | `EPROTOTYPE` |
+| Owner exited or crashed | `ECONNREFUSED` | `ECONNREFUSED` |
+
+Only the last row is reclaimed.
 
 ## Consequences
 
@@ -60,5 +76,7 @@ Neutral:
 
 - **Binding the Unix socket directly at the target path and calling `chmod 0600` afterward:** Rejected because a brief TOCTOU window exists between `bind(2)` and `chmod(2)` where another local user could connect under a permissive `umask`.
 - **Unlinking any existing file at `--socket` unconditionally before binding:** Rejected because a misconfigured path or symlink attack could cause `cider-server` to delete an arbitrary user file.
+- **Retrying a refused stream probe for a short time:** Rejected because a backlog can stay full for longer than any reasonable startup delay.
+- **Recording the `(dev, ino)` of sockets Cider creates and reclaiming only those:** Rejected because the datagram probe gives a definite answer without extra state on disk, and stale sockets left by other programs can still be replaced.
 - **Passing secrets only via environment variables:** Rejected because some supervisors inspect child environments or prefer ephemeral secret files/pipes (`--api-key-file` / `--api-key-stdin`); `CIDER_API_KEY` is provided as a fallback alongside both.
 - **Removing `--api-key` immediately:** Rejected to avoid breaking existing scripts; it now emits a clear deprecation warning to `stderr` steering callers to out-of-band key sources.

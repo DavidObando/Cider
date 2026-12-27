@@ -18,6 +18,10 @@ public shared class TestModel {
 
     public func NativeAvailable() bool -> LlamaCppInterop.IsAvailable()
 
+    // CPU threads for a session. ggml's threads busy-wait for each other between graph nodes, so with more threads
+    // than cores a test on a tiny model takes minutes instead of milliseconds.
+    public func Threads() int32 -> Math.Clamp(Environment.ProcessorCount - 1, 1, 4)
+
     public func Path() string? {
         let p = Environment.GetEnvironmentVariable("CIDER_TEST_MODEL")
         if let path = p && path.Length > 0 && File.Exists(path) {
